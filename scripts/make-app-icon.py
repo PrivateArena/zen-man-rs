@@ -37,13 +37,17 @@ OUT_DIR = ROOT / "assets" / "app-icon"
 MASTER_SIZE = 1024
 """Side of the square master canvas."""
 
-FILL = 0.86
+FILL = 1.0
 """Fraction of the master canvas the mark's tight box occupies.
 
-The mark is wider than tall, so this fits its long edge and centres the result. The residual
-margin is what keeps a 16 px taskbar icon from having its corners touch the frame, and it is what
-the artwork cannot supply on its own: this mark is a chunky near-square folder, and at the old
-0.96 it ran edge to edge of the tile.
+1.0 means the crop is *the* crop: the long edge of the tight box lands on the canvas edge, so the
+16 px ladder gets every one of its 256 pixels. Anything below this only re-adds the margin the
+matte already removed, and a folder that fills the tile stays legible because its own corners are
+rounded — the silhouette, not the square, sets the breathing room.
+
+The mark is wider than tall (measured 881x756 at the matte), so the fitted long edge is the width,
+and the height still leaves a symmetric letterbox: that residual is the mark's aspect ratio, and no
+fill can remove it without cropping the art or stretching it.
 """
 
 NEUTRAL_CHROMA = 12.0
