@@ -39,7 +39,8 @@ use crate::panels::app_menu::{self, Entry};
 use crate::panels::breadcrumb::{self, BreadcrumbModel};
 use crate::panels::file_pane::PaneCommand;
 use crate::panels::header::HeaderCommand;
-use crate::state::FlatMode;
+use crate::sidebars::Sidebar;
+use crate::state::{FlatMode, SidebarMode};
 use crate::theme::Tokens;
 use crate::zoom::ZoomStatus;
 
@@ -57,12 +58,12 @@ pub struct NavBarModel<'a> {
     pub quad: bool,
     /// `true` when a 2-pane grid is on screen.
     pub split: bool,
-    /// The action-history slide-in is open.
-    pub log_open: bool,
-    /// The places drawer is open.
-    pub left_drawer: bool,
-    /// The custom-actions drawer is open.
-    pub right_drawer: bool,
+    /// The mode of the action-history slide-in — the lamp's state (`sidebars.rs`).
+    pub log: SidebarMode,
+    /// The mode of the places drawer.
+    pub left_drawer: SidebarMode,
+    /// The mode of the custom-actions drawer.
+    pub right_drawer: SidebarMode,
     /// The window's zoom level, and the two bounds of the parent menu's row (`zoom.rs`). One per
     /// window, like the drawers: the scale is what the *window* is drawn at, not what one pane is.
     pub zoom: ZoomStatus,
@@ -124,9 +125,9 @@ pub fn show(
         Vec::new()
     };
     let globals = [
-        Slot::Global(HeaderCommand::ToggleLog),
-        Slot::Global(HeaderCommand::ToggleLeftDrawer),
-        Slot::Global(HeaderCommand::ToggleRightDrawer),
+        Slot::Global(HeaderCommand::CycleLog),
+        Slot::Global(HeaderCommand::CycleLeftDrawer),
+        Slot::Global(HeaderCommand::CycleRightDrawer),
     ];
     // The address bar is the subject of this row: the ribbon gets what the row has left after its
     // floor ([`Tokens::nav_trail_min_width`]), and the widest shape that fits is the one drawn. The
@@ -210,43 +211,54 @@ pub fn ribbon_width(tokens: &Tokens, count: usize) -> f32 {
 /// One chrome icon button: a token-sized square, a painted glyph, a tooltip, and — the part that
 /// keeps an icon-only control reachable — an accessible label of its own.
 pub fn icon_button(ui: &mut Ui, tokens: &Tokens, icon: &str, tooltip: &str) -> Response {
-    icon_button_state(ui, tokens, icon, tooltip, false, None)
+    icon_button_state(ui, tokens, icon, tooltip, None, None, None)
 }
 
-/// [`icon_button`] with the two things a *toggle* needs: the accent frame that says "this is the
-/// mode on screen" (Go's `.btn-global.active`, `workspace.css:36-58`), and the name the a11y tree
-/// gets, when the tooltip is a sentence rather than a label.
+/// [`icon_button`] with the two things a *toggle* needs: the lamp — `Some(colour)` draws the frame
+/// that says "this is the mode on screen" (Go's `.btn-global.active`, `workspace.css:36-58`), the
+/// caller's colour naming *which* mode (`tokens.accent` docked, `tokens.warning` auto-hide) — and
+/// the name the a11y tree gets, when the tooltip is a sentence rather than a label. `mode` is the
+/// sidebar's own state, `None` for a lamp that is not a sidebar cycle: the auto-hide glyph wears
+/// the lamp colour rather than `text_active`, so the amber button reads differently from the blue
+/// one at a glance and not only by frame hue.
 pub(crate) fn icon_button_state(
     ui: &mut Ui,
     tokens: &Tokens,
     icon: &str,
     tooltip: &str,
-    selected: bool,
+    mode: Option<SidebarMode>,
+    lamp: Option<egui::Color32>,
     name: Option<&str>,
 ) -> Response {
     let side = tokens.nav_button;
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     if ui.is_rect_visible(rect) {
         let radius = egui::CornerRadius::same(tokens.crumb_corner_radius);
-        if selected {
+        if let Some(lamp) = lamp {
             ui.painter().rect_filled(rect, radius, tokens.bg_hover);
             ui.painter().rect_stroke(
                 rect,
                 radius,
-                egui::Stroke::new(1.0, tokens.accent),
+                egui::Stroke::new(1.0, lamp),
                 egui::StrokeKind::Inside,
             );
-        } else if response.hovered() {
-            ui.painter().rect_filled(rect, radius, tokens.bg_hover);
-        }
-        let tint = if selected {
-            tokens.text_active
-        } else if response.hovered() {
-            tokens.text_main
+            let tint = if mode == Some(SidebarMode::AutoHide) {
+                lamp
+            } else {
+                tokens.text_active
+            };
+            crate::icons::paint(ui, rect, icon, tokens.row_icon_size, tint);
         } else {
-            tokens.text_muted
-        };
-        crate::icons::paint(ui, rect, icon, tokens.row_icon_size, tint);
+            if response.hovered() {
+                ui.painter().rect_filled(rect, radius, tokens.bg_hover);
+            }
+            let tint = if response.hovered() {
+                tokens.text_main
+            } else {
+                tokens.text_muted
+            };
+            crate::icons::paint(ui, rect, icon, tokens.row_icon_size, tint);
+        }
     }
     let response = response.on_hover_text(tooltip);
     let label = name.unwrap_or(tooltip).to_owned();
@@ -290,12 +302,17 @@ fn paint_slot(
     global: &mut Vec<HeaderCommand>,
 ) {
     let icon = slot.icon();
+    // The lamp's colour is the mode's own: blue says the bar holds its space, amber says it is
+    // waiting in the edge (`sidebars.rs`); off draws no frame at all.
+    let mode = slot.mode(m);
+    let lamp = mode.and_then(|mode| Sidebar::lamp(mode, tokens));
     let response = icon_button_state(
         ui,
         tokens,
         icon,
         &slot.tooltip(m),
-        slot.selected(m),
+        mode,
+        lamp,
         Some(slot.name()),
     );
     match slot {
@@ -322,7 +339,7 @@ fn menu_entries(m: &NavBarModel<'_>) -> Vec<Entry> {
     let mut entries = Vec::new();
     if m.address.is_some() {
         // The button names the *other* mode, which is what clicking it gives you; it is not a
-        // state indicator, so it takes no accent frame (`Slot::selected` used to say the same).
+        // state indicator, so it takes no lamp (`Slot::mode` answers `None` for it).
         let label = if m.grid { "List view" } else { "Grid view" };
         entries.push(Entry::new(
             if m.grid { "list" } else { "grid" },
@@ -428,9 +445,9 @@ impl Slot {
             Slot::Pane(PaneCommand::SelectAll) => "select-all",
             Slot::Pane(PaneCommand::SelectNone) => "select-none",
             Slot::Flat => "tree",
-            Slot::Global(HeaderCommand::ToggleLog) => "history",
-            Slot::Global(HeaderCommand::ToggleLeftDrawer) => "folder-open",
-            Slot::Global(HeaderCommand::ToggleRightDrawer) => "terminal",
+            Slot::Global(HeaderCommand::CycleLog) => "history",
+            Slot::Global(HeaderCommand::CycleLeftDrawer) => "folder-open",
+            Slot::Global(HeaderCommand::CycleRightDrawer) => "terminal",
             // A control this file does not name: the generic affordance, still reachable by name.
             Slot::Global(_) | Slot::Pane(_) => "menu",
         }
@@ -442,9 +459,9 @@ impl Slot {
             Slot::Pane(PaneCommand::SelectAll) => "select all",
             Slot::Pane(PaneCommand::SelectNone) => "select none",
             Slot::Flat => "recursive listing",
-            Slot::Global(HeaderCommand::ToggleLog) => "history",
-            Slot::Global(HeaderCommand::ToggleLeftDrawer) => "places",
-            Slot::Global(HeaderCommand::ToggleRightDrawer) => "custom actions",
+            Slot::Global(HeaderCommand::CycleLog) => "history",
+            Slot::Global(HeaderCommand::CycleLeftDrawer) => "places",
+            Slot::Global(HeaderCommand::CycleRightDrawer) => "custom actions",
             Slot::Global(_) | Slot::Pane(_) => "more",
         }
     }
@@ -455,11 +472,17 @@ impl Slot {
             Slot::Pane(PaneCommand::SelectAll) => "Select all".to_string(),
             Slot::Pane(PaneCommand::SelectNone) => "Select none".to_string(),
             Slot::Flat => format!("Recursive listing: {}", m.flat.label()),
-            Slot::Global(HeaderCommand::ToggleLog) => {
-                format!("Action history ({})", m.hints.history)
+            // The state is named because the button *cycles*: the tooltip has to say which of
+            // docked / auto-hide / hidden the next click lands on, not just what the button is.
+            Slot::Global(HeaderCommand::CycleLog) => {
+                format!("Action history ({}): {}", m.hints.history, m.log.label())
             }
-            Slot::Global(HeaderCommand::ToggleLeftDrawer) => "Places".to_string(),
-            Slot::Global(HeaderCommand::ToggleRightDrawer) => "Custom actions".to_string(),
+            Slot::Global(HeaderCommand::CycleLeftDrawer) => {
+                format!("Places: {}", m.left_drawer.label())
+            }
+            Slot::Global(HeaderCommand::CycleRightDrawer) => {
+                format!("Custom actions: {}", m.right_drawer.label())
+            }
             Slot::Global(_) | Slot::Pane(_) => "Action".to_string(),
         }
     }
@@ -471,13 +494,14 @@ impl Slot {
         self.text(m)
     }
 
-    /// `true` when this button *is* the state on screen — the accent frame's condition.
-    fn selected(&self, m: &NavBarModel<'_>) -> bool {
+    /// The mode this button *is* — the lamp's condition. `None` for every control that is not one
+    /// of the three sidebar cycles, which therefore carry no lamp.
+    fn mode(&self, m: &NavBarModel<'_>) -> Option<SidebarMode> {
         match self {
-            Slot::Global(HeaderCommand::ToggleLog) => m.log_open,
-            Slot::Global(HeaderCommand::ToggleLeftDrawer) => m.left_drawer,
-            Slot::Global(HeaderCommand::ToggleRightDrawer) => m.right_drawer,
-            _ => false,
+            Slot::Global(HeaderCommand::CycleLog) => Some(m.log),
+            Slot::Global(HeaderCommand::CycleLeftDrawer) => Some(m.left_drawer),
+            Slot::Global(HeaderCommand::CycleRightDrawer) => Some(m.right_drawer),
+            _ => None,
         }
     }
 }

@@ -54,6 +54,15 @@ pub struct Tokens {
     pub group_header_bg: Color32,
     /// The `⚠ Loading limited…` banner's wash: `rgba(240, 178, 50, 0.05)` (`file-list.css:124`).
     pub banner_bg: Color32,
+    /// The hot-edge marker an auto-hidden sidebar leaves where its docked edge would be: the
+    /// [`Self::warning`] amber of the ribbon's auto-hide lamp, dimmed so a hidden bar stays quiet and
+    /// the eye still finds the 3 px that reveal it (`sidebars.rs`).
+    pub autohide_edge: Color32,
+    /// The marker's *armed* state — the pointer is in the hot edge, or the panel is mid-slide.
+    pub autohide_edge_hot: Color32,
+    /// The fill of a floating (auto-hidden) sidebar, one step above the docked sidebar's own fill:
+    /// the panel now overlaps the listing, and the difference has to read without a shadow alone.
+    pub autohide_float_bg: Color32,
     /// The column-header row's height: the `padding: 10px 20px` of `.file-list-header`
     /// (`file-list.css:11-17`) around one line of text.
     pub header_row_height: f32,
@@ -426,6 +435,9 @@ impl Tokens {
             menu_shadow: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 128),
             group_header_bg: Color32::from_rgba_unmultiplied(0x21, 0x25, 0x33, 102),
             banner_bg: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 13),
+            autohide_edge: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 96),
+            autohide_edge_hot: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 224),
+            autohide_float_bg: Color32::from_rgb(0x1c, 0x1f, 0x2b),
             disabled_text: Color32::from_rgba_unmultiplied(0x95, 0x9b, 0xa4, 110),
             transparent: Color32::TRANSPARENT,
             group_red: Color32::from_rgb(0xff, 0x4a, 0x4a),
@@ -596,6 +608,9 @@ impl Tokens {
             disabled_text: Color32::from_rgba_unmultiplied(0x5c, 0x63, 0x70, 110),
             group_header_bg: Color32::from_rgba_unmultiplied(0xc9, 0xcd, 0xd8, 102),
             banner_bg: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 13),
+            autohide_edge: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 96),
+            autohide_edge_hot: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 224),
+            autohide_float_bg: Color32::from_rgb(0xf7, 0xf8, 0xfa),
             transparent: Color32::TRANSPARENT,
             group_red: Color32::from_rgb(0xd6, 0x32, 0x32),
             group_blue: Color32::from_rgb(0x25, 0x63, 0xd0),

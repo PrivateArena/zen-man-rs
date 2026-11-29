@@ -253,9 +253,7 @@ impl PaneDock<'_> {
         let tokens = self.tokens;
         let quad = self.model.quad();
         let split = self.model.layout == zenman_core::store::config::LayoutMode::Split && !quad;
-        let log_open = self.model.log_panel;
-        let left_drawer = self.model.left_drawer.open;
-        let right_drawer = self.model.right_drawer.open;
+        let modes = crate::sidebars::Modes::of(self.model);
         let hints = NavBarHints {
             refresh: self.keys.hint_text(Command::Refresh),
             history: self.keys.hint_text(Command::ActionLog),
@@ -295,9 +293,9 @@ impl PaneDock<'_> {
             grid,
             quad,
             split,
-            log_open,
-            left_drawer,
-            right_drawer,
+            log: modes.get(crate::sidebars::Sidebar::History),
+            left_drawer: modes.get(crate::sidebars::Sidebar::Places),
+            right_drawer: modes.get(crate::sidebars::Sidebar::Actions),
             zoom: self.zoom,
             hints,
         };

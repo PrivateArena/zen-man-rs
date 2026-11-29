@@ -29,7 +29,7 @@
 //! directory error), and says why in its own line — a typed state, not a dead row.
 
 use egui::{
-    Align2, CornerRadius, FontId, Layout, Rect, RichText, ScrollArea, Sense, Ui, Vec2, vec2,
+    Align2, CornerRadius, FontId, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2, vec2,
 };
 
 use zenman_core::metrics::ByteSize;
@@ -40,6 +40,8 @@ use zenman_core::store::config::{CustomAction, PaneSlot};
 use crate::app::ZenApp;
 use crate::icons;
 use crate::panels::file_pane::PaneCommand;
+use crate::panels::nav_bar;
+use crate::sidebars::Sidebar;
 use crate::theme::Tokens;
 use crate::widgets::{disk_meter, toast};
 
@@ -121,7 +123,7 @@ pub fn show_left(app: &mut ZenApp, ui: &mut Ui) {
     let tokens = app.tokens;
     let places = app.session.places();
     let mut out: Vec<SidePanelCommand> = Vec::new();
-    if let Some(command) = drawer(ui, &tokens, "Zen-Man", None, |ui| {
+    if let Some(command) = drawer(app, ui, &tokens, Sidebar::Places, "Zen-Man", None, |ui| {
         section(ui, &tokens, "Places", None, &mut out);
         for place in &places.user {
             show_row(ui, &tokens, &place_spec(place), &mut out);
@@ -160,8 +162,10 @@ pub fn show_right(app: &mut ZenApp, ui: &mut Ui) {
     // Go's right drawer has no section title at all: its `.sidebar-header` *is* the title, with the
     // `+` (`#btn-add-action`) beside it (`index.html:426-429`).
     if let Some(command) = drawer(
+        app,
         ui,
         &tokens,
+        Sidebar::Actions,
         "Custom Actions",
         Some((SidePanelCommand::NewAction, "Add New Action")),
         |ui| {
@@ -198,9 +202,17 @@ pub fn show_right(app: &mut ZenApp, ui: &mut Ui) {
 
 /// A drawer: Go's `.sidebar-header` (`sidebar.css:29-39` — 20 px padding, an 1.2rem title, a bottom
 /// border, and on the right the section's own action button) above the scrolling body.
+///
+/// The header's right corner is the frame's, not the drawer's: [`crate::sidebars::header_buttons`]
+/// draws the state lamp and the close button that every one of the three sidebars carries, and the
+/// drawer's own action — Go's `.btn-sidebar-action` `+` — wears the same square beside them. Three
+/// sidebars, one design of header, and the two verbs (auto-hide, gone) reachable from the bar itself
+/// rather than only from the ribbon a floating bar is busy covering.
 fn drawer(
+    app: &mut ZenApp,
     ui: &mut Ui,
     tokens: &Tokens,
+    side: Sidebar,
     title: &str,
     add: Option<(SidePanelCommand, &str)>,
     body: impl FnOnce(&mut Ui),
@@ -221,53 +233,45 @@ fn drawer(
                 info
             });
             let head = Rect::from_min_max(
-                egui::pos2(rect.min.x + tokens.drawer_head_pad_x, rect.min.y),
-                egui::pos2(rect.max.x - tokens.drawer_head_pad_x, rect.max.y),
+                Pos2::new(rect.min.x + tokens.drawer_head_pad_x, rect.min.y),
+                Pos2::new(rect.max.x - tokens.drawer_head_pad_x, rect.max.y),
             );
+            // The buttons own the corner; the two titles this drawer can be given ("Zen-Man", "Custom
+            // Actions") stop well short of it at either drawer's width.
+            let strip = header_strip(tokens, add.is_some());
             ui.painter().text(
-                egui::pos2(head.min.x, rect.center().y),
+                Pos2::new(head.min.x, rect.center().y),
                 Align2::LEFT_CENTER,
                 title,
                 FontId::proportional(tokens.drawer_title_size),
                 tokens.text_active,
             );
-            let side = tokens.drawer_title_size;
-            if let Some((command, hint)) = add {
-                // Go's `.btn-sidebar-action` is a 1.1rem glyph with no box of its own; this is the
-                // port's, one comfortable touch target (`row_height`) wide.
-                let hit = tokens.row_height;
-                let box_rect = Rect::from_center_size(
-                    egui::pos2(head.max.x - hit / 2.0, rect.center().y),
-                    Vec2::splat(hit),
-                );
-                let add_response = ui
-                    .interact(
-                        box_rect,
-                        ui.scope_id().with("zenman-drawer-add"),
-                        Sense::click(),
-                    )
-                    .on_hover_text(hint);
-                add_response.widget_info(|| {
-                    let mut info = egui::WidgetInfo::new(egui::Role::Button);
-                    info.label = Some(hint.to_owned());
-                    info
-                });
-                if add_response.clicked() {
-                    clicked = Some(command);
-                }
-                let tint = if add_response.hovered() {
-                    tokens.text_active
-                } else {
-                    tokens.text_muted
-                };
-                ui.painter().text(
-                    egui::pos2(head.max.x - side / 2.0, rect.center().y),
-                    Align2::CENTER_CENTER,
-                    "+",
-                    FontId::proportional(tokens.drawer_title_size),
-                    tint,
-                );
-            }
+            let buttons = Rect::from_min_max(
+                Pos2::new(head.max.x - strip, rect.min.y),
+                Pos2::new(head.max.x, rect.max.y),
+            );
+            crate::widgets::in_rect(
+                ui,
+                buttons,
+                Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    crate::sidebars::header_buttons(ui, app, side, tokens);
+                    if let Some((command, hint)) = add {
+                        let response = nav_bar::icon_button_state(
+                            ui,
+                            tokens,
+                            "plus",
+                            hint,
+                            None,
+                            None,
+                            Some(hint),
+                        );
+                        if response.clicked() {
+                            clicked = Some(command);
+                        }
+                    }
+                },
+            );
             ui.painter()
                 .hline(rect.min.x..=rect.max.x, rect.max.y, tokens.hairline());
             ui.add_space(tokens.drawer_section_gap);
@@ -277,6 +281,16 @@ fn drawer(
         });
     clicked
 }
+
+/// The width the header's button row takes: the two buttons every sidebar has, plus the drawer's own
+/// action when it has one, in the ribbon's own square and gap ([`crate::panels::nav_bar`]).
+fn header_strip(tokens: &Tokens, has_add: bool) -> f32 {
+    let count = usize::from(has_add) + SIDEBAR_BUTTONS_IN_HEADER;
+    (tokens.nav_button + tokens.nav_gap) * count as f32 - tokens.nav_gap
+}
+
+/// The buttons [`crate::sidebars::header_buttons`] draws: the state lamp and the close button.
+const SIDEBAR_BUTTONS_IN_HEADER: usize = 2;
 
 fn run(app: &mut ZenApp, commands: Vec<SidePanelCommand>) {
     for command in commands {

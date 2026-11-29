@@ -5,7 +5,7 @@
 //! Step 7 of plan §7 landed the shell skeleton. The module map, with the plan row that owns each:
 //!
 //! ```text
-//! theme, icons, dock, dock_content, state, app, jobs_ui, persist    §5.7  step 7   (this step)
+//! theme, icons, dock, dock_content, state, app, jobs_ui, persist, sidebars    §5.7  step 7   (this step)
 //! widgets/{toast,disk_meter}                                        §5.8  step 7   (this step)
 //! widgets/{virtual_list,entry_row}                                  §5.8  step 8
 //! panels/{header,app_menu,nav_bar,breadcrumb,tab_bar,file_pane,side_panel,action_log,status_bar}  §5.8
@@ -58,6 +58,7 @@ pub mod persist;
 #[cfg(test)]
 #[path = "../../zenman-core/src/scratch.rs"]
 pub(crate) mod scratch;
+pub mod sidebars;
 pub mod state;
 pub mod theme;
 pub mod widgets;

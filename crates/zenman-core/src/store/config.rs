@@ -46,6 +46,21 @@ pub const CURRENT_CONFIG_VERSION: ConfigVersion = 1;
 /// "unversioned legacy" and upgrades it.
 pub const GO_LEGACY_VERSION: ConfigVersion = 0;
 
+/// The hot edge that reveals an auto-hidden sidebar, in px: how close to the sidebar's own edge the
+/// pointer has to be. Deliberately narrow — a wide edge is a sidebar that pops out every time the
+/// pointer reaches the first column of the listing (`zenman-ui`'s `sidebars.rs`).
+pub const DEFAULT_AUTOHIDE_TRIGGER: f32 = 3.0;
+/// How far past a revealed auto-hidden sidebar the pointer may go before it starts to hide, in px.
+pub const DEFAULT_AUTOHIDE_GRACE: f32 = 14.0;
+/// The slide-in/slide-out duration of an auto-hidden sidebar, in seconds.
+pub const DEFAULT_AUTOHIDE_SLIDE_TIME: f32 = 0.18;
+/// The widest hand-editable [`AutoHideConfig::trigger_width`] (a 64 px hot edge is already a bar).
+const MAX_AUTOHIDE_TRIGGER: f32 = 64.0;
+/// The widest hand-editable [`AutoHideConfig::grace`].
+const MAX_AUTOHIDE_GRACE: f32 = 256.0;
+/// The longest hand-editable slide time, in seconds.
+const MAX_AUTOHIDE_SLIDE_TIME: f32 = 2.0;
+
 /// The zoom the shell starts at when the config says nothing: the native scale.
 pub const DEFAULT_ZOOM_PERCENT: u32 = 100;
 /// One click of the zoom buttons: the shell's `−`/`+` tiles move by this much (`panels/app_menu.rs`
@@ -548,6 +563,31 @@ pub struct ConfigLimits {
     pub index_max_entries: Option<usize>,
 }
 
+/// The auto-hidden sidebars' geometry and timing ([`ZenConfig::autohide`]).
+///
+/// Every value is a knob for experimentation, not a per-session state: the shell reads the block at
+/// boot, so a hand-edit to `config.json` lands on the next run. Pixels and seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutoHideConfig {
+    /// The hot edge that reveals the panel — [`DEFAULT_AUTOHIDE_TRIGGER`].
+    pub trigger_width: f32,
+    /// The grace margin that keeps a revealed panel open — [`DEFAULT_AUTOHIDE_GRACE`].
+    pub grace: f32,
+    /// The slide duration — [`DEFAULT_AUTOHIDE_SLIDE_TIME`].
+    pub slide_time: f32,
+}
+
+impl Default for AutoHideConfig {
+    fn default() -> Self {
+        Self {
+            trigger_width: DEFAULT_AUTOHIDE_TRIGGER,
+            grace: DEFAULT_AUTOHIDE_GRACE,
+            slide_time: DEFAULT_AUTOHIDE_SLIDE_TIME,
+        }
+    }
+}
+
 /// The settings document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -601,6 +641,8 @@ pub struct ZenConfig {
     pub history_limit: Option<usize>,
     /// Overrides applied over [`Limits::default()`] (see [`ConfigLimits`]).
     pub limits: ConfigLimits,
+    /// The auto-hidden sidebars (`zenman-ui`'s `sidebars.rs`): hot edge, grace margin, timing.
+    pub autohide: AutoHideConfig,
     /// Set by the migration once it has backed the Go file up, so a restart does not re-run the import
     /// (plan §5.4 `store/legacy.rs` row: "writes `config.json.bak` once (guarded by a `migrated_at`
     /// marker)"). Unix seconds.
@@ -623,6 +665,7 @@ impl Default for ZenConfig {
             store_mode: StoreMode::default(),
             show_hidden: true,
             sort: SortSpec::DEFAULT_SORT,
+            autohide: AutoHideConfig::default(),
             column_widths: ColumnWidths::default(),
             zoom_percent: DEFAULT_ZOOM_PERCENT,
             page_size: None,
@@ -721,6 +764,18 @@ impl ZenConfig {
                     self.zoom_percent
                 ),
             });
+        }
+        let a = &self.autohide;
+        for (value, what, max) in [
+            (
+                a.trigger_width,
+                "autoHide.triggerWidth",
+                MAX_AUTOHIDE_TRIGGER,
+            ),
+            (a.grace, "autoHide.grace", MAX_AUTOHIDE_GRACE),
+            (a.slide_time, "autoHide.slideTime", MAX_AUTOHIDE_SLIDE_TIME),
+        ] {
+            point_bounded(value, what, max)?;
         }
         if let Some(size) = self.page_size
             && (size == 0 || size > MAX_PAGE_SIZE)
@@ -893,6 +948,21 @@ fn bounded(
         Some(v) if *v > max => Err(CoreError::CapacityExceeded { what, limit: max }),
         Some(_) => Ok(()),
     }
+}
+
+/// One point/timing value of an [`AutoHideConfig`] knob: finite, non-negative, and inside `max`.
+fn point_bounded(value: f32, what: &'static str, max: f32) -> Result<(), CoreError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(CoreError::Config {
+            msg: format!("{what} must be a finite non-negative number, got {value}"),
+        });
+    }
+    if value > max {
+        return Err(CoreError::Config {
+            msg: format!("{what} must be at most {max}, got {value}"),
+        });
+    }
+    Ok(())
 }
 
 /// `read_to_string` that reports `NotFound` for a missing file (the caller must not confuse "no config

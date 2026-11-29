@@ -161,7 +161,15 @@ pub fn show(
 
 /// The ribbon's slot: the three lines, framed while the panel is open.
 fn parent_button(ui: &mut Ui, tokens: &Tokens, open: bool) -> Response {
-    crate::panels::nav_bar::icon_button_state(ui, tokens, "menu", TITLE, open, Some(BUTTON_NAME))
+    crate::panels::nav_bar::icon_button_state(
+        ui,
+        tokens,
+        "menu",
+        TITLE,
+        None,
+        open.then_some(tokens.accent),
+        Some(BUTTON_NAME),
+    )
 }
 
 /// The panel's own box: the menu tokens rather than egui's popup default, so the width the button

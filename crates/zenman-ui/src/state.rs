@@ -22,6 +22,8 @@ use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::session::Origin;
 use zenman_core::store::config::SortSpec;
 
+use serde::{Deserialize, Serialize};
+
 use crate::widgets::virtual_list::ScrollState;
 use crate::widgets::virtual_list::SelKind;
 
@@ -1567,11 +1569,88 @@ pub const DEFAULT_PAGE_SIZE: usize = 200;
 /// ring, and Go's five (`state.js:91` slices to 5) is the number the panel replaced.
 pub const MRU_CAP: usize = 32;
 
-/// An off-canvas drawer (the Go app's two sidebars).
+/// How one sidebar is shown — the answer a ribbon cycle button steps through, and the answer the
+/// frame's layout asks before it decides whether to reserve space, float, or draw nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SidebarMode {
+    /// Gone: no panel, no space, no hot edge.
+    #[default]
+    Off,
+    /// Docked: the sidebar holds its own width out of the frame, as Go drew it.
+    On,
+    /// Auto-hidden: the sidebar holds **no** space and floats over the frame while the pointer is on
+    /// its hot edge or inside it (see [`crate::sidebars`]).
+    AutoHide,
+}
+
+impl SidebarMode {
+    /// The ribbon's cycle: off → docked → auto-hide → off. One button, three states, the lamp's
+    /// colour saying which one the frame is in.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::On,
+            Self::On => Self::AutoHide,
+            Self::AutoHide => Self::Off,
+        }
+    }
+
+    /// The keyboard's answer, and the drawer header's close button: a chord still *closes* what is on
+    /// screen and *opens* what is off, so <kbd>Ctrl</kbd>+<kbd>B</kbd> keeps Go's one-press meaning
+    /// instead of skipping over the auto-hide state.
+    #[must_use]
+    pub fn toggled(self) -> Self {
+        if self == Self::Off {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+
+    /// `true` when the sidebar's content is on screen, docked or floating — what a row that lives in
+    /// the panel needs to know before it queries.
+    #[must_use]
+    pub fn is_shown(self) -> bool {
+        self != Self::Off
+    }
+
+    /// `true` when the sidebar is the docked one that reserves its width.
+    #[must_use]
+    pub fn is_docked(self) -> bool {
+        self == Self::On
+    }
+
+    /// The state's word, for a tooltip that has to say which click is coming.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "hidden",
+            Self::On => "docked",
+            Self::AutoHide => "auto-hide",
+        }
+    }
+}
+
+/// An off-canvas sidebar (the Go app's two drawers): its place in the frame's cycle, and nothing else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawerState {
-    /// Whether it is open.
-    pub open: bool,
+    /// Whether — and how — it is shown.
+    pub mode: SidebarMode,
+}
+
+impl DrawerState {
+    /// The state of a sidebar that is drawn at all.
+    #[must_use]
+    pub fn shown(mode: SidebarMode) -> Self {
+        Self { mode }
+    }
+
+    /// `true` when the sidebar is docked or floating (Go's `open` flag asked this question).
+    #[must_use]
+    pub fn is_shown(self) -> bool {
+        self.mode.is_shown()
+    }
 }
 
 /// The shell's own view state (plan §4.3 `AppModel`). The clipboard, modal stack and notices queue
@@ -1593,8 +1672,8 @@ pub struct AppModel {
     pub left_drawer: DrawerState,
     /// Right drawer (disks — `widgets::disk_meter` is its first occupant).
     pub right_drawer: DrawerState,
-    /// Action-log slide-in (step 14's `panels/action_log.rs`).
-    pub log_panel: bool,
+    /// Action-log slide-in (`panels/action_log.rs`), on the same three states as the drawers.
+    pub log_panel: DrawerState,
     /// The tabs a [`DirChanged`](zenman_core::events::EngineEvent::DirChanged) invalidated and that
     /// have not been re-listed yet (see [`AppModel::mark_stale`]). A *set* — that is what coalesces
     /// ten events of one paste into one reload per tab.
@@ -1613,7 +1692,7 @@ impl Default for AppModel {
             active_pane: PaneSlot::default(),
             left_drawer: DrawerState::default(),
             right_drawer: DrawerState::default(),
-            log_panel: false,
+            log_panel: DrawerState::default(),
             stale: BTreeSet::new(),
             next_tab: 1,
             next_group: 1,

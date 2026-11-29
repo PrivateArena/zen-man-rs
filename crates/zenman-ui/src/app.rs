@@ -49,9 +49,10 @@ use crate::panels::{
     switcher::{Step, SwitchKind, SwitchPointer, SwitchRow, SwitchTarget, Switcher},
 };
 use crate::persist::Persisted;
+use crate::sidebars::Sidebar;
 use crate::state::{
-    AppModel, DropTarget, GroupId, GroupTarget, GroupVerb, Tab, TabId, TabSelKind, panes_for,
-    quad_slots,
+    AppModel, DropTarget, GroupId, GroupTarget, GroupVerb, SidebarMode, Tab, TabId, TabSelKind,
+    panes_for, quad_slots,
 };
 use crate::theme::{self, Tokens};
 use crate::widgets::toast;
@@ -206,6 +207,12 @@ pub struct ZenApp {
     pub workspaces: crate::panels::header::WorkspaceBar,
     /// The action-log panel's state (plan §5.8 `panels/action_log.rs`, step 14b).
     pub log: crate::panels::action_log::LogPanel,
+    /// The auto-hidden sidebars: which one is out this frame, how far the slide has got, and where the
+    /// hot markers are (`sidebars.rs`).
+    pub sidebars: crate::sidebars::Sidebars,
+    /// The shell's copy of `config.json`'s `autoHide` block, taken at boot: the hot edge, the grace
+    /// margin and the slide time. Read once, like the zoom — a hand-edit lands on the next run.
+    pub sidebar_cfg: zenman_core::store::config::AutoHideConfig,
     /// When the next debounced persist is due (plan §5.7 `persist_at`).
     pub persist_at: Option<Instant>,
     /// The last frame's start, for the step-8 `perf_frame` budget check.
@@ -261,6 +268,7 @@ impl ZenApp {
     pub fn new(session: Session, boot_lines: Vec<String>) -> Self {
         let theme = session.config().theme;
         let zoom = crate::zoom::Zoom::from_config(session.config().zoom_percent);
+        let autohide = session.config().autohide;
         let persist = Persisted::memory();
         let layout = persist.settings.get().layout;
         Self {
@@ -288,6 +296,8 @@ impl ZenApp {
             tab_group_reports: Vec::new(),
             workspaces: crate::panels::header::WorkspaceBar::default(),
             log: crate::panels::action_log::LogPanel::default(),
+            sidebars: crate::sidebars::Sidebars::default(),
+            sidebar_cfg: autohide,
             persist_at: None,
             last_frame: Instant::now(),
             clip: ClipView::default(),
@@ -300,6 +310,7 @@ impl ZenApp {
     pub fn with_persist(session: Session, boot_lines: Vec<String>, persist: Persisted) -> Self {
         let theme = session.config().theme;
         let zoom = crate::zoom::Zoom::from_config(session.config().zoom_percent);
+        let autohide = session.config().autohide;
         let layout = persist.settings.get().layout;
         let mut app = Self {
             dock: dock::default_workspace(layout),
@@ -326,6 +337,8 @@ impl ZenApp {
             tab_group_reports: Vec::new(),
             workspaces: crate::panels::header::WorkspaceBar::default(),
             log: crate::panels::action_log::LogPanel::default(),
+            sidebars: crate::sidebars::Sidebars::default(),
+            sidebar_cfg: autohide,
             persist_at: None,
             last_frame: Instant::now(),
             clip: ClipView::default(),
@@ -1052,6 +1065,17 @@ impl ZenApp {
         crate::panels::action_log::tick(self);
         self.tick_workspaces(now, dock_moved);
         self.tick_group_hover(ctx);
+        // The auto-hidden sidebars: whose hot edge the pointer is on, and how far each slide has got.
+        // The decision reads copies of the three modes, so the frame's state is not held borrowed while
+        // the layer is updated.
+        let decision = crate::sidebars::Decision {
+            modes: crate::sidebars::Modes::of(&self.model),
+            cfg: self.sidebar_cfg,
+            tokens: self.tokens,
+            menu: self.menu.as_ref().map(|open| open.at),
+            locked: self.dialogs.is_open(),
+        };
+        self.sidebars.tick(ctx, &decision);
     }
 
     /// The hover flyout's frame tick (`docs/tab-groups-design.md` §7): decide whether a collapsed chip
@@ -1243,9 +1267,9 @@ impl ZenApp {
         crate::persist::ShellSnapshot {
             layout: self.model.layout,
             theme: self.theme,
-            left_drawer: self.model.left_drawer.open,
-            right_drawer: self.model.right_drawer.open,
-            log_panel: self.model.log_panel,
+            left_drawer: self.model.left_drawer.mode,
+            right_drawer: self.model.right_drawer.mode,
+            log_panel: self.model.log_panel.mode,
             dock: dock::snapshot(&self.dock).ok().map(|v| v.to_string()),
         }
     }
@@ -1257,25 +1281,29 @@ impl ZenApp {
         self.refresh_clip();
         let tokens = self.tokens;
         self.open_requested_menu();
-        if self.model.log_panel {
-            Panel::right("zenman-log")
-                .exact_size(tokens.action_log_width)
+        // The docked bars hold their width out of the frame, in the frame's own walk order: the log
+        // panel is the outermost of the two right-edge bars. An auto-hidden bar is *not* a panel here —
+        // it holds no space and is drawn over the dock after (`sidebars.rs`).
+        let modes = crate::sidebars::Modes::of(&self.model);
+        if modes.get(Sidebar::History).is_docked() {
+            Panel::right(Sidebar::History.panel_name())
+                .exact_size(Sidebar::History.width(&tokens))
                 .resizable(false)
                 .show(ui, |ui| {
                     self.action_log_placeholder(ui);
                 });
         }
-        if self.model.right_drawer.open {
-            Panel::right("zenman-right-drawer")
-                .exact_size(tokens.right_drawer_width)
+        if modes.get(Sidebar::Actions).is_docked() {
+            Panel::right(Sidebar::Actions.panel_name())
+                .exact_size(Sidebar::Actions.width(&tokens))
                 .resizable(false)
                 .show(ui, |ui| {
                     self.right_drawer(ui);
                 });
         }
-        if self.model.left_drawer.open {
-            Panel::left("zenman-left-drawer")
-                .exact_size(tokens.left_drawer_width)
+        if modes.get(Sidebar::Places).is_docked() {
+            Panel::left(Sidebar::Places.panel_name())
+                .exact_size(Sidebar::Places.width(&tokens))
                 .resizable(false)
                 .show(ui, |ui| {
                     self.left_drawer(ui);
@@ -1293,6 +1321,11 @@ impl ZenApp {
             .show(ui, |ui| {
                 crate::dock_content::show(self, ui);
             });
+        // The auto-hidden bars, over the dock they float on: first the markers that say where the ones
+        // still tucked away are, then the bars that are out or sliding. Both are on `Order::Middle`,
+        // which is under the menus, tooltips and toasts the calls below put on `Order::Foreground`.
+        self.sidebars.paint_markers(ui.ctx(), tokens);
+        self.show_sidebar_floats(ui.ctx(), tokens);
         self.notices.show(ui.ctx(), &self.tokens);
         // **Last**, on the foreground layer: in this egui fork the last-allocated overlapping rect
         // wins hover and click (plan §9.2 step 8), so the menu is drawn after every panel, the dock
@@ -1967,13 +2000,9 @@ impl ZenApp {
         }
         match command {
             Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Command::ActionLog => self.model.log_panel = !self.model.log_panel,
-            Command::ToggleLeftDrawer => {
-                self.model.left_drawer.open = !self.model.left_drawer.open;
-            }
-            Command::ToggleRightDrawer => {
-                self.model.right_drawer.open = !self.model.right_drawer.open;
-            }
+            Command::ActionLog => self.toggle_log_panel(),
+            Command::ToggleLeftDrawer => self.toggle_sidebar(Sidebar::Places),
+            Command::ToggleRightDrawer => self.toggle_sidebar(Sidebar::Actions),
             Command::SingleLayout => self.set_layout(panes_for(LayoutMode::Single)),
             // Go's F3/F4 *toggle* (`setSplitView(!state.isSplit)`, `setQuadView(!state.isQuad)`,
             // `keyboard.js:194-195`), so the single pane is the chords' off-state — which is why
@@ -3240,8 +3269,9 @@ impl ZenApp {
             // (`keyboard.js:158`, `action-log.js:231`) — it does not also clear the selection.
             return;
         }
-        if self.model.log_panel {
-            self.model.log_panel = false;
+        if self.model.log_panel.is_shown() {
+            self.model
+                .set_sidebar_mode(Sidebar::History, SidebarMode::Off);
             return;
         }
         if let Some(tab) = self

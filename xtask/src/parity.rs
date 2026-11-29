@@ -21,7 +21,7 @@
 //! gate failure and not a silent gap.
 //!
 //! No GPU, no network, no pixel decode: this module reads file headers ([`crate::png`]) and text, and
-//! it is O(files) — 13 references, 15 baselines.
+//! it is O(files) — 13 references, 21 baselines.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -537,9 +537,10 @@ mod tests {
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(report.matched, 13, "one baseline per frozen reference");
         assert_eq!(
-            report.port_only, 6,
+            report.port_only, 8,
             "the empty-shell frame, the open address field, the sidebar's folder menu, the \
-             navigation bar's parent menu and the two switcher panels are ours alone"
+             navigation bar's parent menu, the two switcher panels and the two auto-hide frames \
+             are ours alone"
         );
         assert_eq!(report.orphans, 0);
         assert_eq!(report.unmatched, 0);

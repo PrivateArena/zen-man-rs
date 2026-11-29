@@ -18,6 +18,7 @@ use zenman_core::store::config::{LayoutMode, ThemeMode};
 
 use crate::app::ZenApp;
 use crate::dock::{self, ApplyReport, Dock};
+use crate::state::SidebarMode;
 
 /// The shell state [`Persisted::autosave`] mirrors into the store each frame (assembled by the
 /// app, which is why it is a value and not a borrow of `ZenApp`).
@@ -27,12 +28,12 @@ pub struct ShellSnapshot {
     pub layout: LayoutMode,
     /// The theme choice.
     pub theme: ThemeMode,
-    /// Left drawer open.
-    pub left_drawer: bool,
-    /// Right drawer open.
-    pub right_drawer: bool,
-    /// Action-log panel open.
-    pub log_panel: bool,
+    /// Left drawer's mode.
+    pub left_drawer: SidebarMode,
+    /// Right drawer's mode.
+    pub right_drawer: SidebarMode,
+    /// Action-log panel's mode.
+    pub log_panel: SidebarMode,
     /// The serialised dock, when it can be serialised.
     pub dock: Option<String>,
 }
@@ -49,12 +50,16 @@ pub struct ShellSettings {
     pub layout: LayoutMode,
     /// The theme choice.
     pub theme: ThemeMode,
-    /// Left drawer open.
-    pub left_drawer: bool,
-    /// Right drawer open.
-    pub right_drawer: bool,
-    /// Action-log slide-in open.
-    pub log_panel: bool,
+    /// Left drawer's mode (a file written before auto-hide stores `true`/`false` — see
+    /// [`mode_or_legacy_bool`]).
+    #[serde(deserialize_with = "mode_or_legacy_bool")]
+    pub left_drawer: SidebarMode,
+    /// Right drawer's mode.
+    #[serde(deserialize_with = "mode_or_legacy_bool")]
+    pub right_drawer: SidebarMode,
+    /// Action-log slide-in's mode.
+    #[serde(deserialize_with = "mode_or_legacy_bool")]
+    pub log_panel: SidebarMode,
     /// The serialised `Workspace<DockId>` (divider positions included) as **JSON text**, or `None`
     /// for "default". Text, not `Value`: the settings file is TOML (`craft-settings`), and TOML
     /// cannot carry a `serde_json::Value` — a measured fork-integration fact, recorded in §9.2.
@@ -65,6 +70,26 @@ impl Settings for ShellSettings {
     const APP_ID: &'static str = "zenman";
     const SCHEMA_VERSION: u32 = 1;
     // No migrations yet; version 1 is the first file this build writes.
+}
+
+/// A sidebar's stored mode: the mode's own name, or the `true`/`false` of a file written before
+/// the auto-hide state existed. `true` is the docked bar, which is the only *open* Go could draw;
+/// auto-hide is never inferred, so a restart comes back exactly as the user left it.
+fn mode_or_legacy_bool<'d, D>(deserializer: D) -> Result<SidebarMode, D::Error>
+where
+    D: serde::Deserializer<'d>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Legacy(bool),
+        Mode(SidebarMode),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Legacy(true) => SidebarMode::On,
+        Stored::Legacy(false) => SidebarMode::Off,
+        Stored::Mode(mode) => mode,
+    })
 }
 
 /// The open seam: `Location::Dir` from the binary (its `--config` override already resolved),
@@ -102,9 +127,9 @@ impl Persisted {
         let saved = self.settings.get();
         app.model.layout = saved.layout;
         app.theme = saved.theme;
-        app.model.left_drawer.open = saved.left_drawer;
-        app.model.right_drawer.open = saved.right_drawer;
-        app.model.log_panel = saved.log_panel;
+        app.model.left_drawer.mode = saved.left_drawer;
+        app.model.right_drawer.mode = saved.right_drawer;
+        app.model.log_panel.mode = saved.log_panel;
         let default = dock::default_workspace(saved.layout);
         match &saved.dock {
             None => {

@@ -46,7 +46,10 @@ use zenman_ui::keymap::{Chord, Command};
 use zenman_ui::menus::MenuTarget;
 use zenman_ui::panels::file_pane::PaneCommand;
 use zenman_ui::panels::switcher::SwitchKind;
-use zenman_ui::state::{GroupTarget, GroupVerb, Tab, TabId, TabSelKind, panes_for, quad_slots};
+use zenman_ui::sidebars::Sidebar;
+use zenman_ui::state::{
+    GroupTarget, GroupVerb, SidebarMode, Tab, TabId, TabSelKind, panes_for, quad_slots,
+};
 use zenman_ui::theme::Tokens;
 
 const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
@@ -110,6 +113,16 @@ enum Scene {
     Address { tag: &'static str },
     /// The navigation bar's parent menu, open over the pane's listing.
     AppMenu { tag: &'static str },
+    /// An auto-hidden sidebar (`sidebars.rs`), the two frames the feature has: tucked away behind its
+    /// amber marker, and floating out over the listing it holds no room for.
+    AutoHide {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+        /// Which edge the bar belongs to.
+        side: Side,
+        /// Whether the pointer is on the bar's hot edge, which is what separates the two artefacts.
+        out: bool,
+    },
     /// The recent-tab switcher panel of `docs/tab-switcher-design.md`, **held open by its chord**
     /// over a single pane with four tabs — the tabs list (<kbd>Ctrl+Tab</kbd>) or the groups list
     /// (<kbd>Alt+Z</kbd>).
@@ -169,6 +182,8 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("17-parent-menu.png", "", "the navigation bar's parent menu, open over the listing — ours alone: the reference toolbar has no second level, so nothing shows one"),
     ("18-recent-tabs.png", "", "the recent-tabs panel held open by Ctrl+Tab — ours alone: Go's overlay was HTML/CSS and its trigger was Shift+Tab, and nothing in docs/parity/ shows a held-modifier panel"),
     ("19-recent-groups.png", "", "the same panel over the pane's tab groups, held open by Alt+Z — ours alone: no reference screenshot shows the overlay at all, let alone over groups"),
+    ("20-autohide-floating.png", "", "the places drawer floating over the listing it holds no room for — ours alone: Go's drawers could only dock or vanish, so the auto-hide state has no reference frame"),
+    ("21-autohide-edge.png", "", "the amber marker a tucked-away custom-actions drawer leaves at the frame's edge — ours alone: the state did not exist in Go"),
 ];
 
 /// The `REFERENCE_MAP` row of one baseline: its Go reference (empty when it has none) and the note.
@@ -216,6 +231,8 @@ impl Scene {
             Self::QuickFind { .. } => "14-quick-find.png",
             Self::Address { .. } => "15-address-bar.png",
             Self::AppMenu { .. } => "17-parent-menu.png",
+            Self::AutoHide { out: true, .. } => "20-autohide-floating.png",
+            Self::AutoHide { .. } => "21-autohide-edge.png",
             Self::Switcher {
                 kind: SwitchKind::Tabs,
                 ..
@@ -239,6 +256,7 @@ impl Scene {
             | Self::Address { tag }
             | Self::AppMenu { tag }
             | Self::Switcher { tag, .. }
+            | Self::AutoHide { tag, .. }
             | Self::Index { tag, .. } => tag,
         }
     }
@@ -279,6 +297,14 @@ impl Scene {
                 if *view == ViewMode::Grid {
                     app.run_command(PaneSlot::Left, PaneCommand::ToggleGrid);
                 }
+            }
+            Self::AutoHide { tag, side, .. } => {
+                // A populated listing, because the artefact's whole point is a bar *over* one.
+                app.set_layout(panes_for(LayoutMode::Single));
+                let path = fixture_path(&common::listing_tree(tag));
+                app.open_tab(PaneSlot::Left, path);
+                app.model
+                    .set_sidebar_mode(autohide_side(*side), SidebarMode::AutoHide);
             }
             Self::Split { tag } => {
                 let tree = common::listing_tree(tag);
@@ -520,6 +546,7 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
         Scene::QuickFind { .. } => drive_quick_find(&mut harness),
         Scene::Address { .. } => drive_address(&mut harness),
         Scene::AppMenu { .. } => drive_app_menu(&mut harness),
+        Scene::AutoHide { side, out, .. } => drive_auto_hide(&mut harness, *side, *out),
         Scene::Switcher { kind, .. } => drive_switcher(&mut harness, *kind),
         Scene::Index { running, .. } => drive_index(&mut harness, *running),
     }
@@ -543,6 +570,25 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
             harness.state().switcher.is_some(),
             "the rendered frame still shows the {} panel — the chord was never released",
             kind.title()
+        );
+    }
+    if let Scene::AutoHide { side, out, .. } = scene {
+        // One frame of a state machine, so the frame that got painted has to still be in it: a baseline
+        // of the bar tucked away would otherwise be published as the floating one.
+        let slot = harness
+            .state()
+            .sidebars
+            .slot(autohide_side(*side))
+            .expect("the scene's bar is auto-hidden");
+        assert_eq!(
+            slot.revealed,
+            *out,
+            "the painted frame shows the bar {}",
+            if *out { "out" } else { "tucked away" }
+        );
+        assert!(
+            (slot.frac - f32::from(*out)).abs() < 0.01,
+            "and the slide has settled: the artefact is a state, not a mid-frame of a transition"
         );
     }
     if let Scene::ActionLog { .. } = scene {
@@ -765,7 +811,7 @@ fn drive_drawer(harness: &mut Harness<'static, ZenApp>, side: Side) {
     );
     settle(harness);
     let model = &harness.state().model;
-    let (left, right) = (model.left_drawer.open, model.right_drawer.open);
+    let (left, right) = (model.left_drawer.is_shown(), model.right_drawer.is_shown());
     match side {
         Side::Left => assert!(
             left && !right,
@@ -866,7 +912,10 @@ fn drive_action_log(harness: &mut Harness<'static, ZenApp>, tag: &'static str) {
         h.state().log.page.rows.len() >= 2
     });
     let page = &harness.state().log.page;
-    assert!(harness.state().model.log_panel, "the panel is open");
+    assert!(
+        harness.state().model.log_panel.is_shown(),
+        "the panel is open"
+    );
     assert!(page.total >= 2, "the log holds both mkdirs: {}", page.total);
     assert!(
         page.rows.iter().any(|r| r.action == "mkdir"),
@@ -915,6 +964,34 @@ fn freeze_log_panel(harness: &mut Harness<'static, ZenApp>) {
 }
 
 /// `11`/`12-context-menu`: the right-click a user makes — on a row, and on the empty band.
+/// The [`Side`] of [`Scene::AutoHide`] as the frame names the bar: the places drawer on the left, the
+/// custom-actions drawer on the right.
+fn autohide_side(side: Side) -> Sidebar {
+    match side {
+        Side::Left => Sidebar::Places,
+        Side::Right => Sidebar::Actions,
+    }
+}
+
+/// Park the pointer where one of the two artefacts needs it: in the hot edge of the bar, which pulls it
+/// out, or in the middle of the dock, which leaves only the marker.
+fn drive_auto_hide(harness: &mut Harness<'static, ZenApp>, side: Side, out: bool) {
+    settle(harness);
+    let at = match (side, out) {
+        (Side::Left, true) => egui::Pos2::new(1.0, 400.0),
+        (Side::Right, true) => egui::Pos2::new(SIZE.x - 1.0, 400.0),
+        (Side::Left, false) | (Side::Right, false) => egui::Pos2::new(SIZE.x * 0.5, 400.0),
+    };
+    for _ in 0..3 {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(at));
+        harness.run();
+    }
+    settle(harness);
+}
+
 fn drive_menu(harness: &mut Harness<'static, ZenApp>, at: MenuAt) {
     settle(harness);
     match at {
@@ -1550,6 +1627,36 @@ fn right_drawer_snapshot_renders_or_skips_with_a_reason() {
     };
     let Some(image) = render(&scene) else { return };
     assert_covers(&image, 0.2, "a listing with the custom-actions drawer open");
+}
+
+#[test]
+fn autohide_floating_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::AutoHide {
+        tag: "snap-autohide",
+        side: Side::Left,
+        out: true,
+    };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(
+        &image,
+        0.2,
+        "a listing with the places drawer floating over it",
+    );
+}
+
+#[test]
+fn autohide_edge_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::AutoHide {
+        tag: "snap-autohide-edge",
+        side: Side::Right,
+        out: false,
+    };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(
+        &image,
+        0.2,
+        "a listing with a tucked-away drawer and its edge marker",
+    );
 }
 
 #[test]

@@ -38,6 +38,7 @@ use zenman_core::store::config::{
 };
 
 use crate::app::ZenApp;
+use crate::sidebars::Sidebar;
 use crate::state::{GroupId, TabGroup};
 use crate::theme::Tokens;
 use crate::widgets::{disk_meter, toast};
@@ -62,12 +63,13 @@ pub enum HeaderCommand {
     },
     /// Delete a stored workspace. Destructive, so the shell answers it with a `Confirm`.
     Delete(String),
-    /// Show / hide the action-history slide-in (the navigation bar's `history` button).
-    ToggleLog,
-    /// Show / hide the places drawer.
-    ToggleLeftDrawer,
-    /// Show / hide the custom-actions drawer.
-    ToggleRightDrawer,
+    /// Cycle the action-history slide-in: hidden → docked → auto-hide (the navigation bar's
+    /// `history` button; the chord still closes — see [`ZenApp::toggle_log_panel`]).
+    CycleLog,
+    /// Cycle the places drawer.
+    CycleLeftDrawer,
+    /// Cycle the custom-actions drawer.
+    CycleRightDrawer,
     /// The `F3` chord's button: the two-pane grid, or the single pane.
     ToggleSplit,
     /// The `F4` chord's button: the four-pane grid.
@@ -523,13 +525,9 @@ impl ZenApp {
                 HeaderCommand::Rename(name) => self.rename_workspace_prompt(&name),
                 HeaderCommand::RenameTo { from, to } => self.rename_workspace(&from, &to),
                 HeaderCommand::Delete(name) => self.confirm_delete_workspace(&name),
-                HeaderCommand::ToggleLog => self.toggle_log_panel(),
-                HeaderCommand::ToggleLeftDrawer => {
-                    self.model.left_drawer.open = !self.model.left_drawer.open;
-                }
-                HeaderCommand::ToggleRightDrawer => {
-                    self.model.right_drawer.open = !self.model.right_drawer.open;
-                }
+                HeaderCommand::CycleLog => self.cycle_sidebar(Sidebar::History),
+                HeaderCommand::CycleLeftDrawer => self.cycle_sidebar(Sidebar::Places),
+                HeaderCommand::CycleRightDrawer => self.cycle_sidebar(Sidebar::Actions),
                 HeaderCommand::ToggleSplit => self.toggle_split_layout(),
                 HeaderCommand::ToggleQuad => self.toggle_quad_layout(),
                 HeaderCommand::ZoomIn => self.zoom.zoom_in(),

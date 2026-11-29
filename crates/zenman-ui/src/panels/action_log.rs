@@ -40,6 +40,7 @@ use zenman_core::services::action_log::{DEFAULT_LIMIT, LogPage, LogQuery, LogRow
 use zenman_core::session::Receipt;
 
 use crate::app::ZenApp;
+use crate::sidebars::Sidebar;
 use crate::theme::Tokens;
 use crate::widgets::toast;
 
@@ -57,8 +58,6 @@ pub enum LogCommand {
     Older,
     /// The previous (newer) page.
     Newer,
-    /// The panel's `×` — Go's `H` chord closes it too.
-    Close,
 }
 
 /// The panel's state.
@@ -146,7 +145,6 @@ impl LogPanel {
                 self.dirty = true;
                 None
             }
-            LogCommand::Close => None,
         }
     }
 }
@@ -154,7 +152,7 @@ impl LogPanel {
 /// Refresh the page if it is due (see the module docs for why this is not per-frame).
 pub fn tick(app: &mut ZenApp) {
     let now = Instant::now();
-    if !app.model.log_panel || !app.log.wants_query(now) {
+    if !app.model.log_panel.is_shown() || !app.log.wants_query(now) {
         return;
     }
     let query = app.log.query();
@@ -176,7 +174,7 @@ pub fn show(app: &mut ZenApp, ui: &mut Ui) {
     let tokens = app.tokens;
     let mut commands: Vec<LogCommand> = Vec::new();
     let page = app.log.page.clone();
-    let expanded = &app.log.expanded;
+    let expanded = app.log.expanded.clone();
     Frame::new()
         .fill(tokens.bg_sidebar)
         .inner_margin(Margin::same(tokens.dialog_padding as i8))
@@ -184,9 +182,10 @@ pub fn show(app: &mut ZenApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(TITLE).color(tokens.text_main).strong());
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").clicked() {
-                        commands.push(LogCommand::Close);
-                    }
+                    // Go's `×`, and now the same pair the two drawers carry: close, and the lamp that
+                    // cycles the state (`sidebars.rs`). The panel used to be the one bar with a close
+                    // button and no state; the drawers had the state in the ribbon and no close here.
+                    crate::sidebars::header_buttons(ui, app, Sidebar::History, &tokens);
                 });
             });
             ui.label(
@@ -242,9 +241,6 @@ pub fn show(app: &mut ZenApp, ui: &mut Ui) {
     for command in commands {
         if let Some(id) = app.log.apply(command.clone()) {
             app.revert_record(id);
-        }
-        if command == LogCommand::Close {
-            app.model.log_panel = false;
         }
     }
 }
@@ -400,12 +396,11 @@ impl ZenApp {
         }
     }
 
-    /// Toggle the drawer from the navigation bar's `history` button (Go's `#history-btn`).
+    /// Close / open the drawer from the `H` chord (Go's `#history-btn`): the chord still toggles
+    /// straight to hidden, while the ribbon's button cycles through the docked and auto-hide
+    /// states (`nav_bar.rs`, `sidebars.rs`).
     pub fn toggle_log_panel(&mut self) {
-        self.model.log_panel = !self.model.log_panel;
-        if self.model.log_panel {
-            self.log.mark_dirty();
-        }
+        self.toggle_sidebar(Sidebar::History);
     }
 }
 

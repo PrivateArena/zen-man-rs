@@ -22,7 +22,7 @@ use zenman_core::store::config::{LayoutMode, PaneSlot, ZenConfig};
 use zenman_ui::app::ZenApp;
 use zenman_ui::panels::action_log;
 use zenman_ui::panels::side_panel::{self, SidePanelCommand};
-use zenman_ui::state::panes_for;
+use zenman_ui::state::{DrawerState, SidebarMode, panes_for};
 use zenman_ui::theme::Tokens;
 
 fn app(tag: &str, dir: &Path) -> ZenApp {
@@ -292,7 +292,7 @@ fn the_history_panel_uses_gos_vocabulary_and_a_real_permanent_record() {
             app.session.next_origin(),
         )
         .unwrap_or_else(|e| panic!("delete: {}", e.user_message()));
-    app.model.log_panel = true;
+    app.model.log_panel = DrawerState::shown(SidebarMode::On);
     settle(|| {
         app.log.mark_dirty();
         action_log::tick(&mut app);
@@ -458,7 +458,7 @@ fn right_clicking_a_drawer_row_opens_the_folder_menu_for_that_row() {
         ("drive", disk.label.clone(), disk.mount_point.clone()),
     ];
 
-    app.model.left_drawer.open = true;
+    app.model.left_drawer.mode = SidebarMode::On;
     let listing = shown_path(&app, PaneSlot::Left).expect("the tab has a directory");
     let mut harness = drawer_harness(app);
     for (kind, label, path) in wanted {
@@ -517,7 +517,7 @@ fn the_drawer_menu_offers_the_folder_items_in_gos_order() {
         .first()
         .cloned()
         .expect("a root filesystem");
-    app.model.left_drawer.open = true;
+    app.model.left_drawer.mode = SidebarMode::On;
     let mut harness = drawer_harness(app);
 
     let at = row_at(&mut harness, &disk.label);
@@ -555,7 +555,7 @@ fn the_drawer_menu_opens_the_row_in_a_new_tab() {
         .first()
         .cloned()
         .expect("a root filesystem");
-    app.model.left_drawer.open = true;
+    app.model.left_drawer.mode = SidebarMode::On;
     let mut harness = drawer_harness(app);
     let before = harness.state().model.panes[&PaneSlot::Left].tabs.len();
 

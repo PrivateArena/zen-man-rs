@@ -17,7 +17,7 @@ use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{LayoutMode, PaneSlot};
 use zenman_ui::app::ZenApp;
 use zenman_ui::panels::action_log::{self, LogCommand, LogPanel};
-use zenman_ui::state::panes_for;
+use zenman_ui::state::{DrawerState, SidebarMode, panes_for};
 
 fn scratch(tag: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -58,7 +58,7 @@ fn mkdir_and_id(app: &mut ZenApp, dir: &AbsPath, name: &str) -> i64 {
 
 /// Drive the panel's own refresh (event-dirty or poll-due), exactly as `logic` does.
 fn refresh(app: &mut ZenApp, offset: usize) {
-    app.model.log_panel = true;
+    app.model.log_panel = DrawerState::shown(SidebarMode::On);
     app.log.offset = offset;
     app.log.mark_dirty();
     action_log::tick(app);
@@ -245,7 +245,7 @@ fn an_empty_log_says_so_in_words() {
     common::remove_tree(&root);
     std::fs::create_dir_all(&root).expect("fixture directory");
     let mut app = app("log-empty", &root);
-    app.model.log_panel = true;
+    app.model.log_panel = DrawerState::shown(SidebarMode::On);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1400.0, 800.0))
         .with_max_steps(64)

@@ -15,7 +15,7 @@ use egui_kittest::kittest::Queryable;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{LayoutMode, PaneSlot};
 use zenman_ui::app::ZenApp;
-use zenman_ui::state::{Tab, panes_for, quad_slots};
+use zenman_ui::state::{SidebarMode, Tab, panes_for, quad_slots};
 
 /// One harness, sized like the real window, with the SVG loaders installed the way `apps/zenman`
 /// installs them (so icon painting exercises the real registry path).
@@ -284,18 +284,31 @@ fn menu_is_open(harness: &Harness<'static, ZenApp>) -> bool {
 fn drawers_toggle_from_their_ribbon_buttons() {
     let mut harness = harness();
     harness.run();
-    assert!(!harness.state().model.left_drawer.open);
+    assert_eq!(harness.state().model.left_drawer.mode, SidebarMode::Off);
+    // The ribbon *cycles*: the first click docks (the chord, `H`/`Ctrl+B`, still just opens).
     click_chrome(&mut harness, "places");
-    assert!(harness.state().model.left_drawer.open);
+    assert_eq!(
+        harness.state().model.left_drawer.mode,
+        SidebarMode::On,
+        "the first cycle click docks the places drawer"
+    );
     // Step 15b: the drawers hold their real content — Go's section titles (uppercase, per
     // `.sidebar-section-title`) and the history panel's Go title.
     harness.get_by_label("PLACES");
     click_chrome(&mut harness, "custom actions");
-    assert!(harness.state().model.right_drawer.open);
+    assert_eq!(
+        harness.state().model.right_drawer.mode,
+        SidebarMode::On,
+        "the first cycle click docks the custom-actions drawer"
+    );
     // Go's right drawer is headed by its own `.sidebar-header h2`, not by a section title.
     harness.get_by_label("Custom Actions");
     click_chrome(&mut harness, "history");
-    assert!(harness.state().model.log_panel);
+    assert_eq!(
+        harness.state().model.log_panel.mode,
+        SidebarMode::On,
+        "the first cycle click docks the history panel"
+    );
     harness.get_by_label("Action History");
     // The left drawer's header is Go's `Zen-Man` (`index.html:21`) — the product name belongs to the
     // drawer and the window title, not to the global header.
