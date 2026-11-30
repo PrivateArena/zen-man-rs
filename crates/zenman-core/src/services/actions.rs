@@ -344,8 +344,11 @@ pub fn substitute_for(os: Os, template: &str, ctx: &ActionContext) -> String {
                 rest = &after_brace[token.len()..];
             }
             None => {
+                // A brace that starts no token is literal (Go's `ReplaceAll` left it alone). Copy it
+                // *and step past it* — leaving `rest` at the brace would re-find it at offset 0 and
+                // spin forever, which is what hung the frame on a half-typed `{` in the editor.
                 out.push('{');
-                rest = after_brace;
+                rest = &after_brace[1..];
             }
         }
     }
@@ -612,6 +615,21 @@ mod tests {
         assert!(
             patterns_match("b.JS", " *.css, *.js "),
             "comma list, trimmed"
+        );
+    }
+
+    #[test]
+    fn a_stray_brace_is_literal_and_terminates_the_scan() {
+        // The hang: `rest` used to stay at the brace, so `find('{')` kept returning 0.
+        let ctx = ActionContext::background(None);
+        assert_eq!(substitute_for(Os::Linux, "{", &ctx), "{");
+        assert_eq!(substitute_for(Os::Linux, "echo {", &ctx), "echo {");
+        assert_eq!(substitute_for(Os::Linux, "{{{", &ctx), "{{{");
+        assert_eq!(substitute_for(Os::Linux, "{dir", &ctx), "{dir");
+        assert_eq!(substitute_for(Os::Linux, "{dir} {", &ctx), " {");
+        assert_eq!(
+            substitute_for(Os::Linux, "a {b} c {d}", &ctx),
+            "a {b} c {d}"
         );
     }
 

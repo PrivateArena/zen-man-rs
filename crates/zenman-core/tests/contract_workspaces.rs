@@ -566,6 +566,13 @@ fn substitution_quotes_every_value_and_never_re_reads_a_substituted_one() {
         actions::substitute_for(Os::Linux, "x {file};y", &ActionContext::background(None)),
         "x ;y"
     );
+    // A brace that starts no token stays literal (Go's seven `ReplaceAll` calls never touched it) and,
+    // above all, *terminates* the scan — the editor previews on every keystroke, so a template that
+    // is still being typed (`{`, `{tar`) must not spin the frame.
+    for partial in ["{", "echo {", "{{{", "{dir", "a {b} c", "x {name}"] {
+        let got = actions::substitute_for(Os::Linux, partial, &c);
+        assert_eq!(got, partial.replace("{name}", "'normal.txt'"), "{partial}");
+    }
 }
 
 #[test]
