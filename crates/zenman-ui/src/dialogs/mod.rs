@@ -64,6 +64,11 @@ use crate::theme::Tokens;
 /// focused pane (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogKind {
+    /// `Prompt` → `Session::create_file`.
+    NewFile {
+        /// The pane whose directory is the parent.
+        slot: PaneSlot,
+    },
     /// `Prompt` → `Session::mkdir`.
     NewFolder {
         /// The pane whose directory is the parent.

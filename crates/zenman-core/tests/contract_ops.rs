@@ -1039,6 +1039,8 @@ use zenman_core::history::revert::{self as revert_ops, RevertReport};
 use zenman_core::index::intent::{IndexIntent, IndexOp, RecordingIntent};
 use zenman_core::mode::{self, ModeBits};
 use zenman_core::ops::chmod::{self, ChmodReq, Recursive};
+use zenman_core::ops::create_file::CreateFileReq;
+use zenman_core::ops::create_file::DEFAULT_FILE_MODE;
 use zenman_core::ops::delete::{DeleteMode, DeleteOutcome, DeleteReport, DeleteReq};
 use zenman_core::ops::mkdir::DEFAULT_DIR_MODE;
 use zenman_core::ops::mkdir::MkdirReq;
@@ -1941,6 +1943,105 @@ fn mkdir_makes_the_dir_returns_the_row_and_collides_honestly() {
         !root.join("escape").exists(),
         "and nothing was created outside the tree"
     );
+    let _ = remove_tree(&root);
+}
+
+// ── create_file ────────────────────────────────────────────────────────────────────────────────
+
+/// The file twin of the `mkdir` case above — **port-only**: Go never created a file, so there is no
+/// golden to cross-check, only the row, the mode, and the refusals the folder path already proves.
+#[test]
+fn create_file_makes_an_empty_regular_file_and_collides_honestly() {
+    let root = temp_dir("create-file");
+    let mut session = open_session(&root);
+    let tree = mkdir(&root.join("tree"));
+    let intent = Arc::new(RecordingIntent::new());
+    session.set_intent(Arc::clone(&intent) as Arc<dyn IndexIntent>);
+
+    let origin = session.next_origin();
+    let entry = session
+        .create_file(
+            &CreateFileReq {
+                dest: tree.clone(),
+                name: "made.txt".to_string(),
+                mode: DEFAULT_FILE_MODE,
+            },
+            origin,
+        )
+        .expect("the file is made");
+    assert_eq!(entry.name, "made.txt");
+    assert!(!entry.is_dir, "a file, not a directory");
+    assert_eq!(entry.size, 0, "touched empty: `stat` says zero bytes");
+    let made = root.join("tree/made.txt");
+    assert!(made.is_file(), "and the bytes agree");
+    #[cfg(unix)]
+    assert_eq!(
+        mode_of(&made) & 0o600,
+        0o600,
+        "0644 & ~umask — the umask applies to `open(2)`'s mode exactly as it does to `mkdir(2)`'s"
+    );
+
+    let _ = session.poll();
+    let changed = dir_changed(&session.dirs().flush_invalidations());
+    assert!(
+        changed
+            .iter()
+            .any(|(p, o)| *p == fskey(&tree) && *o == Some(origin)),
+        "the parent listing is stale now: {changed:?}"
+    );
+    assert!(
+        intent
+            .recorded()
+            .contains(&IndexOp::Created { path: abs(&made) })
+    );
+
+    // The record: the port's own action byte, the `mkdir` shape (no sources, dest + name).
+    let record = session
+        .log_recent(None)
+        .expect("the log")
+        .records
+        .into_iter()
+        .next()
+        .expect("one record");
+    assert_eq!(record.action, ActionType::TOUCH);
+    assert_eq!(record.action_str(), "touch");
+    assert!(record.sources.is_empty(), "a touch logs no sources");
+    assert_eq!(record.dest, tree.to_string_lossy());
+    assert_eq!(record.name, "made.txt");
+    assert!(record.is_reversible());
+
+    // The collision is the typed one, the illegal name never reaches the filesystem, and a
+    // destination spelled inside a store is refused the way `paste` refuses it.
+    let again = session
+        .create_file(
+            &CreateFileReq::new(tree.clone(), "made.txt"),
+            session.next_origin(),
+        )
+        .expect_err("a taken name is a typed collision");
+    assert_eq!(again.kind(), "already_exists");
+    let escape = session
+        .create_file(
+            &CreateFileReq::new(tree.clone(), "../escape"),
+            session.next_origin(),
+        )
+        .expect_err("`..` is not a file name");
+    assert_eq!(escape.kind(), "invalid_path");
+    assert!(
+        !root.join("escape").exists(),
+        "and nothing was created outside the tree"
+    );
+    write(
+        &root.join("pack.zip"),
+        b"not really an archive, and the name is enough",
+    );
+    let inner = root.join("pack.zip/inner");
+    let vfs = session
+        .create_file(
+            &CreateFileReq::new(abs(&inner), "never.txt"),
+            session.next_origin(),
+        )
+        .expect_err("a store is not a directory to write into");
+    assert_eq!(vfs.kind(), "vfs_readonly", "{vfs}");
     let _ = remove_tree(&root);
 }
 

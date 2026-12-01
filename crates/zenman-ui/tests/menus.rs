@@ -492,8 +492,8 @@ fn right_clicking_the_empty_space_opens_the_background_menu() {
     );
     assert_eq!(
         labels(&harness),
-        ["Paste", "Paste link", "New folder"],
-        "Go's empty-space menu (`context-menu.js:108-124`)"
+        ["Paste", "Paste link", "New file", "New folder"],
+        "Go's empty-space menu (`context-menu.js:108-124`), our `New file` above the folder row"
     );
     let rows = rows(&harness);
     assert_eq!(
@@ -501,7 +501,7 @@ fn right_clicking_the_empty_space_opens_the_background_menu() {
             .filter(|(_, on, _)| *on)
             .map(|(label, _, _)| label.as_str())
             .collect::<Vec<_>>(),
-        ["New folder"],
+        ["New file", "New folder"],
         "an empty clipboard greys both paste rows, it does not hide them"
     );
     assert_eq!(drawn_nodes(&harness, "Paste"), 1, "the menu is drawn");

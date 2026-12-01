@@ -10,7 +10,7 @@
 //! 0   4   magic  "ZMLG" = [0x5A,0x4D,0x4C,0x47]
 //! 4   8   id         i64 BE  (monotonic, assigned by the store, never by the encoder's caller)
 //! 12  8   timestamp  i64 BE  (Unix **nanoseconds**)
-//! 20  1   action     u8      (`ActionType`, any byte; 1..=8 are named)
+//! 20  1   action     u8      (`ActionType`, any byte; 1..=8 are Go's names, 9 is the port's `touch`)
 //! 21  1   status     u8      (`LogStatus`; 0 done, 1 reverted)
 //! 22  4   recLen     u32 BE  = 26 + body, i.e. magic+header+body, **excluding** the CRC
 //! 26      body       numSrc u16 BE, then [u16 BE len][raw bytes] per source, then dest, then name
@@ -142,7 +142,8 @@ pub fn verify_crc(frame: &[u8]) -> bool {
 /// The class of file operation a record describes (`api/log.go:22-33`).
 ///
 /// A newtype over `u8`, not an enum — see the module docs for why. Use the associated constants for
-/// the eight values Go knows; anything else round-trips and renders as the empty action name.
+/// the eight values Go knows plus the port's own ninth ([`ActionType::TOUCH`]); anything else
+/// round-trips and renders as the empty action name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ActionType(pub u8);
 
@@ -163,10 +164,16 @@ impl ActionType {
     pub const CHMOD: Self = Self(7);
     /// Symlinks created at dest — reversible (`ActionPasteLink`).
     pub const PASTE_LINK: Self = Self(8);
+    /// Empty file created — reversible while it still holds nothing (**port-only**: Go never created a
+    /// file). Go reads the byte as an unknown action (`""`) and never reverts it; the port names it so
+    /// its own log is honest, and `tests/contract_history.rs` pins that a Go-written frame with any
+    /// other byte still round-trips.
+    pub const TOUCH: Self = Self(9);
 
-    /// The eight known values, in numeric order: the iteration order of Go's `actionNames` map has no
-    /// meaning, so the port fixes one for UI lists and tests.
-    pub const KNOWN: [Self; 8] = [
+    /// The nine known values, in numeric order: the iteration order of Go's `actionNames` map has no
+    /// meaning, so the port fixes one for UI lists and tests. The ninth is the port's own — Go knows
+    /// eight.
+    pub const KNOWN: [Self; 9] = [
         Self::COPY,
         Self::PASTE_COPY,
         Self::PASTE_MOVE,
@@ -175,6 +182,7 @@ impl ActionType {
         Self::MKDIR,
         Self::CHMOD,
         Self::PASTE_LINK,
+        Self::TOUCH,
     ];
 
     /// Go's `actionNames` lookup: the empty string for an unknown byte (`api/log.go:35-44`+`:528`).
@@ -189,14 +197,16 @@ impl ActionType {
             6 => "mkdir",
             7 => "chmod",
             8 => "paste-link",
+            9 => "touch",
             _ => "",
         }
     }
 
-    /// `isReversible` (`api/log.go:596-602`). Exactly these five, and nothing else, may be reverted.
+    /// `isReversible` (`api/log.go:596-602`) — the five Go named — plus the port's `touch`, which is
+    /// reversible under the same "still empty" condition [`ActionType::MKDIR`]'s revert enforces.
     #[must_use]
     pub const fn is_reversible(self) -> bool {
-        matches!(self.0, 2 | 3 | 5 | 6 | 8)
+        matches!(self.0, 2 | 3 | 5 | 6 | 8 | 9)
     }
 }
 
@@ -433,6 +443,13 @@ impl ActionEntry {
     #[must_use]
     pub fn mkdir(dest: impl Into<String>, name: impl Into<String>) -> Self {
         Self::new(ActionType::MKDIR, Vec::new(), dest, name)
+    }
+
+    /// The `touch` shape — no sources, dest + name, the same frame [`ActionEntry::mkdir`] carries,
+    /// with the port's own action byte (**port-only**: Go never created a file, so it never logged one).
+    #[must_use]
+    pub fn touch(dest: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::new(ActionType::TOUCH, Vec::new(), dest, name)
     }
 }
 
@@ -900,17 +917,22 @@ mod tests {
             "mkdir",
             "chmod",
             "paste-link",
+            "touch",
         ]) {
             assert_eq!(a.name(), n);
         }
         assert_eq!(ActionType(0).name(), "");
-        assert_eq!(ActionType(9).name(), "");
-        assert!(!ActionType(9).is_reversible());
+        assert_eq!(ActionType(10).name(), "");
+        assert!(
+            ActionType(9).is_reversible(),
+            "the port's `touch` is its own"
+        );
+        assert_eq!(ActionType::TOUCH.name(), "touch");
         assert_eq!(ActionType::DELETE.name(), "delete");
         assert!(!ActionType::DELETE.is_reversible());
         assert!(!ActionType::COPY.is_reversible());
         assert!(!ActionType::CHMOD.is_reversible());
-        for k in [2, 3, 5, 6, 8] {
+        for k in [2, 3, 5, 6, 8, 9] {
             assert!(ActionType(k).is_reversible());
         }
         assert_eq!(LogStatus(0).name(), "done");

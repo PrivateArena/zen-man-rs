@@ -8,7 +8,8 @@
 //!   `window.prompt`, `context-menu.js:435`, and then in a second `alert()`);
 //! * **toasts stack** — N notices render as N cards, in posting order, newest last, each expiring on its
 //!   own clock, capped;
-//! * the three prompts that already had a home: `NewFolder` → `Session::mkdir`, the `Chmod` menu row →
+//! * the three prompts that already had a home: `NewFolder` → `Session::mkdir` and its file twin
+//!   `NewFile` → `Session::create_file`, the `Chmod` menu row →
 //!   `Session::chmod`, `PermanentDelete` → `Session::delete` behind plan **D6**'s answer;
 //! * the paste-conflict question, asked *before* anything is written, and each of its three answers.
 //!
@@ -469,7 +470,7 @@ fn new_folder_prompt_creates_the_directory() {
         dir.join("fresh-dir").is_dir()
     });
     assert!(!dialog_open(&harness), "the prompt closed on its answer");
-    assert!(harness.state().new_folder_request.is_none());
+    assert!(harness.state().name_prompt_slot.is_none());
 }
 
 #[test]
@@ -522,6 +523,101 @@ fn new_folder_prompt_cancel_creates_nothing() {
     assert!(!dialog_open(&harness));
     assert!(
         !dir.join("never-created").exists(),
+        "Cancel is not a silent Enter"
+    );
+}
+
+// ---------------------------------------------------------------------------- new file
+
+#[test]
+fn new_file_prompt_creates_the_file() {
+    let dir = tree("dlg-touch", &["neighbour.txt"]);
+    let mut harness = pane_harness("dlg-touch", &dir);
+    dispatch(&mut harness, PaneSlot::Left, Command::NewFile);
+    let opened = prompt(&harness);
+    assert_eq!(
+        opened.label, "Enter new file name:",
+        "the folder prompt's copy, aimed at a file"
+    );
+    assert_eq!(
+        opened.buffer, "untitled.txt",
+        "a default whose extension the opening selection leaves alone"
+    );
+    edit_prompt(&mut harness, "fresh.txt");
+    click(&mut harness, "Create");
+    common::settle_until(&mut harness, "the new file exists", |_| {
+        dir.join("fresh.txt").is_file()
+    });
+    assert_eq!(
+        std::fs::read(dir.join("fresh.txt")).expect("readable"),
+        b"",
+        "created empty — the whole promise of the row"
+    );
+    assert!(!dialog_open(&harness), "the prompt closed on its answer");
+    assert!(harness.state().name_prompt_slot.is_none());
+    let successes: Vec<String> = harness
+        .state()
+        .notices
+        .queued()
+        .iter()
+        .filter(|notice| notice.level == toast::Level::Success)
+        .map(|notice| notice.text.clone())
+        .collect();
+    assert!(
+        successes.iter().any(|text| text == "new file: fresh.txt"),
+        "the receipt toast names the new row: {successes:?}"
+    );
+}
+
+#[test]
+fn new_file_prompt_refuses_a_duplicate_name_inline() {
+    let dir = tree("dlg-touch-dupe", &["taken.txt"]);
+    let mut harness = pane_harness("dlg-touch-dupe", &dir);
+    dispatch(&mut harness, PaneSlot::Left, Command::NewFile);
+    edit_prompt(&mut harness, "taken.txt");
+    click(&mut harness, "Create");
+    assert!(
+        dialog_open(&harness),
+        "a taken name does not close the prompt"
+    );
+    assert!(
+        prompt(&harness)
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("already exists"),
+        "the refusal is inline, in the dialog that asked"
+    );
+    // Only the fixture file is in the tree, so nothing new appeared.
+    assert_eq!(std::fs::read_dir(&dir).expect("readable").count(), 1);
+}
+
+#[test]
+fn new_file_prompt_refuses_an_empty_name_inline() {
+    let dir = tree("dlg-touch-empty-line", &["only.txt"]);
+    let mut harness = pane_harness("dlg-touch-empty-line", &dir);
+    dispatch(&mut harness, PaneSlot::Left, Command::NewFile);
+    edit_prompt(&mut harness, "   ");
+    click(&mut harness, "Create");
+    assert!(
+        dialog_open(&harness),
+        "an empty name is refused, not created"
+    );
+    assert!(prompt(&harness).error.is_some());
+    assert_eq!(names(shown(&harness, PaneSlot::Left)), vec!["only.txt"]);
+}
+
+#[test]
+fn new_file_prompt_cancel_creates_nothing() {
+    let dir = tree("dlg-touch-cancel", &["only.txt"]);
+    let mut harness = pane_harness("dlg-touch-cancel", &dir);
+    dispatch(&mut harness, PaneSlot::Left, Command::NewFile);
+    edit_prompt(&mut harness, "never-created.txt");
+    click(&mut harness, "Cancel");
+    settle(&mut harness);
+    assert!(!dialog_open(&harness));
+    assert!(
+        !dir.join("never-created.txt").exists(),
         "Cancel is not a silent Enter"
     );
 }

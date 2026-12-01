@@ -474,7 +474,12 @@ pub fn file_menu(
                 item(Command::Paste, paste_here, icon_paste(ctx)),
                 item(Command::PasteLink, paste_link_here, Some("link")),
             ]];
-            groups.push(vec![item(Command::NewFolder, writable, Some("folder"))]);
+            groups.push(vec![
+                // `New file` sits directly above the folder row, in the same group — the port's
+                // addition to Go's folder-only creation menu.
+                item(Command::NewFile, writable, Some("file")),
+                item(Command::NewFolder, writable, Some("folder")),
+            ]);
             groups.push(custom);
             groups
         }
@@ -1495,6 +1500,7 @@ mod tests {
             Command::PasteLink => {
                 background.then_some(ctx.has_clipboard && writable && ctx.can_symlink)
             }
+            Command::NewFile => background.then_some(writable),
             Command::NewFolder => background.then_some(writable),
             Command::Cut | Command::Delete | Command::PermanentDelete => {
                 (!background).then_some(ctx.has_selection && writable)
@@ -1767,13 +1773,13 @@ mod tests {
             (
                 "0x00 background",
                 background(0x00),
-                "Paste-, Paste link- | New folder+",
+                "Paste-, Paste link- | New file+, New folder+",
             ),
             // a clipboard that can link, still nothing selected
             (
                 "0x04+0x20 background",
                 background(0x04 | 0x20),
-                "Paste+, Paste link+ | New folder+",
+                "Paste+, Paste link+ | New file+, New folder+",
             ),
             // one file selected: the whole write ladder is live
             (
@@ -1809,7 +1815,7 @@ mod tests {
             (
                 "0x04+0x10 background",
                 background(0x04 | 0x10),
-                "Paste-, Paste link- | New folder-",
+                "Paste-, Paste link- | New file-, New folder-",
             ),
             // the batch state: the rename row says what it is and cannot yet run
             (
@@ -1828,7 +1834,7 @@ mod tests {
             (
                 "0x7f background",
                 background(0x7f),
-                "Paste-, Paste link- | New folder-",
+                "Paste-, Paste link- | New file-, New folder-",
             ),
             // everything except the read-only store: the fully live menu
             (
@@ -1846,7 +1852,7 @@ mod tests {
             (
                 "0x6f background",
                 background(0x6f),
-                "Paste+, Paste link+ | New folder+",
+                "Paste+, Paste link+ | New file+, New folder+",
             ),
         ];
         for (name, actual, want) in table {
@@ -2009,15 +2015,26 @@ mod tests {
         }
         // Go's menu prints no shortcut for Paste Link (`context-menu.js:113-116`); ours prints the
         // real chord, because D7 says the table is the source. So the only rows without a hint are
-        // rows the table leaves unbound.
+        // rows the table leaves unbound — and the port's `New file` is the background row that is
+        // deliberately one of them (menu-only, the `Execute` case again).
         let bg = at(0x04, MenuTarget::Background);
-        assert!(
-            file_menu(&bg, &ActionContext::background(None), &[])
-                .iter()
-                .flatten()
-                .all(|spec| spec.hint(&keys).is_some()),
-            "every background row has a chord"
-        );
+        for spec in file_menu(&bg, &ActionContext::background(None), &[])
+            .iter()
+            .flatten()
+        {
+            let command = spec.command().expect("no custom actions passed");
+            if command == Command::NewFile {
+                assert!(
+                    spec.hint(&keys).is_none(),
+                    "`New file` is menu-only: the table has no chord for it and the row prints none"
+                );
+                continue;
+            }
+            assert!(
+                spec.hint(&keys).is_some(),
+                "every other background row has a chord: {command:?}"
+            );
+        }
     }
 
     #[test]
@@ -2173,7 +2190,8 @@ mod tests {
     }
 
     /// **D11, reviewed against the Go source rather than the report.** The background menu *is*
-    /// Paste / Paste Link / New Folder and nothing else: `context-menu.js:112-131` — the `else` arm of
+    /// Paste / Paste Link / New Folder — plus the port's `New file` above the folder row — and
+    /// nothing else: `context-menu.js:112-131` — the `else` arm of
     /// `showContextMenu` — emits exactly those three rows, and no `Select all` / `Invert selection` row
     /// exists anywhere in `frontend/` (`selectAll` is a `file-list.js` export reached by the
     /// `select-all` keyboard command, `keyboard.js:249`). The reference frame the defect cites
@@ -2182,7 +2200,7 @@ mod tests {
     /// it. Adding the block would be inventing a feature, so this test pins the shape Go has instead,
     /// and fails if anyone later "fixes" parity by adding one.
     #[test]
-    fn background_menu_is_go_three_rows_and_carries_no_selection_block() {
+    fn background_menu_is_go_three_rows_plus_our_new_file_and_carries_no_selection_block() {
         let ctx = at_bits([false; 8], MenuTarget::Background);
         let menu = background_menu(&ctx, &ActionContext::background(None), &[]);
         let rows: Vec<String> = menu
@@ -2191,8 +2209,8 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            vec!["Paste", "Paste link", "New folder"],
-            "Go's background menu, in Go's order"
+            vec!["Paste", "Paste link", "New file", "New folder"],
+            "Go's three empty-space rows (`context-menu.js:108-124`), with our `New file` in the group"
         );
         let shape = shape(&menu, &ctx);
         assert!(

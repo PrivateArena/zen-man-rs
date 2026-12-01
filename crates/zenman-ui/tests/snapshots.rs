@@ -195,7 +195,7 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("09-search-manager.png", "08-search-manager.png", "the Search Manager on a terminal index, empty query (D2/D3)"),
     ("10-index-running.png", "16-index-running.png", "the same dialog mid-rebuild: settings + progress, no stale toast (D4/D5)"),
     ("11-context-menu-file.png", "09-context-menu-file.png", "the row context menu, Go's item set with our chords"),
-    ("12-context-menu-background.png", "10-context-menu-background.png", "the background context menu, Go's three rows (D11)"),
+    ("12-context-menu-background.png", "10-context-menu-background.png", "the background context menu, Go's three rows plus our `New file` above the folder row (D11)"),
     ("13-batch-rename.png", "14-batch-rename.png", "the batch-rename preview table (D12)"),
     ("14-quick-find.png", "15-quick-find.png", "quick-find over a finished walk (D6)"),
     ("15-address-bar.png", "", "the address field open over its own path — ours alone: Go's bar was a native `<input>`, and no reference screenshot shows it open"),

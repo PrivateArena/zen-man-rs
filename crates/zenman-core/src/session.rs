@@ -43,6 +43,7 @@ use crate::jobs::{CancelToken, JobId, JobInfo, JobKind, JobRegistry, JobResult, 
 use crate::limits::Limits;
 use crate::ops::chmod::{self, ChmodReport, ChmodReq};
 use crate::ops::clipboard::{self, Clipboard, ClipboardStore};
+use crate::ops::create_file::{self, CreateFileReq};
 use crate::ops::delete::{self, DeleteReport, DeleteReq};
 use crate::ops::launch::{self, LaunchReport, RunKind};
 use crate::ops::mkdir::{self, MkdirReq};
@@ -1505,6 +1506,43 @@ impl Session {
             self.push(EngineEvent::Notice {
                 level: crate::events::NoticeLevel::Warn,
                 message: format!("mkdir log: {}", e.user_message()),
+            });
+        }
+        self.invalidate_from(
+            &FsPath::from_abs(req.dest.clone()),
+            ChangeCause::LocalJob,
+            origin,
+        );
+        self.note_index(IndexOp::Created { path: target });
+        Ok(entry)
+    }
+
+    // ------------------------------------------------------------------------------ create_file
+
+    /// Create one empty file and return the row a listing would show — [`Self::mkdir`]'s twin,
+    /// **port-only**: Go's background menu created folders only.
+    ///
+    /// Appends [`ActionEntry::touch`] with **no sources**, `dest` = the parent and `name` = the new
+    /// file (the record shape [`Self::mkdir`] logs, with the port's own action byte), invalidates the
+    /// parent and notes one [`IndexOp::Created`]. The archive refusal is read *as a store* through
+    /// [`guard::dest_store`] the way [`Self::paste`] reads it — the op's `from_abs` guard can never
+    /// answer "archive" (paste's comment names the fact), and this facade is the seam where a
+    /// store-typed destination is still text.
+    ///
+    /// # Errors
+    /// [`CoreError::VfsReadOnly`] for an archive destination, [`CoreError::InvalidPath`] (an illegal
+    /// name, `..` included), [`CoreError::PermissionDenied`] for an unwritable parent,
+    /// [`CoreError::AlreadyExists`] for a taken name, and the `open(2)` failure.
+    pub fn create_file(&self, req: &CreateFileReq, origin: Origin) -> Result<FileEntry, CoreError> {
+        let dest_path = guard::dest_store(self.inner.dirs.source().as_ref(), &req.dest);
+        guard::vfs_write_guard(&[&dest_path])?;
+        let entry = create_file::create_file(self.inner.env.as_ref(), req)?;
+        let target = req.target()?;
+        if let Err(e) = self.append_log(&ActionEntry::touch(req.dest.to_string_lossy(), &req.name))
+        {
+            self.push(EngineEvent::Notice {
+                level: crate::events::NoticeLevel::Warn,
+                message: format!("create file log: {}", e.user_message()),
             });
         }
         self.invalidate_from(

@@ -694,14 +694,16 @@ fn made_up(id: i64, action: ActionType) -> ActionRecord {
 
 #[test]
 fn a_revert_of_every_reversible_action_type_reuses_the_frame() {
-    // `log_revert.go` handles five action types; the capture froze only the `mkdir` one. The *log* side
-    // of a revert is identical for all five, and it is what this step owns.
+    // `log_revert.go` handles five action types and the port's `touch` is the sixth; the capture
+    // froze only the `mkdir` one. The *log* side of a revert is identical for all six, and it is
+    // what this step owns.
     let reversible = [
         ActionType::PASTE_COPY,
         ActionType::PASTE_MOVE,
         ActionType::RENAME,
         ActionType::MKDIR,
         ActionType::PASTE_LINK,
+        ActionType::TOUCH,
     ];
     for (i, action) in reversible.iter().enumerate() {
         let mut rec = made_up(i as i64 + 1, *action);
@@ -752,6 +754,104 @@ fn a_revert_of_every_reversible_action_type_reuses_the_frame() {
         back.sources.len(),
         "the sniff at api/log_revert.go:110"
     );
+}
+
+#[test]
+fn a_touch_record_round_trips_and_is_reversible() {
+    // The port's own action byte. Go reads 9 as an unknown action (`action_str: ""` on its side)
+    // and never reverts it, so nothing about the *bytes* depends on the name existing: the frame
+    // is the `mkdir` shape with one header byte changed.
+    let dir = temp_dir("touch-codec");
+    let path = dir.join("action.log");
+    let mut store = ActionLogStore::open(&path).expect("open");
+    let range = store
+        .append(&[ActionEntry::touch("/tree", "made.txt")])
+        .expect("appended");
+    let read = store.read_range(range.start, range.end).expect("read back");
+    assert_eq!(read.len(), 1);
+    let record = &read[0];
+    assert_eq!(record.action, ActionType::TOUCH);
+    assert_eq!(
+        record.action,
+        ActionType(9),
+        "the ninth byte value, after Go's eight"
+    );
+    assert_eq!(record.action_str(), "touch");
+    assert!(
+        record.is_reversible(),
+        "reversible while the file holds nothing"
+    );
+    assert!(
+        record.sources.is_empty(),
+        "a touch logs no sources, like its mkdir twin"
+    );
+    assert_eq!(record.dest, "/tree");
+    assert_eq!(record.name, "made.txt");
+    // Byte-identity: the frame the store wrote is exactly the frame a re-encode produces.
+    let raw = fs::read(&path).expect("the log");
+    assert_eq!(
+        codec::encode_vec(record).expect("re-encodes to the same bytes"),
+        raw
+    );
+    cleanup(&dir);
+}
+
+/// The filesystem half of the port's `touch` revert: the empty file the log names goes back, and a
+/// file that has gained bytes since stays exactly where it is — the `mkdir` revert's data-loss
+/// guard (`log_revert.go:160-162`), on a file.
+#[test]
+fn reverting_an_empty_touch_removes_the_file_and_a_written_one_refuses() {
+    let dir = temp_dir("revert-touch");
+    let tree = dir.join("tree");
+    fs::create_dir_all(&tree).expect("tree");
+    fs::write(tree.join("empty.txt"), b"").expect("empty");
+    fs::write(tree.join("filled.txt"), b"the user wrote into it since").expect("filled");
+    let record = |name: &str| ActionRecord {
+        id: 1,
+        timestamp: chrono::DateTime::from_timestamp(1_794_991_944, 369_498_928).expect("in range"),
+        action: ActionType::TOUCH,
+        status: LogStatus::DONE,
+        sources: vec![],
+        dest: tree.to_string_lossy().into_owned(),
+        name: name.to_string(),
+    };
+    let env = zenman_core::platform::default_env();
+    let mover = zenman_core::ops::r#move::OsMoveFs;
+    let cancel = zenman_core::jobs::CancelToken::new();
+    let report = zenman_core::history::revert::revert(
+        env.as_ref(),
+        &mover,
+        &record("empty.txt"),
+        &cancel,
+        &zenman_core::ops::NoProgress,
+    )
+    .expect("the empty file is removed");
+    assert_eq!(report.removed.len(), 1, "one path reported gone");
+    assert!(!tree.join("empty.txt").exists(), "and it is gone");
+
+    let err = zenman_core::history::revert::revert(
+        env.as_ref(),
+        &mover,
+        &record("filled.txt"),
+        &cancel,
+        &zenman_core::ops::NoProgress,
+    )
+    .expect_err("a file that has gained bytes is not undone by deleting it");
+    assert_eq!(err.kind(), "already_exists", "{err}");
+    assert!(tree.join("filled.txt").exists(), "nothing was lost");
+
+    // The idempotent branch the `mkdir` arm has: a file someone else already removed is a
+    // success, not an error.
+    let gone = zenman_core::history::revert::revert(
+        env.as_ref(),
+        &mover,
+        &record("already-gone.txt"),
+        &cancel,
+        &zenman_core::ops::NoProgress,
+    )
+    .expect("already gone is success");
+    assert!(gone.removed.is_empty(), "and nothing was removed");
+    cleanup(&dir);
 }
 
 #[test]

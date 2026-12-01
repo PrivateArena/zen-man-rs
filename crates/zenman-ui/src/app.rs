@@ -24,6 +24,7 @@ use zenman_core::mode::ModeBits;
 use zenman_core::ops::ConflictPolicy;
 use zenman_core::ops::chmod::ChmodReq;
 use zenman_core::ops::clipboard::{ClipOp, ClipScope, ClipboardStore};
+use zenman_core::ops::create_file::CreateFileReq;
 use zenman_core::ops::delete::{DeleteMode, DeleteReq};
 use zenman_core::ops::mkdir::MkdirReq;
 use zenman_core::ops::paste::{PasteMode, PasteReq};
@@ -52,7 +53,7 @@ use crate::persist::Persisted;
 use crate::sidebars::Sidebar;
 use crate::state::{
     AppModel, DropTarget, GroupId, GroupTarget, GroupVerb, SidebarMode, Tab, TabId, TabSelKind,
-    panes_for, quad_slots,
+    base_name_len, panes_for, quad_slots,
 };
 use crate::theme::{self, Tokens};
 use crate::widgets::toast;
@@ -175,10 +176,11 @@ pub struct ZenApp {
     /// The keymap — **the** single source of truth for dispatch and for the menu hints 10b draws
     /// (plan D7).
     pub keys: KeyMap,
-    /// The pane whose <kbd>Ctrl+Shift+N</kbd> armed the name prompt. It stays set while the prompt
-    /// is up, which is what lets a second <kbd>Ctrl+Shift+N</kbd> be an honest no-op instead of a
-    /// second dialog.
-    pub new_folder_request: Option<PaneSlot>,
+    /// The pane whose <kbd>Ctrl+Shift+N</kbd> — or whose `New file` menu row — armed the name
+    /// prompt. It stays set while the prompt is up, which is what lets a second
+    /// <kbd>Ctrl+Shift+N</kbd> be an honest no-op instead of a second dialog; one field serves both
+    /// prompts because only one of them can ever be up.
+    pub name_prompt_slot: Option<PaneSlot>,
     /// The modal stack (step 10c): one prompt or one confirm, and its answer is a command.
     pub dialogs: dialogs::Dialogs,
     /// The extractions this shell started (step 13b): one modeless progress panel each, polled from
@@ -320,7 +322,7 @@ impl ZenApp {
             context_request: None,
             menu: None,
             keys: KeyMap::default(),
-            new_folder_request: None,
+            name_prompt_slot: None,
             dialogs: dialogs::Dialogs::default(),
             extracts: Vec::new(),
             archives_touched: false,
@@ -365,7 +367,7 @@ impl ZenApp {
             context_request: None,
             menu: None,
             keys: KeyMap::default(),
-            new_folder_request: None,
+            name_prompt_slot: None,
             dialogs: dialogs::Dialogs::default(),
             extracts: Vec::new(),
             archives_touched: false,
@@ -2320,6 +2322,7 @@ impl ZenApp {
         // that still arrives gets an answer rather than a silent no-op or an engine error several
         // frames later — plan §5.8's named Go bug was Delete offered over a read-only VFS.
         const READ_ONLY_REFUSED: &[Command] = &[
+            Command::NewFile,
             Command::NewFolder,
             Command::Paste,
             Command::PasteInside,
@@ -2458,6 +2461,7 @@ impl ZenApp {
             // The run pair, through the same seam the menu rows and (one day) a chord would use.
             Command::Execute => self.run_launch(slot, false),
             Command::ExecuteSandbox => self.run_launch(slot, true),
+            Command::NewFile => self.open_new_file_prompt(slot),
             Command::NewFolder => self.open_new_folder_prompt(slot),
             Command::QuickFind => match self.shown_dir_abs(slot) {
                 // Step 11b: the live search dialog, scoped to the pane's directory (Go's
@@ -2799,7 +2803,7 @@ impl ZenApp {
 
     /// Go's `prompt('Enter new folder name:', 'New Folder')` (`context-menu.js:548-549`).
     fn open_new_folder_prompt(&mut self, slot: PaneSlot) {
-        self.new_folder_request = Some(slot);
+        self.name_prompt_slot = Some(slot);
         let mut prompt = Prompt::new(
             DialogKind::NewFolder { slot },
             "New folder",
@@ -2810,6 +2814,26 @@ impl ZenApp {
         );
         prompt.taken = self.shown_names(slot);
         prompt.select = Some("New Folder".len());
+        self.open_dialog(dialogs::Dialog::Prompt(prompt));
+    }
+
+    /// The `New file` prompt — the folder prompt's twin, same card, same validator. **No Go
+    /// equivalent** — Go's background menu created folders only.
+    fn open_new_file_prompt(&mut self, slot: PaneSlot) {
+        self.name_prompt_slot = Some(slot);
+        const INITIAL: &str = "untitled.txt";
+        let mut prompt = Prompt::new(
+            DialogKind::NewFile { slot },
+            "New file",
+            "Enter new file name:",
+            INITIAL,
+            "Create",
+            Validation::Name,
+        );
+        prompt.taken = self.shown_names(slot);
+        // The base name, extension excluded — the same rule [`crate::state::base_name_len`] encodes
+        // for the in-cell rename, so the two prompts select their default the same way.
+        prompt.select = Some(base_name_len(INITIAL));
         self.open_dialog(dialogs::Dialog::Prompt(prompt));
     }
 
@@ -3257,9 +3281,31 @@ impl ZenApp {
             // A *cancelled* workspace delete is the only answer that reaches this match; the
             // affirmative one ran above (`Answer::Button` on `DeleteWorkspace`).
             DialogKind::DeleteWorkspace { .. } => {}
+            DialogKind::NewFile { slot } => {
+                if self.name_prompt_slot == Some(slot) {
+                    self.name_prompt_slot = None;
+                }
+                if choice != Choice::Ok {
+                    return;
+                }
+                let Some(dest) = self.shown_dir_abs(slot) else {
+                    self.no_directory(Command::NewFile);
+                    return;
+                };
+                let origin = self.session.next_origin();
+                match self
+                    .session
+                    .create_file(&CreateFileReq::new(dest, &text), origin)
+                {
+                    Ok(entry) => self
+                        .notices
+                        .post(toast::Level::Success, format!("new file: {}", entry.name)),
+                    Err(e) => self.toast_error("new file", e),
+                }
+            }
             DialogKind::NewFolder { slot } => {
-                if self.new_folder_request == Some(slot) {
-                    self.new_folder_request = None;
+                if self.name_prompt_slot == Some(slot) {
+                    self.name_prompt_slot = None;
                 }
                 if choice != Choice::Ok {
                     return;

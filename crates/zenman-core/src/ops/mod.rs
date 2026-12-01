@@ -29,6 +29,9 @@
 //! * [`chmod`] — the octal text in, the mode bits out, with the record keeping the text the user typed;
 //! * [`open`] — the desktop launcher, with a directory routed as navigation instead.
 //!
+//! The port added [`create_file`] next to [`mkdir`]: the empty-file twin of the folder creation the
+//! background menu finally got — **port-only**, Go's menu created folders only.
+//!
 //! The launch/sandbox step (docs/launch-sandbox-design.md) added [`launch`] next to [`open`]: the *run*
 //! verb Go never had, as an argv vector that is never a command line, with a `unshare`-based sandbox
 //! whose wrapper script takes every path through the environment rather than through the shell source.
@@ -50,6 +53,7 @@ pub mod batch_rename;
 pub mod chmod;
 pub mod clipboard;
 pub mod copy;
+pub mod create_file;
 pub mod delete;
 pub mod guard;
 pub mod launch;

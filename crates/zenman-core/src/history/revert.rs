@@ -19,7 +19,7 @@
 //! `{"status":"reverted","record_id":1,"action":"mkdir"}` — carried here by
 //! [`RevertReport::to_json`].
 //!
-//! # The five types, and the four that refuse
+//! # The six types, and the four that refuse
 //!
 //! | `action` | reverted by | Go |
 //! |---|---|---|
@@ -28,6 +28,7 @@
 //! | `rename` | rename the new name back, batch in **reverse order** | `revertRename` |
 //! | `mkdir` | remove `dest/name`, but only while it is empty | `revertMkdir` |
 //! | `paste-link` | unlink `dest/base(src)` — the *link*, never its target | `revertPasteLink` — `os.Remove`, not `RemoveAll` |
+//! | `touch` | remove `dest/name`, but only while it still holds **zero bytes** | **port-only** — no Go type; the same data-loss rule `revertMkdir` enforces, on a file |
 //! | `delete` | **refused**: "delete is permanent on SSD — recovery requires a backup" | `RevertRecord` |
 //! | `copy` / `chmod` | **refused**: no filesystem change of its own | `RevertRecord`'s `default` |
 //!
@@ -296,8 +297,51 @@ pub fn revert(
             remove_permanently(&target)?;
             report.removed.push(target);
         }
+        ActionType::TOUCH => {
+            // **Port-only** (`create_file` is the op that made the record): the file twin of the
+            // `mkdir` arm above, down to its refusal — the created name may have been filled, or
+            // replaced with something with bytes in it, since the touch, and undoing that would be a
+            // data loss exactly like removing a directory someone filled.
+            let (dest, name) = match (&dest, record.name.is_empty()) {
+                (Some(dest), false) => (dest, record.name.as_str()),
+                _ => {
+                    return Err(CoreError::Unsupported {
+                        what: "this touch record carries no destination and name",
+                    });
+                }
+            };
+            let target = dest.join(name)?;
+            if !exists(&target) {
+                return Ok(report); // already gone — the same idempotent success the `mkdir` arm gives.
+            }
+            let meta = std::fs::symlink_metadata(target.as_path()).map_err(|io| CoreError::Io {
+                path: target.to_string_lossy(),
+                io: Arc::new(io),
+            })?;
+            if meta.is_dir() {
+                // The created file became a directory since (it was replaced): defer to the `mkdir`
+                // arm's rule — remove only while empty, refuse naming the path otherwise.
+                let entries = std::fs::read_dir(target.as_path()).map_err(|io| CoreError::Io {
+                    path: target.to_string_lossy(),
+                    io: Arc::new(io),
+                })?;
+                if entries.flatten().next().is_some() {
+                    return Err(CoreError::AlreadyExists {
+                        path: target.to_string_lossy(),
+                    });
+                }
+            } else if meta.len() != 0 {
+                // The data-loss guard, mirroring the directory's "only while it is empty" rule
+                // (`log_revert.go:160-162`): the user wrote into the file since the touch.
+                return Err(CoreError::AlreadyExists {
+                    path: target.to_string_lossy(),
+                });
+            }
+            remove_permanently(&target)?;
+            report.removed.push(target);
+        }
         other => {
-            // `ensure_reversible` admitted only the five above, so this is unreachable by construction —
+            // `ensure_reversible` admitted only the six above, so this is unreachable by construction —
             // but the set is a byte comparison, so name it rather than trusting it.
             let _ = other;
             return Err(CoreError::Unsupported {

@@ -119,6 +119,8 @@ pub enum Command {
     /// Go's `Change Permissions` row (`context-menu.js:105-107`) — **no chord**: Go's
     /// `shortcuts.js` registry has none for it either.
     Chmod,
+    /// `New file` — create an empty file in the pane's directory. **No Go binding.**
+    NewFile,
     /// `Ctrl+Shift+N` — `Session::mkdir` (Go's `create-folder`; the name prompt is step 10c).
     NewFolder,
     /// `Ctrl+F` — quick-find overlay (Go's `quick-find`; the dialog is step 11).
@@ -226,6 +228,7 @@ impl Command {
         Self::Delete,
         Self::PermanentDelete,
         Self::Chmod,
+        Self::NewFile,
         Self::NewFolder,
         Self::QuickFind,
         Self::SearchManager,
@@ -287,6 +290,7 @@ impl Command {
             Self::Delete => "Move to trash",
             Self::PermanentDelete => "Delete permanently",
             Self::Chmod => "Change permissions",
+            Self::NewFile => "New file",
             Self::NewFolder => "New folder",
             Self::QuickFind => "Quick find",
             Self::SearchManager => "Search manager",
@@ -795,6 +799,10 @@ const TABLE: &[(Command, &[Chord])] = &[
     (Command::Delete, &[Chord::key(Key::Delete)]),
     (Command::Paste, &[Chord::ctrl(Key::V)]),
     (Command::PasteLink, &[Chord::ctrl_alt(Key::V)]),
+    // The file twin of `New folder`: the port's own row, and menu-only — Go gave `create-folder`
+    // <kbd>Ctrl+Shift+N</kbd>, and inventing a second chord for a row no chord was agreed for is not
+    // this table's job (the `Execute` row above is the same no-chord case).
+    (Command::NewFile, &[]),
     (Command::NewFolder, &[Chord::ctrl_shift(Key::N)]),
     (Command::SearchManager, &[Chord::ctrl_shift(Key::F)]),
     (Command::QuickFind, &[Chord::ctrl(Key::F)]),
