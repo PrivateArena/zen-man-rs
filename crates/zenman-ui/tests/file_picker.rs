@@ -195,6 +195,22 @@ fn click_label(harness: &mut Harness<'static, ZenApp>, label: &str) {
     settle(harness);
 }
 
+/// Click the **list's** row called `label`, by point. Since step 3b the sidebar can paint the
+/// same basename the list does — the folder the card just listed is a RECENT FOLDERS row and a
+/// breadcrumb chip besides its list row — so `get_by_label` alone is a coin flip. The list
+/// column is right of the sidebar, so the rightmost rect is the list's (the sibling rule to
+/// `a_name_the_pane_shares_is_still_clickable_by_point`, which disambiguates the pane behind
+/// the card the same way).
+fn click_list_row(harness: &mut Harness<'static, ZenApp>, label: &str) {
+    let at = harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("the row is in the tree")
+        .center();
+    click_at(harness, at);
+}
+
 /// One real click (press frame, release frame) at a point — for the tests that must not address a
 /// widget by label, because the name exists twice in the tree (the pane behind paints it too).
 fn click_at(harness: &mut Harness<'static, ZenApp>, at: Pos2) {
@@ -681,7 +697,7 @@ fn clicks_around_an_open_address_field_are_decided_by_the_card_rect() {
         "the bar is a field now"
     );
     let at = harness
-        .query_all_by_label_contains("Choose in")
+        .query_all_by_label("Choose a folder")
         .next()
         .expect("the card's title is in the tree")
         .rect()
@@ -1049,7 +1065,13 @@ fn the_star_shares_the_address_bar_s_line_and_sits_at_its_right_end() {
     // at the card's right edge — which is the ✕'s right edge.
     let harness = harness_with_picker("fp-starline", PickerTarget::Folder, None);
     let star = harness.get_by_label("Bookmark this folder").rect();
-    let crumb = harness.get_by_label("pick").rect();
+    // `pick` is painted twice: the crumb chip on the bar and — since the card records the folder
+    // it lists — the RECENT FOLDERS row under it. The chip is the top one.
+    let crumb = harness
+        .query_all_by_label("pick")
+        .map(|node| node.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the `pick` crumb is in the tree");
     assert!(
         star.min.y < crumb.max.y && crumb.min.y < star.max.y,
         "the star is not on the bar's line: star {star:?} vs the `pick` crumb {crumb:?}"
@@ -1232,8 +1254,9 @@ fn navigating_after_an_append_starts_the_new_folder_s_own_pages() {
         !picker(&harness).body().has_more(),
         "`many`'s page state leaked into the parent"
     );
-    // Back in: a fresh first page, with a fresh promise of the rest.
-    click_label(&mut harness, "many");
+    // Back in: a fresh first page, with a fresh promise of the rest. (`many` is also a RECENT
+    // FOLDERS row now — the card just listed it — so the list's row is clicked by point.)
+    click_list_row(&mut harness, "many");
     assert_eq!(picker(&harness).body().rows(), 201, "a fresh first page");
     assert!(
         picker(&harness).body().has_more(),
@@ -1289,7 +1312,7 @@ fn a_failed_next_page_says_the_rest_is_unavailable_and_a_reenter_pages_again() {
         picker(&harness).body().error().is_none(),
         "walking out left the old refusal on the card"
     );
-    click_label(&mut harness, "many");
+    click_list_row(&mut harness, "many");
     assert_eq!(picker(&harness).body().rows(), 201, "a fresh first page");
     assert!(
         picker(&harness).body().has_more(),
@@ -1354,5 +1377,347 @@ fn a_name_the_pane_shares_is_still_clickable_by_point() {
         pane_path,
         fs_path(&root.join("pane")).to_string(),
         "the click leaked through the card into the pane behind it"
+    );
+}
+
+// -------------------------------------------------------------------------------- the recents ring
+
+/// The ring as the shell's store holds it (the writer is `ZenApp::record_recent`, the reader of
+/// truth is `persist` — the sidebar is a *painting* of this, so the tests assert this first and
+/// the painting second).
+fn ring(harness: &Harness<'static, ZenApp>) -> zenman_ui::widgets::file_browser::Recents {
+    harness.state().persist.recents()
+}
+
+/// The ring's folders tail, for readable failure messages.
+fn ring_paths(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.rsplit_once('/')
+                .map_or_else(|| p.clone(), |(_, tail)| tail.to_string())
+        })
+        .collect()
+}
+
+/// A row in the sidebar's recents section is also painted in the list (same basename) and often
+/// in the breadcrumb; this is the *sidebar's*, which is the leftmost of the matching rects.
+fn click_sidebar_row(harness: &mut Harness<'static, ZenApp>, label: &str) {
+    let at = harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("the row is in the tree")
+        .center();
+    click_at(harness, at);
+}
+
+#[test]
+fn walking_into_a_folder_puts_it_in_the_ring_and_the_sidebar() {
+    // The listing is the event, not the click: the ring grows when a page read *lands*. The
+    // folder the card opened on is therefore already in the ring before any click, and one walk
+    // puts the walked-in folder at the FRONT.
+    let root = tree("fp-rec-walk");
+    let mut harness = harness_with_picker("fp-rec-walk", PickerTarget::Folder, None);
+    let pick = fs_path(&root.join("pick"));
+    let alpha = fs_path(&root.join("pick/alpha"));
+    assert_eq!(
+        ring(&harness).folders,
+        vec![pick.to_string()],
+        "the opening listing was recorded, by absolute path"
+    );
+    click_label(&mut harness, "alpha");
+    let folders = ring(&harness).folders;
+    assert_eq!(
+        ring_paths(&folders),
+        vec!["alpha", "pick"],
+        "the walked-in folder is at the front, and nothing was lost"
+    );
+    assert_eq!(
+        folders.first().map(String::as_str),
+        Some(alpha.to_string().as_str()),
+        "the ring holds the absolute path, not the basename: {folders:?}"
+    );
+    // The sidebar paints the ring: RECENT FOLDERS heads a row labelled with the basename (the
+    // full path is the hover text, which the a11y name deliberately is not).
+    assert_eq!(
+        harness.query_all_by_label("Recent folders").count(),
+        1,
+        "the section heading is missing"
+    );
+    // `pick` is in the breadcrumb too; `alpha` in the list. The ring row is the LEFTMOST.
+    let row = harness
+        .query_all_by_label("alpha")
+        .map(|node| node.rect())
+        .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("the recent-folder row is painted");
+    let list_row = harness
+        .query_all_by_label("one.txt")
+        .map(|node| node.rect())
+        .next()
+        .expect("the listing is painted");
+    assert!(
+        row.max.x < list_row.min.x,
+        "the RECENT FOLDERS row must sit in the sidebar, left of the list: {row:?} vs {list_row:?}"
+    );
+    assert_eq!(
+        shown_dir(&harness),
+        alpha.to_string(),
+        "and the walk that recorded the folder is the walk the user sees"
+    );
+}
+
+#[test]
+fn a_refused_listing_is_not_a_recent() {
+    // The half the ring's honesty rests on: a nonsense address shows its error line and adds
+    // NOTHING. The body reports listings that *landed* (`FileBrowser::take_listed`), never
+    // attempts.
+    tree("fp-rec-refused");
+    let mut harness = picker_harness("fp-rec-refused", PickerTarget::Files { exts: &[] }, None);
+    let before: Vec<String> = harness.state().persist.recents().folders;
+    assert_eq!(
+        ring_paths(&before),
+        vec!["pick"],
+        "the opening is the one entry"
+    );
+    open_address(&mut harness);
+    type_text(&mut harness, "/definitely-not-here-3b");
+    press_key(&mut harness, Key::Enter);
+    assert!(
+        picker(&harness).body().error().is_some(),
+        "the refusal is on the card"
+    );
+    assert_eq!(
+        harness.state().persist.recents().folders,
+        before,
+        "a refused listing became a recent"
+    );
+}
+
+#[test]
+fn re_visiting_a_folder_moves_it_to_the_front_and_never_duplicates() {
+    let mut harness = harness_with_picker("fp-rec-revisit", PickerTarget::Folder, None);
+    // pick (open) -> alpha -> pick (via `..`) -> beta. `pick` is re-listed on the way out, so it
+    // must MOVE, not double.
+    click_label(&mut harness, "alpha");
+    click_label(&mut harness, "..");
+    click_label(&mut harness, "beta");
+    let folders = ring(&harness).folders;
+    let names = ring_paths(&folders);
+    assert_eq!(
+        names.iter().filter(|n| *n == "pick").count(),
+        1,
+        "`pick` was recorded twice: {names:?}"
+    );
+    assert_eq!(
+        names,
+        vec!["beta", "pick", "alpha"],
+        "newest first, with the re-visit moved up"
+    );
+}
+
+#[test]
+fn accepting_a_file_puts_it_in_the_file_ring_and_a_folder_answer_does_not() {
+    let root = tree("fp-rec-file");
+    let mut harness = harness_with_picker("fp-rec-file", PickerTarget::Files { exts: &[] }, None);
+    click_label(&mut harness, "icon.svg");
+    click_label(&mut harness, "Select File");
+    let picked = harness
+        .state_mut()
+        .take_pending_pick()
+        .expect("the answer reached the shell");
+    assert_eq!(picked.path, fs_path(&root.join("pick/icon.svg")));
+    let files = ring(&harness).files;
+    assert_eq!(
+        files,
+        vec![fs_path(&root.join("pick/icon.svg")).to_string()],
+        "the accepted file is the ring's newest"
+    );
+    // A `Folder` answer is a folder the listing already recorded — it must NOT land in the FILE
+    // ring. Fresh card, fresh answer, same store.
+    harness.state_mut().open_file_picker(
+        None,
+        PickerTarget::Folder,
+        Some(fs_path(&root.join("other"))),
+    );
+    settle(&mut harness);
+    click_label(&mut harness, "Select Folder");
+    assert_eq!(
+        ring(&harness).files,
+        files,
+        "a folder answer wrote into the file ring"
+    );
+}
+
+#[test]
+fn the_cap_holds_at_fifty_one_visits_and_the_oldest_is_gone() {
+    // The cap through the *picker*, not only through `persist`'s own test: fifty-one distinct
+    // listings, each a fresh card on its own directory (an open lists it — the ring's event).
+    // `RECENT_CAP` is 50, so `/r00` must be the one evicted.
+    let root = scratch("fp-rec-cap");
+    common::remove_tree(&root);
+    for ix in 0..=50 {
+        std::fs::create_dir_all(root.join(format!("r{ix:02}"))).expect("fixture directory");
+    }
+    let session = common::session("fp-rec-cap");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&root.join("r00")));
+    let mut harness = build(app);
+    for ix in 0..=50 {
+        harness.state_mut().open_file_picker(
+            None,
+            PickerTarget::Folder,
+            Some(fs_path(&root.join(format!("r{ix:02}")))),
+        );
+        // The frames where the listing lands, the shell records it, and the sidebar re-paints.
+        settle(&mut harness);
+    }
+    let folders = harness.state().persist.recents().folders;
+    assert_eq!(
+        folders.len(),
+        50,
+        "the cap does not hold: {}",
+        folders.len()
+    );
+    assert_eq!(
+        folders.first().map(String::as_str),
+        Some(fs_path(&root.join("r50")).to_string().as_str()),
+        "the newest visit is not at the front"
+    );
+    assert!(
+        !folders.iter().any(|kept| kept.ends_with("/r00")),
+        "the oldest survived the cap"
+    );
+    assert!(
+        folders.iter().any(|kept| kept.ends_with("/r01")),
+        "the cap evicted more than the oldest"
+    );
+}
+
+#[test]
+fn a_recent_file_row_jumps_to_the_parent_and_preselects_the_file() {
+    // The reference's behaviour and the reason the body carries a *pending selection*: clicking
+    // a RECENT FILES row must land the listing on the parent AND put the cursor on the file, so
+    // the footer's `Select File` is an answer one keystroke away.
+    let root = tree("fp-rec-jump");
+    let mut harness = harness_with_picker("fp-rec-jump", PickerTarget::Files { exts: &[] }, None);
+    // Earn the entry honestly: accept the file once, then reopen the card elsewhere.
+    click_label(&mut harness, "icon.svg");
+    click_label(&mut harness, "Select File");
+    harness.state_mut().take_pending_pick();
+    harness.state_mut().open_file_picker(
+        None,
+        PickerTarget::Files { exts: &[] },
+        Some(fs_path(&root.join("other"))),
+    );
+    settle(&mut harness);
+    assert_eq!(
+        shown_dir(&harness),
+        fs_path(&root.join("other")).to_string(),
+        "the reopened card is elsewhere"
+    );
+    // The RECENT FILES row for `icon.svg` (the sidebar's is the leftmost of the two names: the
+    // listing here shows `deep.md`, so this is really one node — assert that too).
+    let rows = harness.query_all_by_label("icon.svg").count();
+    assert_eq!(rows, 1, "icon.svg should only be in the sidebar: {rows}");
+    click_sidebar_row(&mut harness, "icon.svg");
+    assert_eq!(
+        shown_dir(&harness),
+        fs_path(&root.join("pick")).to_string(),
+        "the row did not walk to the parent"
+    );
+    // The cursor sits on `icon.svg`: rows are `..`, alpha, beta, icon.svg, notes.txt.
+    assert_eq!(
+        picker(&harness).body().cursor(),
+        Some(3),
+        "the file was not pre-selected"
+    );
+    // …and the footer took it: enabled, and the answer is the file.
+    click_label(&mut harness, "Select File");
+    let picked = harness
+        .state_mut()
+        .take_pending_pick()
+        .expect("the pre-selected row answered");
+    assert_eq!(picked.path, fs_path(&root.join("pick/icon.svg")));
+}
+
+#[test]
+fn a_recent_file_that_is_gone_leaves_the_selection_empty_and_stays_in_the_ring() {
+    // The listing decides: if the parent no longer carries the file, the jump still walks (the
+    // folder is fine), the cursor stays empty, and the vanished path hides its ROW while the
+    // ring keeps the entry (only the cap evicts). The entry is seeded straight into the store —
+    // a *deleted* file is exactly what no real accept can produce, and the engine's page cache
+    // would replay a once-listed folder as it was; `pick` is never listed in this session, so
+    // the jump's listing is the honest, fresh readdir that says `ghost.txt` is not there.
+    let root = tree("fp-rec-gone");
+    let session = common::session("fp-rec-gone");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&root.join("pane")));
+    app.persist
+        .record_recent(
+            zenman_ui::persist::RecentKind::File,
+            &fs_path(&root.join("pick/ghost.txt")).to_string(),
+        )
+        .expect("the seeded entry lands in the store");
+    app.open_file_picker(
+        None,
+        PickerTarget::Files { exts: &[] },
+        Some(fs_path(&root.join("other"))),
+    );
+    let mut harness = build(app);
+    click_sidebar_row(&mut harness, "ghost.txt");
+    assert_eq!(
+        shown_dir(&harness),
+        fs_path(&root.join("pick")).to_string(),
+        "the jump did not reach the parent"
+    );
+    assert_eq!(
+        rows(&harness),
+        vec!["..", "alpha", "beta", "icon.svg", "notes.txt"],
+        "the parent listed fresh"
+    );
+    assert_eq!(
+        picker(&harness).body().cursor(),
+        None,
+        "a vanished file must not steal the cursor"
+    );
+    assert!(
+        harness.state().pending_pick.is_none(),
+        "nothing was answered"
+    );
+    // The row hides itself: the ring still holds the path, the sidebar no longer shows it.
+    assert!(
+        ring(&harness)
+            .files
+            .iter()
+            .any(|kept| kept.ends_with("ghost.txt")),
+        "the vanished file left the ring — only the cap evicts"
+    );
+    settle(&mut harness);
+    assert_eq!(
+        harness.query_all_by_label("ghost.txt").count(),
+        0,
+        "a row the listing refused is still painted"
+    );
+}
+
+#[test]
+fn a_recent_folder_row_walks_the_card_to_it() {
+    let root = tree("fp-rec-back");
+    let mut harness = harness_with_picker("fp-rec-back", PickerTarget::Folder, None);
+    click_label(&mut harness, "alpha");
+    // Walk back out via the sidebar: `pick` is the second entry and is painted in the breadcrumb
+    // too — the sidebar's row is the leftmost.
+    click_sidebar_row(&mut harness, "pick");
+    assert_eq!(
+        shown_dir(&harness),
+        fs_path(&root.join("pick")).to_string(),
+        "the recent-folder row did not walk the card"
+    );
+    assert_eq!(
+        rows(&harness),
+        vec!["..", "alpha", "beta", "icon.svg", "notes.txt"]
     );
 }

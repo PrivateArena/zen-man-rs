@@ -1,12 +1,23 @@
-//! The reusable file/folder **body**: a bookmarks sidebar, an address bar, a one-click-to-enter
-//! directory list. No frame, no footer, no idea who opened it (`.scratch/PLAN_file-picker.md` step 3a).
+//! The reusable file/folder **body**: a sidebar (bookmarks + the two recents sections), an address
+//! bar, a one-click-to-enter directory list. No frame, no footer, no idea who opened it
+//! (`.scratch/PLAN_file-picker.md` step 3a).
 //!
 //! Two cards are known to want this: the action editor's Icon `Browse…` popup (step 4) and the future
 //! Quick-Launch card. That is the whole reason the body lives here rather than in `dialogs`: it owns
 //! its own state and is handed [`BrowserCtx`] — a page reader and the tokens — and it never sees a
-//! `ZenApp`, a `Session` or a `Dialogs`. It reports what happened ([`BrowserOutcome`]) and the owner
-//! decides what any of it means, which is also what keeps the *writer* of the bookmark store in the
+//! `ZenApp`, a `Session` or a `Dialogs`. It reports what happened ([`BrowserOutcome`], and the
+//! [`Self::take_listed`] observable for "this folder was listed OK") and the owner decides what any
+//! of it means, which is also what keeps the *writer* of the bookmark and recents stores in the
 //! shell (plan §4.1's one-way door: a view posts, the shell acts).
+//!
+//! # The recents sections read a snapshot — the repair is the listing's verdict
+//!
+//! The body never touches the store and cannot stat anything (the io guard): the shell pushes the
+//! two [`Recents`] lists exactly as it pushes [`Place`]s. A path the *engine's listing* refused
+//! ([`FileBrowser::goto`]'s `Err`) is hidden from the sidebar for the rest of the card's life —
+//! lazily, at paint time, with no per-entry `exists()` probe on the draw thread — but a hidden
+//! entry is **not** deleted: the ring lives in `persist` and only its cap evicts. A folder that
+//! lists again clears its verdict.
 //!
 //! # One click enters a directory — on purpose
 //!
@@ -62,8 +73,10 @@ use crate::widgets::virtual_list::{
 // widget shares comes from `Tokens`.
 
 /// The sidebar's width. The reference's drawer is 240 px; this is a card, not a window, so the list
-/// keeps the larger half at the card's width.
-const SIDEBAR_W: f32 = 190.0;
+/// keeps the larger half at the card's width. The column is **fixed** — the list takes what the
+/// card's width leaves ([`FileBrowser::show`]), which is why nothing in either column may stretch
+/// the card (the title's elision in `dialogs::file_picker` is the other half of that rule).
+const SIDEBAR_W: f32 = 210.0;
 /// Rows of listing the band holds. The reference's list is `max-height: 60vh`; twelve 40 px rows is the
 /// same order at this card's size, and it keeps the card shorter than the harness viewport.
 const LIST_ROWS: f32 = 12.0;
@@ -71,6 +84,13 @@ const LIST_ROWS: f32 = 12.0;
 const COLUMN_GAP: f32 = 10.0;
 /// A sidebar section heading's height.
 const SECTION_HEAD_H: f32 = 18.0;
+/// The height a recents section's row list gets before it scrolls on its own — the reference's
+/// per-list `max-height`, in rows' worth of points. The heading and the empty note stay outside
+/// the cap, so an overflowing RECENT FOLDERS never pushes RECENT FILES out of the column.
+const RECENTS_MAX_H: f32 = 132.0;
+/// The width a recents row keeps free at its right edge for the bookmark star marker. Reserved on
+/// every row, starred or not (DECISION §5.7: an unreserved hover-reveal width resizes rows).
+const STAR_MARK_W: f32 = 16.0;
 /// A sidebar row's leading icon box, and the gap after it.
 const PLACE_ICON: f32 = 16.0;
 const PLACE_ICON_GAP: f32 = 8.0;
@@ -88,10 +108,15 @@ const PARENT_HINT: &str = "Parent directory";
 /// fork, so the *name* carries the identity — see `ResultMenu`'s note on the same trap).
 const LIST_ID: &str = "zenman-file-browser-list";
 const ROW_ID: &str = "zenman-file-browser-row";
-/// The sidebar's section title. The two recents sections arrive with the recents ring (step 3b).
+/// The sidebar's three section titles, in the reference's order.
 const BOOKMARKS_HEAD: &str = "Bookmarks";
-/// The row the bookmarks section paints when there are none.
+const RECENT_FOLDERS_HEAD: &str = "Recent folders";
+const RECENT_FILES_HEAD: &str = "Recent files";
+/// The row a section paints when it has nothing to show. The recents notes say *yet* on purpose:
+/// the ring fills as the user walks, and the empty line is the proof.
 const NO_BOOKMARKS: &str = "no bookmarks yet";
+const NO_RECENT_FOLDERS: &str = "no recent folders yet";
+const NO_RECENT_FILES: &str = "no recent files yet";
 /// The star's tooltip, which doubles as its accessible name.
 const STAR_ON: &str = "Remove this folder from bookmarks";
 const STAR_OFF: &str = "Bookmark this folder";
@@ -181,6 +206,28 @@ impl PickerTarget {
             Self::Save { .. } => "Save",
         }
     }
+
+    /// The card's title. Short on purpose: the chip bar one line below already prints the full
+    /// path, and an unmeasured long title used to run under the ✕ *and* stretch the shrink-wrapped
+    /// card — the two visual defects step 3b's brief names V1 and V2.
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Files { .. } => "Choose a file",
+            Self::Folder => "Choose a folder",
+            Self::Save { .. } => "Save as",
+        }
+    }
+}
+
+/// The two recents lists, as the shell hands them to the body (see [`FileBrowser::set_recents`]).
+/// Absolute paths, newest first — the shape [`crate::persist`] stores.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recents {
+    /// The folders the picker has listed, newest first.
+    pub folders: Vec<String>,
+    /// The files the picker has accepted, newest first.
+    pub files: Vec<String>,
 }
 
 /// Everything a view is allowed to know about the world: the page reader and the tokens. Kept this
@@ -249,6 +296,17 @@ pub struct FileBrowser {
     error: Option<String>,
     /// The favourites the shell last handed over (see [`Self::set_places`]).
     places: Vec<Place>,
+    /// The recents the shell last handed over (see [`Self::set_recents`]).
+    recents: Recents,
+    /// The folder the last *successful* page read listed, waiting for the shell to record it
+    /// ([`Self::take_listed`]).
+    listed: Option<FsPath>,
+    /// A listing refusal's path, remembered so the sidebar can hide a row the engine says is
+    /// gone (module doc: "the engine's listing decides"). The store keeps the entry regardless.
+    gone: Vec<String>,
+    /// The file name a recent-files row asked to pre-select, and the full path it came from —
+    /// adopted by the next successful listing ([`Self::adopt_pending_sel`]).
+    pending_sel: Option<(String, String)>,
     /// The list's scroller.
     scroll: ScrollState,
 }
@@ -268,6 +326,10 @@ impl FileBrowser {
             buffer: String::new(),
             error: None,
             places: Vec::new(),
+            recents: Recents::default(),
+            listed: None,
+            gone: Vec::new(),
+            pending_sel: None,
             scroll: ScrollState::default(),
         }
     }
@@ -340,6 +402,23 @@ impl FileBrowser {
     /// for three seconds is a filesystem probe per frame for nothing.
     pub fn set_places(&mut self, places: Vec<Place>) {
         self.places = places;
+    }
+
+    /// The recents the two recents sections paint. Pushed by the shell — the owner of the ring is
+    /// [`crate::persist`], and the body only reads the snapshot, exactly as with
+    /// [`Self::set_places`]: once at open, and after every change the shell recorded (a listing
+    /// that landed, a file that was accepted). Never re-read per frame.
+    pub fn set_recents(&mut self, recents: Recents) {
+        self.recents = recents;
+    }
+
+    /// The folder the last successful listing produced, if the shell has not collected it yet.
+    /// **The listing is the event, not the click**: a walk that the engine refused answers
+    /// nothing here, so a refused address can never become a recent (step 3b R2). The shell
+    /// records it in the ring and pushes the fresh snapshot back with [`Self::set_recents`].
+    #[must_use]
+    pub fn take_listed(&mut self) -> Option<FsPath> {
+        self.listed.take()
     }
 
     /// Open the address field, holding the path the bar shows — the same thing a click on the bar's
@@ -438,28 +517,69 @@ impl FileBrowser {
             // typo" — the listing on screen is the good one, so the error line goes away even
             // though there is nowhere new to walk to.
             self.error = None;
+            // The rows on screen *are* the listing the pending selection was aimed at.
+            self.adopt_pending_sel();
             return;
         }
         let req = ListDir::first(path.clone());
         match dirs.page(&req) {
             Ok(page) => {
+                let here = path.to_string();
                 self.dir = path;
                 self.pending = false;
                 self.entries = page.entries.clone();
                 self.next = next_request(&req, &page);
                 self.error = None;
                 self.sel = None;
-                // Back to the top of a listing the user has not seen yet.
+                // A folder that lists again is not gone; and a folder that just listed is one the
+                // shell should have in its ring (`take_listed`).
+                self.gone.retain(|gone| gone != &here);
+                self.listed = Some(self.dir.clone());
+                // Back to the top of a listing the user has not seen yet…
                 self.scroll.jump_to_row = Some(0);
                 self.scroll.reset_load_more();
+                // …unless a recent-files row armed a name to pre-select; this is the landing
+                // frame, and the adopted row scrolls itself into view instead.
+                self.adopt_pending_sel();
             }
             Err(e) => {
                 // The refusal *is* the answer: do not re-`readdir` a directory that said no on every
                 // frame, and do not throw away the rows that are still on screen.
                 self.pending = false;
                 self.error = Some(e.user_message());
+                // The engine's verdict on this path: hide its sidebar row (the store keeps the
+                // entry — see the module-level note on the recents repair).
+                self.gone.push(path.to_string());
+                // A pending pre-selection aimed *into* this folder can never land; drop it rather
+                // than let it adopt a same-named row in an unrelated listing.
+                self.pending_sel = None;
             }
         }
+    }
+
+    /// If a recent-files row armed a name and this listing carries it, put the cursor on that row
+    /// (the reference's behaviour: jump to the parent *and* pre-select the file). No such row —
+    /// the file was deleted or renamed since — is the engine's verdict on **it**: the pending
+    /// entry joins `gone` so its sidebar row hides, the ring keeps it, and the selection stays
+    /// empty (step 3b R3).
+    fn adopt_pending_sel(&mut self) {
+        let Some((name, raw)) = self.pending_sel.take() else {
+            return;
+        };
+        match self.row_of_name(&name) {
+            Some(ix) => {
+                self.sel = Some(ix);
+                self.scroll.jump_to_row = Some(ix);
+            }
+            None => self.gone.push(raw),
+        }
+    }
+
+    /// The drawn-list row of the entry called `name`, `None` when the listing has none.
+    #[must_use]
+    fn row_of_name(&self, name: &str) -> Option<usize> {
+        let ix = self.entries.iter().position(|entry| entry.name == name)?;
+        Some(ix + usize::from(self.has_parent()))
     }
 
     /// Append the page after the rows on screen, if the engine says there is one.
@@ -736,9 +856,17 @@ impl FileBrowser {
         });
     }
 
-    /// The sidebar: the bookmarks section. The Recent Folders and Recent Files sections arrive
-    /// with the recents ring, its writer and their rows in one commit — step 3b,
-    /// `.scratch/PLAN_file-picker.md`.
+    /// The sidebar: BOOKMARKS, RECENT FOLDERS, RECENT FILES — the reference's three sections, in
+    /// its order, in one scrollable column. Each recents list is capped on its own
+    /// ([`RECENTS_MAX_H`], the reference's per-list `max-height`) so a full RECENT FOLDERS never
+    /// pushes RECENT FILES away; the whole column still scrolls.
+    ///
+    /// A recents row prints the basename and carries the full path as its hover text (the
+    /// reference does exactly this); a folder row walks, a file row walks to its parent and arms
+    /// the file for pre-selection ([`FileBrowser::adopt_pending_sel`]). A recents folder that is
+    /// also bookmarked wears the star; a row the engine's listings keep refusing
+    /// ([`FileBrowser::gone`]) is hidden, not deleted — the ring lives in `persist` and only the
+    /// cap evicts entries.
     fn show_sidebar(
         &mut self,
         ui: &mut Ui,
@@ -747,7 +875,9 @@ impl FileBrowser {
         navs: &mut Vec<NavCommand>,
     ) {
         let places = std::mem::take(&mut self.places);
-        let mut clicked: Option<String> = None;
+        let recents = std::mem::take(&mut self.recents);
+        let gone = std::mem::take(&mut self.gone);
+        let mut clicked: Option<SidebarClick> = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(height)
@@ -757,16 +887,47 @@ impl FileBrowser {
                     empty_note(ui, tokens, NO_BOOKMARKS);
                 }
                 for place in &places {
-                    if place_row(ui, tokens, &place.label, true).clicked() {
-                        clicked = Some(place.path.clone());
+                    if place_row(ui, tokens, &place.label, true, None, false).clicked() {
+                        clicked = Some(SidebarClick::Walk(place.path.clone()));
                     }
                 }
+                recents_section(
+                    ui,
+                    tokens,
+                    RecentsKind::Folder,
+                    &recents.folders,
+                    &places,
+                    &gone,
+                    &mut clicked,
+                );
+                recents_section(
+                    ui,
+                    tokens,
+                    RecentsKind::File,
+                    &recents.files,
+                    &places,
+                    &gone,
+                    &mut clicked,
+                );
             });
         self.places = places;
-        if let Some(raw) = clicked
-            && let Ok(path) = resolve_place(&raw)
-        {
-            navs.push(NavCommand::Navigate(path));
+        self.recents = recents;
+        self.gone = gone;
+        match clicked {
+            Some(SidebarClick::Walk(raw)) => {
+                if let Ok(path) = resolve_place(&raw) {
+                    navs.push(NavCommand::Navigate(path));
+                }
+            }
+            Some(SidebarClick::OpenFile { raw, folder, name }) => {
+                // The reference's jump: list the parent, and let the landing frame put the cursor
+                // on the file (`adopt_pending_sel`, through `goto`).
+                if let Ok(path) = resolve_place(&folder) {
+                    self.pending_sel = Some((name, raw));
+                    navs.push(NavCommand::Navigate(path));
+                }
+            }
+            None => {}
         }
     }
 
@@ -1003,11 +1164,14 @@ fn paint_row(
 /// Trim a name to the room its cell has. A painted galley has no clip rect in this fork, so an
 /// over-long name would run out of the card.
 ///
+/// **Crate-visible** because the picker card's title elides through this same measure — the brief's
+/// rule is one `fit_text`, not two.
+///
 /// The cut point is **binary-searched**: the measure is a real galley (unlike
 /// [`crate::dialogs::quick_find`]'s estimate — see the note there for why the two differ), and the
 /// old linear scan built ~700 galleys per frame on twelve long rows where `log2` builds ~10. The
 /// answer is the same string: fit is monotonic in the prefix length.
-fn fit_text(ui: &Ui, text: &str, max: f32, tokens: &Tokens) -> String {
+pub(crate) fn fit_text(ui: &Ui, text: &str, max: f32, tokens: &Tokens) -> String {
     if text.is_empty() || max <= 0.0 {
         return String::new();
     }
@@ -1102,21 +1266,33 @@ fn section_head(ui: &mut Ui, tokens: &Tokens, title: &str) {
     }
 }
 
-/// The sidebar's "nothing here yet" line.
+/// The sidebar's "nothing here yet" line — muted and *italic*, the reference's empty-state style.
 fn empty_note(ui: &mut Ui, tokens: &Tokens, text: &str) {
     ui.horizontal(|ui| {
         ui.add_space(ROW_INSET);
         ui.label(
             egui::RichText::new(text)
                 .color(tokens.text_muted)
-                .size(tokens.font_size - 1.0),
+                .size(tokens.font_size - 1.0)
+                .italics(),
         );
     });
 }
 
 /// One sidebar row: an icon box, a label, one click target (the drawer's `show_row` shape, without
 /// the drawer's remove button — the star on the bar is the picker's way in and out).
-fn place_row(ui: &mut Ui, tokens: &Tokens, label: &str, folder: bool) -> egui::Response {
+///
+/// A recents row passes its full path as `hover` (the reference's hover text) and whether the
+/// folder is also bookmarked (`starred`) — the marker's width is reserved on **every** row
+/// ([`STAR_MARK_W`]), starred or not, so the label never resizes (DECISION §5.7).
+fn place_row(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    label: &str,
+    folder: bool,
+    hover: Option<&str>,
+    starred: bool,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), tokens.row_height),
         Sense::click(),
@@ -1143,7 +1319,7 @@ fn place_row(ui: &mut Ui, tokens: &Tokens, label: &str, folder: bool) -> egui::R
             },
         );
         let text_x = box_rect.max.x + PLACE_ICON_GAP;
-        let width = (rect.max.x - text_x - ROW_INSET).max(0.0);
+        let width = (rect.max.x - text_x - ROW_INSET - STAR_MARK_W).max(0.0);
         ui.painter().text(
             Pos2::new(text_x, rect.center().y),
             Align2::LEFT_CENTER,
@@ -1155,6 +1331,16 @@ fn place_row(ui: &mut Ui, tokens: &Tokens, label: &str, folder: bool) -> egui::R
                 tokens.text_muted
             },
         );
+        if starred {
+            // The reference's marker for "this recent folder is also a bookmark" — the bar's star,
+            // small, at the row's right edge, in the star's own amber. Its box was reserved on
+            // every row, so nothing shifts.
+            let mark = Rect::from_center_size(
+                Pos2::new(rect.max.x - ROW_INSET - STAR_MARK_W / 2.0, rect.center().y),
+                Vec2::splat(STAR_MARK_W),
+            );
+            icons::paint(ui, mark, "star", tokens.row_icon_size, tokens.warning);
+        }
     }
     let name = label.to_string();
     response.widget_info(|| {
@@ -1162,5 +1348,114 @@ fn place_row(ui: &mut Ui, tokens: &Tokens, label: &str, folder: bool) -> egui::R
         info.label = Some(name.clone());
         info
     });
-    response
+    match hover {
+        Some(path) => response.on_hover_text(path.to_string()),
+        None => response,
+    }
+}
+
+/// What one click in the sidebar asked for: walk to a folder, or walk to a file's parent and
+/// pre-select the file. The body reports; the navigation runs through the frame's own
+/// [`NavCommand`] sink so one frame's walks stay in one place.
+enum SidebarClick {
+    /// A bookmark or recent-folder row: list this path.
+    Walk(String),
+    /// A recent-file row: list `folder`, then put the cursor on `name`. `raw` is the entry as the
+    /// ring holds it — the string a refusal or a missed adoption marks as [`FileBrowser::gone`].
+    OpenFile {
+        raw: String,
+        folder: String,
+        name: String,
+    },
+}
+
+/// Which recents section is being painted — the same row shape, two icons. One type carries the
+/// heading, the empty note and the icon's folder-ness so the section painter stays under the
+/// crate's `too_many_arguments` ceiling (the `RowView` note: these *are* one thing).
+#[derive(Clone, Copy)]
+enum RecentsKind {
+    Folder,
+    File,
+}
+
+impl RecentsKind {
+    /// The section's heading text, its empty note, and whether its rows are folders.
+    const fn words(self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::Folder => (RECENT_FOLDERS_HEAD, NO_RECENT_FOLDERS, true),
+            Self::File => (RECENT_FILES_HEAD, NO_RECENT_FILES, false),
+        }
+    }
+}
+
+/// One recents section: the heading, the capped scroll of rows, the italic empty note. Rows the
+/// listings refused ([`FileBrowser::gone`]) are skipped — hidden, never deleted (the ring is the
+/// store's, and only the cap evicts).
+fn recents_section(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    kind: RecentsKind,
+    paths: &[String],
+    places: &[Place],
+    gone: &[String],
+    clicked: &mut Option<SidebarClick>,
+) {
+    let (head, empty, folder) = kind.words();
+    section_head(ui, tokens, head);
+    let shown: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|raw| !gone.iter().any(|g| g == raw))
+        .collect();
+    if shown.is_empty() {
+        empty_note(ui, tokens, empty);
+        return;
+    }
+    ScrollArea::vertical()
+        // A salted id: an id-less `ScrollArea` takes the persistent id `"scroll_area"` in its
+        // parent ui, and the two sections share one parent — egui reports one id at two rects
+        // as an a11y clash (the `action_editor::panel` note says how that ends).
+        .id_salt(match kind {
+            RecentsKind::Folder => "zenman-recents-folders",
+            RecentsKind::File => "zenman-recents-files",
+        })
+        .auto_shrink([false, true])
+        .max_height(RECENTS_MAX_H)
+        .show(ui, |ui| {
+            for raw in shown {
+                let Some((name, parent)) = split_recent(raw) else {
+                    continue;
+                };
+                let starred = folder && places.iter().any(|place| place.path == raw);
+                let row = place_row(ui, tokens, name, folder, Some(raw), starred);
+                if clicked.is_none() && row.clicked() {
+                    *clicked = Some(match kind {
+                        RecentsKind::Folder => SidebarClick::Walk(raw.to_string()),
+                        RecentsKind::File => SidebarClick::OpenFile {
+                            raw: raw.to_string(),
+                            folder: parent.to_string(),
+                            name: name.to_string(),
+                        },
+                    });
+                }
+            }
+        });
+}
+
+/// Split a stored absolute path into its basename and its parent's display form — the row's label
+/// and the folder a click walks to. A recents entry always comes from [`FsPath::to_string`], so
+/// the last `/` is the seam; `/x` parents to `/`, and a path with no seam at all (not an
+/// absolute path the body could resolve) paints nothing.
+fn split_recent(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    if trimmed.is_empty() {
+        // The volume root itself — label and walk target are both `/`.
+        return Some(("/", "/"));
+    }
+    let (head, name) = trimmed.rsplit_once('/')?;
+    if name.is_empty() {
+        return None;
+    }
+    let parent = if head.is_empty() { "/" } else { head };
+    Some((name, parent))
 }

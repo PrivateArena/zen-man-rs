@@ -52,6 +52,8 @@ use crate::widgets::file_browser::{BrowserCtx, BrowserOutcome, FileBrowser};
 // The target the *body* enforces, re-exported so a caller of the card spells it where the plan
 // says: `zenman_ui::dialogs::file_picker::PickerTarget`.
 pub use crate::widgets::file_browser::PickerTarget;
+// The card's title ellipses through the body's one `fit_text` — the brief's rule: no second one.
+use crate::widgets::file_browser::fit_text;
 
 // The card's own measurements (geometry guard); `action_editor.rs`'s header is the idiom.
 
@@ -70,6 +72,10 @@ const CANCEL_W: f32 = 76.0;
 const BUTTON_PAD_X: f32 = 12.0;
 /// The title's font size (the cards' other labels ride `Tokens::font_size`).
 const TITLE_SIZE: f32 = 14.0;
+/// The room the title keeps at the ✕, and the air its galley may not spend (`fit_text` measures
+/// against the rest — the ✕-avoidance the old unmeasured label never had).
+const CLOSE_GAP: f32 = 8.0;
+const TITLE_PAD_X: f32 = 4.0;
 /// The footer's negative answer, in the crate's one spelling of it.
 const CANCEL_LABEL: &str = "Cancel";
 
@@ -181,6 +187,15 @@ impl FilePicker {
         self.body.dir()
     }
 
+    /// What the card was aimed at. The shell asks before it records a `Picked` answer into the
+    /// recents ring: a `Files`/`Save` answer is a **file**, a `Folder` answer is the folder the
+    /// listing already recorded when it landed (step 3b R2 — the ring holds one entry per event,
+    /// not one per door).
+    #[must_use]
+    pub fn target(&self) -> &PickerTarget {
+        &self.target
+    }
+
     /// Lift the bookmark writes the star produced (see [`BookmarkWrite`]).
     pub fn take_writes(&mut self) -> Vec<BookmarkWrite> {
         std::mem::take(&mut self.writes)
@@ -205,6 +220,11 @@ impl FilePicker {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .order(Order::Foreground)
             .constrain(true)
+            // The sizing pass measures at this width, so the first frame is the designed card —
+            // not egui's stock 600-wide `default_area_size`. The card's width is then held by
+            // [`modal_frame`] alone: nothing in either column may stretch it (the title's elision
+            // in [`Self::show_title`] is the rule made visible).
+            .default_width(CARD_W)
             .show(ui.ctx(), |ui| {
                 modal_frame(tokens, ui, CARD_W, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, tokens.dialog_gap);
@@ -307,11 +327,28 @@ impl FilePicker {
 
     // ---------------------------------------------------------------------------- the pieces
 
-    /// The title row: where the card is, and the ✕ every card of this crate has.
+    /// The title row: what the card is for, and the ✕ every card of this crate has.
+    ///
+    /// The words come from [`PickerTarget::title`] — short, because the chip bar one line below
+    /// already prints the full path. The row is **right-to-left**: the ✕ claims its box first and
+    /// the title gets what is left, ellipsised through the body's one [`fit_text`] (an unwrapped
+    /// label in a horizontal row measures at `TextWrapMode::Extend` in this fork — the old
+    /// `"Choose in <path>"` string ran under the ✕ *and* widened the shrink-wrapped card, which is
+    /// why the columns looked mis-bandged: the list honestly filled the space the title had stolen).
     fn show_title(&self, ui: &mut Ui, tokens: &Tokens, cancel: &mut bool) {
+        // The ✕'s box is measured out of the budget **first** — the trail's trick, and the
+        // reason the label can never run under the ✕ again. The row stays a plain
+        // left-to-right `horizontal`: a `with_layout(right_to_left)` whose first item is a
+        // wrapping label makes the label's box the whole remaining line (this fork's wrap
+        // branch), and the one-line title then reflows to the far end of that box — the card
+        // grows a `toolbar_height`-tall empty band above the bar. Measuring here keeps the
+        // label exactly one line and leaves the ✕ to the `rtl` sub-row, as before.
+        let close_w = crate::dialogs::close_button_side(tokens);
+        let room = (ui.available_width() - close_w - CLOSE_GAP - TITLE_PAD_X).max(0.0);
+        let text = fit_text(ui, self.target.title(), room, tokens);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("Choose in {}", self.body.dir()))
+                egui::RichText::new(text)
                     .color(tokens.text_main)
                     .size(TITLE_SIZE)
                     .strong(),

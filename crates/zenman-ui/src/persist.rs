@@ -19,6 +19,7 @@ use zenman_core::store::config::{LayoutMode, ThemeMode};
 use crate::app::ZenApp;
 use crate::dock::{self, ApplyReport, Dock};
 use crate::state::SidebarMode;
+use crate::widgets::file_browser::Recents;
 
 /// The shell state [`Persisted::autosave`] mirrors into the store each frame (assembled by the
 /// app, which is why it is a value and not a borrow of `ZenApp`).
@@ -40,6 +41,13 @@ pub struct ShellSnapshot {
 
 /// The debounce the plan names: 1.5 s, parity with the Go app's `workspace.js` autosave.
 pub const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// How many entries each recents list keeps (`.scratch/PLAN_file-picker.md` step 3b): prepend,
+/// dedupe, cap. The cap evicts silently — it is the only way an entry ever leaves the store, on
+/// purpose: a path the engine cannot list is *hidden* by the picker's sidebar at paint time, not
+/// deleted here (a per-load `exists()` sweep would be IO the shell does not do, and `zenman-ui`
+/// may not stat at all — the io guard).
+pub const RECENT_CAP: usize = 50;
 
 /// The shell's persisted slice. `#[serde(default)]` everywhere so a hand-edited or older file
 /// loads (the `craft-settings` contract).
@@ -64,6 +72,13 @@ pub struct ShellSettings {
     /// for "default". Text, not `Value`: the settings file is TOML (`craft-settings`), and TOML
     /// cannot carry a `serde_json::Value` — a measured fork-integration fact, recorded in §9.2.
     pub dock: Option<String>,
+    /// The folders the file/folder picker has listed, newest first (see [`RECENT_CAP`]).
+    /// Absolute paths; the picker's sidebar prints the basename and hovers the whole.
+    pub recent_folders: Vec<String>,
+    /// The files the picker has *accepted*, newest first. A file enters the ring when the user
+    /// picks it, and a folder when a listing of it landed — a click the engine refused records
+    /// nothing (step 3b R2).
+    pub recent_files: Vec<String>,
 }
 
 impl Settings for ShellSettings {
@@ -90,6 +105,15 @@ where
         Stored::Legacy(false) => SidebarMode::Off,
         Stored::Mode(mode) => mode,
     })
+}
+
+/// Which recents list a path belongs to. The **caller's** statement of what happened, not a
+/// question the store can answer — it stats nothing: a folder is recorded when a listing of it
+/// landed, a file when the picker accepted it (step 3b R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentKind {
+    Folder,
+    File,
 }
 
 /// The open seam: `Location::Dir` from the binary (its `--config` override already resolved),
@@ -185,6 +209,40 @@ impl Persisted {
     pub fn flush(&mut self) -> Result<(), String> {
         self.settings.flush().map_err(|e| format!("{e}"))
     }
+
+    /// The recents ring as the picker's sidebar wants it: two owned lists, newest first. The
+    /// shell pushes this snapshot into the body at open and after every recorded change — never
+    /// per frame (the [`crate::widgets::file_browser::FileBrowser::set_places`] discipline).
+    #[must_use]
+    pub fn recents(&self) -> Recents {
+        let saved = self.settings.get();
+        Recents {
+            folders: saved.recent_folders.clone(),
+            files: saved.recent_files.clone(),
+        }
+    }
+
+    /// Prepend + dedupe + cap ([`RECENT_CAP`]): the newest entry goes first, and re-visiting a
+    /// path moves the old copy up instead of adding a second one.
+    ///
+    /// **Written now, not on the 1.5 s debounce.** A recents change is discrete — one listing,
+    /// one answer — and the store *does* have an immediate path ([`SettingsStore::flush`], the
+    /// same door [`Self::flush`] uses on window close), so the ring does not hang off the dock's
+    /// throttle. A failed write leaves the store dirty and the regular [`Self::autosave`] tick
+    /// retries it (craft-settings' own backoff), which is why the refusal is reported, not
+    /// panicked on; the in-memory store used by tests and `--smoke` simply has nothing to write.
+    pub fn record_recent(&mut self, kind: RecentKind, path: &str) -> Result<(), String> {
+        self.settings.update(|s| {
+            let list = match kind {
+                RecentKind::Folder => &mut s.recent_folders,
+                RecentKind::File => &mut s.recent_files,
+            };
+            list.retain(|kept| kept != path);
+            list.insert(0, path.to_string());
+            list.truncate(RECENT_CAP);
+        });
+        self.flush()
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +327,81 @@ mod tests {
             ApplyReport::NewerVersion { found: 99 },
             "a newer dock file is kept and the default used (F17/F20)"
         );
+    }
+
+    /// Step 3b: the ring is written on the *change*, not on the 1.5 s debounce — so a store
+    /// re-opened straight after the record must already show the lists, in order, deduped, and
+    /// capped at [`RECENT_CAP`] with the oldest evicted.
+    #[test]
+    fn the_recents_ring_writes_on_the_change_and_round_trips() {
+        // A real folder (tests may do IO; the crate may not), like the debounce test above.
+        let dir = crate::scratch::create("ui-recents");
+        let location = dir.join("ring");
+        let (mut persisted, _report) = open(Location::Dir(location.clone()));
+        // RECENT_CAP + 1 distinct folders: `/r00` is the oldest and must be the one evicted.
+        for ix in 0..=RECENT_CAP {
+            persisted
+                .record_recent(RecentKind::Folder, &format!("/r{ix:02}"))
+                .expect("the immediate write lands");
+        }
+        // A file, then the *same* folder again: dedupe moves the re-visit to the front, and the
+        // file list round-trips beside it.
+        persisted
+            .record_recent(RecentKind::File, "/r42/icon.svg")
+            .expect("the file write lands");
+        persisted
+            .record_recent(RecentKind::Folder, "/r42")
+            .expect("the re-visit lands");
+        // Re-open the store — a fresh reader of the same folder, not the same in-memory value.
+        let (reopened, _report) = open(Location::Dir(location));
+        let recents = reopened.recents();
+        assert_eq!(
+            recents.folders.len(),
+            RECENT_CAP,
+            "the cap must hold exactly"
+        );
+        assert_eq!(
+            recents.folders.first().map(String::as_str),
+            Some("/r42"),
+            "a re-visit moves the entry to the front"
+        );
+        assert!(
+            !recents.folders.iter().any(|kept| kept == "/r00"),
+            "the oldest entry survived the cap: {:?}",
+            recents.folders
+        );
+        assert!(
+            recents.folders.iter().any(|kept| kept == "/r01"),
+            "the cap evicted more than the oldest"
+        );
+        assert_eq!(
+            recents
+                .folders
+                .iter()
+                .filter(|kept| kept.as_str() == "/r42")
+                .count(),
+            1,
+            "the re-visit duplicated the entry"
+        );
+        assert_eq!(recents.files, vec!["/r42/icon.svg".to_string()]);
+    }
+
+    /// The dedupe/cap order is the store's rule, not the paint's: prepending a path that is
+    /// already in the list removes the older copy (memory store — nothing is written, the value
+    /// is what the next frame reads).
+    #[test]
+    fn recording_a_recent_twice_moves_it_up_and_never_duplicates() {
+        let mut persisted = Persisted::memory();
+        persisted
+            .record_recent(RecentKind::Folder, "/a")
+            .expect("memory writes nothing and never fails");
+        persisted
+            .record_recent(RecentKind::Folder, "/b")
+            .expect("memory writes nothing and never fails");
+        persisted
+            .record_recent(RecentKind::Folder, "/a")
+            .expect("memory writes nothing and never fails");
+        assert_eq!(persisted.recents().folders, vec!["/a", "/b"]);
     }
 
     #[test]

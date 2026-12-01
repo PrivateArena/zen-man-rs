@@ -785,23 +785,60 @@ fn click_at(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2, button: egui
 }
 
 /// `23-file-picker`: the picker card over the listing it was opened from, aimed at the Icon
-/// `Browse…` target — the sidebar, the bar with its star, the `Files{exts}` muting, the footer.
+/// `Browse…` target — the three sidebar sections (bookmarks, recent folders, recent files), the
+/// bar with its star, the `Files{exts}` muting, the footer.
 fn drive_file_picker(harness: &mut Harness<'static, ZenApp>, tag: &str) {
     settle(harness);
     // The shell's own open verb, with no owner in the shell: this artefact is the *card*, and the
     // answer it owes belongs to whoever asked (`tests/file_picker.rs` proves that half, and
     // `tests/action_editor.rs` the `PickOwner::ActionIcon` half).
     let dir = fixture_path(&common::listing_tree(tag));
+    // A bookmark, written the drawer's way (the engine's facade), so BOOKMARKS has a row that is
+    // also a recent folder — the starred-marker case.
+    harness
+        .state_mut()
+        .session
+        .add_favourite(&dir.to_string())
+        .expect("the favourite is stored");
     harness
         .state_mut()
         .open_file_picker(None, PickerTarget::Files { exts: ICON_EXTS }, Some(dir));
+    settle(harness);
+    // Walk into `docs` and out again: the two listings are the RECENT FOLDERS rows (newest first),
+    // and the walked-in folder's row wears the bookmark star. The click is by point — the pane
+    // behind paints `docs` too, and the recents row will paint the name a third time.
+    let docs = harness
+        .query_all_by_label("docs")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("the picker's `docs` row");
+    click_at(harness, docs.center(), egui::PointerButton::Primary);
+    settle(harness);
+    let up = harness
+        .query_all_by_label("..")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("the picker's `..` row");
+    click_at(harness, up.center(), egui::PointerButton::Primary);
     settle(harness);
     assert!(
         harness.state().file_picker.is_some(),
         "the picker did not survive the settle frames"
     );
-    // The row the target takes, and the footer's word for yes, are both in the frame.
-    assert_labels(harness, &["logo.svg", "Select File", "Cancel"]);
+    // The row the target takes, the footer's word for yes, and all three sidebar sections are in
+    // the frame.
+    assert_labels(
+        harness,
+        &[
+            "logo.svg",
+            "Select File",
+            "Cancel",
+            "Bookmarks",
+            "Recent folders",
+            "Recent files",
+            "no recent files yet",
+        ],
+    );
 }
 
 /// `24-icon-browse`: the Icon popup open over a filled card, which is where `Browse…` sits.

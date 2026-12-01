@@ -1367,6 +1367,9 @@ impl ZenApp {
         picker
             .body_mut()
             .set_places(self.session.places().favourites);
+        // …and the recents ring, loaded at startup with the rest of the persisted shell state and
+        // handed to the body as a snapshot, exactly like the favourites (step 3b).
+        picker.body_mut().set_recents(self.persist.recents());
         // An answer the last opening's owner never came back for is not this opening's answer — and
         // neither is that opening's owner.
         self.pending_pick = None;
@@ -1470,8 +1473,19 @@ impl ZenApp {
         picked.path.host_abs()
     }
 
-    /// Draw the picker, and turn what it produced into shell state: the bookmark writes it asked for
-    /// (the store stays the shell's), the answer it owes, and the snapshot the star's own row reads
+    /// Write one path into the recents ring. The shell is the ring's only writer — the same
+    /// one-way door as the star's (`add_favourite_path`): the body reports outcomes, the shell
+    /// acts on them (plan §4.1). A failed immediate write is left to the store's own retry: the
+    /// value stays dirty and the next [`crate::persist::Persisted::autosave`] tick writes it with
+    /// craft-settings' backoff, so the picker keeps working and the ring catches up — a slipped
+    /// recents write costs a convenience, not an answer, and gets no toast.
+    fn record_recent(&mut self, kind: crate::persist::RecentKind, path: &FsPath) {
+        let _ = self.persist.record_recent(kind, &path.to_string());
+    }
+
+    /// Draw the picker, and turn what it produced into shell state: the bookmark writes it asked
+    /// for (the store stays the shell's), the recents the listings and answers earned (same door:
+    /// [`Self::record_recent`]), the answer it owes, and the snapshot the sidebar's own rows read
     /// from next frame.
     fn show_file_picker(&mut self, ui: &mut egui::Ui) {
         let Some(mut picker) = self.file_picker.take() else {
@@ -1506,7 +1520,25 @@ impl ZenApp {
         }
         let open = matches!(exit, crate::dialogs::file_picker::PickerExit::Open);
         if let crate::dialogs::file_picker::PickerExit::Picked(picked) = exit {
+            // A `Files`/`Save` answer is a *file* in the ring; a `Folder` answer is the folder the
+            // listing already recorded when it landed (step 3b R2 — the write is the shell's, the
+            // body only reports outcomes).
+            if matches!(
+                picker.target(),
+                crate::widgets::file_browser::PickerTarget::Files { .. }
+                    | crate::widgets::file_browser::PickerTarget::Save { .. }
+            ) {
+                self.record_recent(crate::persist::RecentKind::File, &picked.path);
+            }
             self.pending_pick = Some(picked);
+        }
+        // The listing observable: a folder the body read this frame is a folder the user walked
+        // into (or was dropped in). A refusal never sets it, so a bad address cannot become a
+        // recent. Collected *before* the snapshot is pushed back, so the section the user just
+        // changed shows the new row on the very next frame.
+        if let Some(dir) = picker.body_mut().take_listed() {
+            self.record_recent(crate::persist::RecentKind::Folder, &dir);
+            picker.body_mut().set_recents(self.persist.recents());
         }
         if open {
             self.file_picker = Some(picker);

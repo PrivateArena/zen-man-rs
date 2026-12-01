@@ -362,7 +362,7 @@ impl Dialogs {
 /// an accessible name, because the harness fails a widget that has none and a painted square has
 /// naturally no text to derive one from.
 pub(crate) fn close_button(ui: &mut Ui, tokens: &Tokens) -> bool {
-    let side = tokens.row_height.min(tokens.nav_button);
+    let side = close_button_side(tokens);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         if response.hovered() {
@@ -391,6 +391,13 @@ pub(crate) fn close_button(ui: &mut Ui, tokens: &Tokens) -> bool {
 /// The close button's hover text, which doubles as its accessible name — so a test can call the button
 /// by the same words a user is offered.
 const CLOSE_TIP: &str = "Close (Escape)";
+
+/// The side of [`close_button`]'s box. Public to the dialogs because a card that wants its title
+/// to stop short of the ✕ has to **subtract this first** — the ✕ is painted, not measured by the
+/// row, and an unmeasured label runs under it (the picker's V1).
+pub(crate) fn close_button_side(tokens: &Tokens) -> f32 {
+    tokens.row_height.min(tokens.nav_button)
+}
 
 /// The dim over the shell, on its own layer: `Order::Middleware` sits above the panels
 /// (`Order::Background`) and below the dialog card (`Order::Foreground`). It allocates **no input
