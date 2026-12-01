@@ -734,9 +734,13 @@ impl DirService {
                 path: path.to_string(),
                 source_path: Some(host.to_string_lossy()),
             })?;
-        if !meta.kind.is_navigable_dir() {
+        if !(meta.kind.is_navigable_dir() || meta.kind.is_symlink()) {
             // Go: `if !info.IsDir() { 400 "Path is not a directory" }` (`api/dir.go:98-101`), where
-            // `info` is `os.Stat` — so a *symlinked* directory passes, as it must.
+            // `info` is `os.Stat` — so a *symlinked* directory passes, as it must. `FsSource::lstat`
+            // answers the *link* (a directory behind a link is `Symlink`, not `Dir`), so the link
+            // kind is let through the gate and `read_dir` below — which follows the link, exactly
+            // as Go's `os.Stat` did — is the arbiter: a link to a directory lists, a link to a
+            // file (or to nothing) fails the read and the caller shows the refusal.
             return Err(CoreError::NotADir {
                 path: path.to_string(),
             });
@@ -1403,6 +1407,48 @@ mod tests {
 
     fn abs(p: &str) -> AbsPath {
         AbsPath::from_path(p).expect("absolute")
+    }
+
+    /// The root gate follows the link, as Go's `os.Stat` did (what the guard's comment has always
+    /// claimed): a symlinked root passes the kind gate, and the read — which the OS answers by
+    /// following the link — is the arbiter. A link the read cannot answer for is refused *there*.
+    #[test]
+    fn a_symlinked_root_passes_the_gate_and_the_read_is_the_arbiter() {
+        // (scoped: the `svc` binding shadows the `svc()` helper for the rest of the fn)
+        {
+            let (svc, fake) = svc();
+            // `lstat` on a link answers the *link* (`Symlink`, not `Dir`) and `read_dir` answers the
+            // target's rows — exactly what the OS seam does for a link to a directory.
+            fake.add_stat(
+                "/l",
+                InfoEntry::new("l", EntryKind::Symlink, 7, Some(1), Some(0o120777)),
+            );
+            fake.add_dir("/l", vec![file("in", 3, 2).0]);
+            fake.add_stat("/l/in", file("in", 3, 2).1);
+            let page = svc
+                .page(&ListDir::first(FsPath::fs("/l").unwrap()))
+                .expect("a linked directory passes the gate");
+            let names: Vec<&str> = page.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["in"],
+                "the read followed the link to its target"
+            );
+        }
+
+        {
+            // A link whose read refuses (here: nothing behind the seam) is refused *by the read*,
+            // not swallowed by the kind gate.
+            let (svc, fake) = svc();
+            fake.add_stat(
+                "/bad",
+                InfoEntry::new("bad", EntryKind::Symlink, 7, Some(1), Some(0o120777)),
+            );
+            let err = svc
+                .page(&ListDir::first(FsPath::fs("/bad").unwrap()))
+                .expect_err("the read is the arbiter");
+            assert!(matches!(err, CoreError::NotFound { .. }), "{err:?}");
+        }
     }
 
     #[test]

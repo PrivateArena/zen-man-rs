@@ -232,6 +232,13 @@ pub struct ZenApp {
     /// A row a reveal has promised to put on screen, waiting for the listing that holds it
     /// ([`Self::reveal_in_parent`]).
     reveal: Option<Reveal>,
+    /// The file/folder picker that is open, if any — a card of the shell's own, deliberately **not**
+    /// a [`Dialog`], so it can float over one (`.scratch/PLAN_file-picker.md` step 3a; the why is
+    /// `dialogs::file_picker`'s module doc).
+    pub file_picker: Option<crate::dialogs::file_picker::FilePicker>,
+    /// A picker's answer, waiting for whoever opened the picker to take it on the next logic pass
+    /// ([`Self::take_pending_pick`]).
+    pub pending_pick: Option<crate::dialogs::file_picker::Picked>,
 }
 
 /// A reveal in flight: the navigation has been asked for, the selection cannot happen yet.
@@ -310,6 +317,8 @@ impl ZenApp {
             icons_stale: true,
             clip: ClipView::default(),
             reveal: None,
+            file_picker: None,
+            pending_pick: None,
         }
     }
 
@@ -352,6 +361,8 @@ impl ZenApp {
             icons_stale: true,
             clip: ClipView::default(),
             reveal: None,
+            file_picker: None,
+            pending_pick: None,
         };
         // `restore` needs the store and the app apart (the store lives *in* the app), so lift it
         // out, restore, and put it back.
@@ -1282,7 +1293,9 @@ impl ZenApp {
     /// [`Self::prime_action_icons`]). Called by the two verbs that can introduce or remove a stored
     /// icon name; a name whose bytes were *just* installed needs none of this because the caller
     /// hands them to [`crate::icons::remember`] directly and does not wait for a read.
-    pub fn mark_icons_stale(&mut self) {
+    /// Crate-internal: both callers are in this crate (`dialogs::action_editor`); there is no
+    /// external reader.
+    pub(crate) fn mark_icons_stale(&mut self) {
         self.icons_stale = true;
     }
 
@@ -1301,6 +1314,82 @@ impl ZenApp {
                 continue;
             };
             self.list_at(slot, ix, false, false);
+        }
+    }
+
+    // ------------------------------------------------------------------- the file/folder picker (3a)
+
+    /// Open the file/folder picker over `initial` (the active pane's folder when the caller has no
+    /// better idea), aimed at `target`.
+    ///
+    /// The picker is **not** a [`Dialog`]: `Dialogs::open` holds one card and refuses a second, and the
+    /// point of this card is that it opens over the action editor's Icon popup without touching the
+    /// draft in it (`dialogs::file_picker`'s module doc). Whoever opens it takes the answer back with
+    /// [`Self::take_pending_pick`] on its next logic pass.
+    pub fn open_file_picker(
+        &mut self,
+        target: crate::widgets::file_browser::PickerTarget,
+        initial: Option<zenman_core::path::FsPath>,
+    ) {
+        let start = initial.or_else(|| {
+            let slot = self.model.active_pane;
+            self.shown_tab(slot).map(|tab| tab.path.clone())
+        });
+        let mut picker = crate::dialogs::file_picker::FilePicker::open(target, start);
+        picker
+            .body_mut()
+            .set_places(self.session.places().favourites);
+        // An answer the last opening's caller never came back for is not this opening's answer.
+        self.pending_pick = None;
+        self.file_picker = Some(picker);
+    }
+
+    /// The picker's answer, for the caller that opened it: "whoever opened the picker takes the answer
+    /// on the next logic pass". Step 4's Icon `Browse…` is that caller; nothing consumes it yet.
+    pub fn take_pending_pick(&mut self) -> Option<crate::dialogs::file_picker::Picked> {
+        self.pending_pick.take()
+    }
+
+    /// Draw the picker, and turn what it produced into shell state: the bookmark writes it asked for
+    /// (the store stays the shell's), the answer it owes, and the snapshot the star's own row reads
+    /// from next frame.
+    fn show_file_picker(&mut self, ui: &mut egui::Ui) {
+        let Some(mut picker) = self.file_picker.take() else {
+            return;
+        };
+        // The dim is decided **at draw time**, not at open: the card underneath can close on any
+        // frame, and a `backdrop` decided once would leave the picker undimmed forever after
+        // (`file_picker`'s module doc: the shell already dims when a dialog is up — two dims is
+        // one too many, and no dim is one too few).
+        picker.set_backdrop(!self.dialogs.is_open());
+        let exit = {
+            let ctx = crate::widgets::file_browser::BrowserCtx {
+                dirs: self.session.dirs(),
+                tokens: &self.tokens,
+            };
+            picker.show(ui, &ctx)
+        };
+        for write in picker.take_writes() {
+            // The star is the only verb the picker can ask for, and the only writer is the shell's
+            // own (`add_favourite_path` dedupes, persists and toasts).
+            let path = write.path.to_string();
+            if write.on {
+                self.add_favourite_path(&path);
+            } else {
+                self.remove_favourite_path(&path);
+            }
+            // The star's own lit state comes from the snapshot, so it is re-read **here and only
+            // here** — a change, not a frame (the pattern `prime_action_icons` sets).
+            picker
+                .body_mut()
+                .set_places(self.session.places().favourites);
+        }
+        let open = matches!(exit, crate::dialogs::file_picker::PickerExit::Open);
+        if let crate::dialogs::file_picker::PickerExit::Picked(picked) = exit {
+            self.pending_pick = Some(picked);
+        }
+        if open {
+            self.file_picker = Some(picker);
         }
     }
 
@@ -1385,6 +1474,12 @@ impl ZenApp {
         // so it is drawn after everything it must not lose a click to — and before the modal, which
         // is the only thing that may answer a key anyway (`handle_keys` has already stood down).
         self.show_switcher(ui.ctx());
+        // The picker answers <kbd>Escape</kbd> **before** the card underneath it gets a look in:
+        // `keymap::consume_key` deletes the event, so whoever reads first owns the dismissal, and the
+        // topmost card is the one the user is pointing at (`escape_first`, and `quick_find`'s menu
+        // refusal by the same rule). Without this, step 4's Icon `Browse…` would cost the user the
+        // action draft under the picker.
+        crate::dialogs::file_picker::escape_first(&mut self.file_picker, ui);
         // **Last**, above the menu: a modal is the only thing on screen that may answer a key, and
         // `handle_keys` has already stood down for it. Its answers run here, after the draw, exactly
         // like the pane commands — a dialog never touches the engine itself.
@@ -1392,6 +1487,10 @@ impl ZenApp {
         for answer in answers {
             self.answer(answer);
         }
+        // The picker, **after** the dialog card and on the same foreground layer: `Dialogs` holds one
+        // card and refuses a second, so this is the only placement that lets it open over an open card
+        // and still win the pointer (last-allocated overlapping rect, `menus/mod.rs`).
+        self.show_file_picker(ui);
         // The manager's non-closing requests (Rebuild / Apply / the watch toggle) run here, after the
         // draw, exactly like the answers — a dialog still never calls the engine itself.
         crate::dialogs::search_manager::drain(self, ui.ctx());
@@ -1945,9 +2044,14 @@ impl ZenApp {
         if ctx.text_edit_focused()
             || craft_ui::docking::typing_window(ctx).is_some()
             || self.dialogs.is_open()
+            || self.file_picker.is_some()
         {
             // Plan **F15**, in all three of its shapes: a text field (the address bar, the in-cell
-            // rename) owns the keys, a dock float owns its own, and a modal owns everything.
+            // rename) owns the keys, a dock float owns its own, and a modal owns everything. The
+            // picker is the fourth shape of the last one: while it is up its own card answers the
+            // arrows, <kbd>Enter</kbd> and <kbd>Escape</kbd> (`widgets::file_browser::read_keys`),
+            // and a <kbd>Delete</kbd> that reached a pane from under it would be a deleted file the
+            // user never meant to touch.
             return;
         }
         // The modifier strip is read out of the events themselves, so the real frame shape is what

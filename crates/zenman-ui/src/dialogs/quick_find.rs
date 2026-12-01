@@ -494,8 +494,21 @@ impl QuickFind {
             self.cursor = None;
             return;
         }
-        let cur = self.cursor.map_or(-1, |ix| i32::try_from(ix).unwrap_or(0));
-        self.cursor = usize::try_from((cur + delta).rem_euclid(len)).ok();
+        // "Nothing selected" is not row `-1`: from there Up wraps to the LAST row (the old
+        // `-1 + delta` made it land on the third row — `(-2).rem_euclid(len)` — while the doc said
+        // "the last"), and Down takes the first.
+        self.cursor = match self.cursor {
+            Some(ix) => {
+                usize::try_from((i32::try_from(ix).unwrap_or(0) + delta).rem_euclid(len)).ok()
+            }
+            None => {
+                if delta < 0 {
+                    usize::try_from(len - 1).ok()
+                } else {
+                    Some(0)
+                }
+            }
+        };
     }
 
     /// The count line, in Go's words (`quick-find.js:237`, `:476-497`).
@@ -932,6 +945,9 @@ pub fn row_cells(rect: Rect, tokens: &Tokens) -> [Rect; 3] {
 /// Trim `text` to the cell's width (15c D6): a painted label has no clip rect in this fork, so an
 /// over-long name would run under the next column exactly as the defect's `row-0000txt0000.txt` did.
 /// Three ASCII dots, not `…` — rule 11 says a symbol needs a face in the installed stack.
+/// Trim a match path to the row. This one *estimates* the advance (`2 px/char`) where the
+/// picker's [`crate::widgets::file_browser::fit_text`] measures a galley and binary-searches the
+/// cut; this stays the estimate because its snapshots are keyed to the text it produces today.
 fn fit_text(text: &str, max: f32) -> String {
     let per_char = estimate_name_advance(1);
     if text.is_empty() || per_char <= 0.0 || text.chars().count() as f32 * per_char <= max {

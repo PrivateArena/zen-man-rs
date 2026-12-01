@@ -33,6 +33,7 @@ pub mod action_editor;
 pub mod batch_rename;
 pub mod confirm;
 pub mod extract;
+pub mod file_picker;
 pub mod prompt;
 pub mod properties;
 pub mod quick_find;
@@ -43,6 +44,7 @@ pub use action_editor::{ActionEditor, ActionOutcome, ActionRequest, RowProbe, Ve
 pub use batch_rename::{BatchOutcome, BatchRename};
 pub use confirm::{Choice, Confirm, ConfirmButton};
 pub use extract::ExtractProgress;
+pub use file_picker::{BookmarkWrite, FilePicker, Picked, PickerExit};
 pub use prompt::{Prompt, Validation};
 pub use properties::{PropertiesDialog, Subject as PropertiesSubject};
 pub use quick_find::{QuickFind, QuickOutcome, QuickRequest};
@@ -394,7 +396,10 @@ const CLOSE_TIP: &str = "Close (Escape)";
 /// (`Order::Background`) and below the dialog card (`Order::Foreground`). It allocates **no input
 /// sense** and is `interactable(false)`, so it cannot claim a hover or a click any widget owns
 /// (rule 10: a losing claim repaints forever).
-fn paint_backdrop(ui: &Ui, tokens: &Tokens) {
+///
+/// Also the file picker's dim, which paints it only while no [`Dialog`] is up underneath
+/// (`dialogs::file_picker`'s module doc: two dims over the same frame is one frame too dark).
+pub(crate) fn paint_backdrop(ui: &Ui, tokens: &Tokens) {
     let viewport = ui.input(|i| i.viewport_rect());
     Area::new(Id::unique("zenman-modal-backdrop"))
         // `Order::Middle` is this egui's layer between the panels (`Background`) and the dialog card

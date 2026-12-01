@@ -3,6 +3,7 @@
 
 pub mod disk_meter;
 pub mod entry_row;
+pub mod file_browser;
 pub mod toast;
 pub mod virtual_list;
 

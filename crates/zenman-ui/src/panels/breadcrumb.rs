@@ -9,8 +9,18 @@
 //! string before anything is listed: the address bar is the one place one could enter the app, and
 //! in the port it enters a *type* that cannot hold an escaping `..` — the same clamp Go's
 //! `filepath.Clean` applied (`AbsPath::clean`, so `/../../x` is `/x`, never a step out of the root).
+//!
+//! # Two callers, one trail
+//!
+//! [`show`] is the pane's strip: history buttons, reload, the trail, the field. [`show_path_bar`] is
+//! the trail and the field alone — what the file picker's address bar needs, with no pane behind it
+//! to own a back stack. Both run through the same [`trail_or_field`], and the only thing that
+//! differs is what the two do with a [`NavCommand`]: the pane widens it into a [`PaneCommand`] (and
+//! closes the field on a refused address, its long-standing behaviour), the picker navigates and
+//! *keeps* the field open on a refusal, because a picker that swallowed a typo would leave the user
+//! with no way to fix it.
 
-use egui::{Ui, vec2};
+use egui::{Pos2, Ui, vec2};
 
 use zenman_core::path::FsPath;
 
@@ -18,6 +28,37 @@ use crate::keymap::consume_key;
 use crate::theme::Tokens;
 
 use super::file_pane::PaneCommand;
+
+/// What the trail or the address field asked for, before any caller decides how big a command that
+/// is. The pane maps every variant into a [`PaneCommand`]; [`crate::widgets::file_browser`] answers
+/// with a navigation of its own and ignores [`NavCommand::FolderContext`], because a folder menu
+/// belongs to a pane and a picker is not one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavCommand {
+    /// List this path: a chip click, or a committed address (already resolved through
+    /// [`FsPath::resolve`], so the caller never sees a string the path type cannot hold).
+    Navigate(FsPath),
+    /// A typed address the path type refused, with the message to show. The pane closes the field
+    /// and toasts; the picker keeps the field open and paints the error.
+    BadAddress(String),
+    /// Right-click on a chip: the pane's folder menu, anchored where the pointer was.
+    FolderContext {
+        /// The chip's path.
+        path: FsPath,
+        /// Where to anchor the menu.
+        at: Pos2,
+    },
+}
+
+/// The chips-and-field half of the strip, as an input of its own (see [the two callers](self)).
+pub struct PathBar<'a> {
+    /// The listed path.
+    pub path: &'a FsPath,
+    /// The address field is open (the owner holds the flag, so a click can open it).
+    pub editing: &'a mut bool,
+    /// Its buffer, owned by the caller.
+    pub buffer: &'a mut String,
+}
 
 /// The strip's input (plan row's `BreadcrumbModel`).
 pub struct BreadcrumbModel<'a> {
@@ -79,27 +120,80 @@ pub fn show(
                             out.push(PaneCommand::Refresh);
                         }
                     }
-                    if *m.editing {
-                        edit_field(ui, m, tokens, out);
-                    } else {
-                        // The trailing button is subtracted from the trail's budget *first*, which
-                        // is what guarantees the collapse can never push it off screen.
-                        let side = tokens.nav_button;
-                        let budget =
-                            (ui.available_width() - side - tokens.crumb_separator_gap).max(0.0);
-                        let response = path_chips(ui, m.path, budget, tokens, out);
-                        // Go's address bar: clicking the free space to the right of the path opens
-                        // the editor.
-                        if response.clicked() {
-                            open(m);
-                        }
-                        if edit_button(ui, tokens).clicked() {
-                            open(m);
+                    let mut navs: Vec<NavCommand> = Vec::new();
+                    trail_or_field(ui, m.path, m.editing, m.buffer, tokens, &mut |nav| {
+                        navs.push(nav)
+                    });
+                    for nav in navs {
+                        match nav {
+                            NavCommand::Navigate(path) => out.push(PaneCommand::Navigate(path)),
+                            NavCommand::FolderContext { path, at } => {
+                                out.push(PaneCommand::FolderContext { path, at });
+                            }
+                            // The pane's own half of the split (see [`NavCommand::BadAddress`]'s
+                            // doc): a refused address is a toast here, and the field goes back to
+                            // chips — what the strip has done since step 8, kept exactly.
+                            NavCommand::BadAddress(msg) => {
+                                out.push(PaneCommand::BadAddress(msg));
+                                close(m.editing, m.buffer);
+                            }
                         }
                     }
                 },
             );
         });
+}
+
+/// Draw the trail and, when it is open, the address field — with no history buttons in front of
+/// them. This is the picker's address bar ([`crate::widgets::file_browser`]).
+///
+/// `reserve` is the width the caller has set aside at the bar's right edge (the picker's star),
+/// which the trail's budget must never overrun — the same reason the edit button is subtracted
+/// from it in [`show`].
+pub fn show_path_bar(
+    ui: &mut Ui,
+    bar: &mut PathBar<'_>,
+    tokens: &Tokens,
+    reserve: f32,
+    out: &mut dyn FnMut(NavCommand),
+) {
+    let width = (ui.available_width() - reserve).max(0.0);
+    ui.allocate_ui_with_layout(
+        vec2(width, tokens.toolbar_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            trail_or_field(ui, bar.path, bar.editing, bar.buffer, tokens, out);
+        },
+    );
+}
+
+/// The two faces of the strip: chips until the field is open, the field afterwards. Shared by
+/// [`show`] and [`show_path_bar`], which differ only in what surrounds them and in what they do
+/// with the commands.
+fn trail_or_field(
+    ui: &mut Ui,
+    path: &FsPath,
+    editing: &mut bool,
+    buffer: &mut String,
+    tokens: &Tokens,
+    out: &mut dyn FnMut(NavCommand),
+) {
+    if *editing {
+        edit_field(ui, path, editing, buffer, tokens, out);
+        return;
+    }
+    // The trailing button is subtracted from the trail's budget *first*, which is what guarantees
+    // the collapse can never push it off screen.
+    let side = tokens.nav_button;
+    let budget = (ui.available_width() - side - tokens.crumb_separator_gap).max(0.0);
+    let response = path_chips(ui, path, budget, tokens, out);
+    // Go's address bar: clicking the free space to the right of the path opens the editor.
+    if response.clicked() {
+        open(path, editing, buffer);
+    }
+    if edit_button(ui, tokens).clicked() {
+        open(path, editing, buffer);
+    }
 }
 
 /// The volume / store root, named the way the reference names it (`navigation.js:190`,
@@ -347,7 +441,7 @@ fn path_chips(
     path: &FsPath,
     budget: f32,
     tokens: &Tokens,
-    out: &mut Vec<PaneCommand>,
+    out: &mut dyn FnMut(NavCommand),
 ) -> egui::Response {
     let slots = plan(ui, &trail(path), budget, tokens);
     let chip_height = (tokens.toolbar_height - tokens.crumb_chip_inset * 2.0).max(0.0);
@@ -403,13 +497,13 @@ fn path_chips(
         if response.clicked() && target != *path {
             // The pane's own navigate command — the same one the address field and the history
             // buttons use; there is no second mechanism and there must not be one.
-            out.push(PaneCommand::Navigate(target.clone()));
+            out(NavCommand::Navigate(target.clone()));
         }
         if response.secondary_clicked() {
             // Go's own handler on `.breadcrumb-segment` (`navigation.js:211-215`) called
             // `stopPropagation` so the *pane's* `contextmenu` never fired for the same click; a chip's
             // rect is disjoint from every row's, so nothing here can double-answer either.
-            out.push(PaneCommand::FolderContext {
+            out(NavCommand::FolderContext {
                 path: target.clone(),
                 at: response.interact_pointer_pos().unwrap_or(rect.min),
             });
@@ -506,18 +600,24 @@ fn edit_button(ui: &mut Ui, tokens: &Tokens) -> egui::Response {
 /// text that became an `<input value="…">`, so the field is never the empty black strip it used to
 /// look like, and every entry point (the free space, the pencil button, `Command::FocusSearch`
 /// once it has a chord) says the same.
-fn open(m: &mut BreadcrumbModel<'_>) {
-    *m.buffer = m.path.to_string();
-    *m.editing = true;
+fn open(path: &FsPath, editing: &mut bool, buffer: &mut String) {
+    *buffer = path.to_string();
+    *editing = true;
 }
 
 /// The address field: Enter resolves, `Esc` cancels (plan §4.2's guard is what makes the resolve
 /// safe), and so does clicking anything else — the strip is showing a path again, not a modal input.
+///
+/// A *refused* address is reported through [`NavCommand::BadAddress`] and deliberately does **not**
+/// close the field here: who closes it is the caller's long-standing decision (see [`show`]'s
+/// mapping and [`crate::widgets::file_browser`]'s).
 fn edit_field(
     ui: &mut Ui,
-    m: &mut BreadcrumbModel<'_>,
+    path: &FsPath,
+    editing: &mut bool,
+    buffer: &mut String,
     tokens: &Tokens,
-    out: &mut Vec<PaneCommand>,
+    out: &mut dyn FnMut(NavCommand),
 ) {
     // The two decisive keys are read and *taken* before the field is allocated, the way the prompt
     // field does it (`dialogs::prompt::show`). Reading them afterwards was the defect: egui's
@@ -526,7 +626,7 @@ fn edit_field(
     // the click-away branch, and the typed path was cleared without ever being listed.
     let enter = consume_key(ui, egui::Key::Enter);
     let escape = consume_key(ui, egui::Key::Escape);
-    let field = egui::TextEdit::singleline(m.buffer)
+    let field = egui::TextEdit::singleline(buffer)
         .font(egui::TextStyle::Monospace)
         .hint_text("type a path, Enter to list it")
         .desired_width((ui.available_width() - tokens.crumb_chip_padding).max(0.0));
@@ -538,7 +638,7 @@ fn edit_field(
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
             state
                 .cursor
-                .set_char_range(Some(egui::text::CCursorRange::select_all_str(m.buffer)));
+                .set_char_range(Some(egui::text::CCursorRange::select_all_str(buffer)));
             egui::TextEdit::store_state(ui.ctx(), response.id, state);
         }
     }
@@ -546,21 +646,23 @@ fn edit_field(
         // Plan §4.2: the address bar is the one entry point for a user-typed path, and
         // `FsPath::resolve` is the guard — the string becomes the path *type* here, so nothing
         // reaches the listing that the type cannot hold (an escaping `..` included).
-        let raw = m.buffer.clone();
-        match resolve_address(&raw, m.path) {
-            Ok(path) => out.push(PaneCommand::Navigate(path)),
-            Err(e) => out.push(PaneCommand::BadAddress(e.user_message())),
+        let raw = buffer.clone();
+        match resolve_address(&raw, path) {
+            Ok(target) => {
+                out(NavCommand::Navigate(target));
+                close(editing, buffer);
+            }
+            Err(e) => out(NavCommand::BadAddress(e.user_message())),
         }
-        close(m);
     } else if escape || response.lost_focus() {
-        close(m);
+        close(editing, buffer);
     }
 }
 
 /// Put the strip back to chips, forgetting what was typed.
-fn close(m: &mut BreadcrumbModel<'_>) {
-    m.buffer.clear();
-    *m.editing = false;
+fn close(editing: &mut bool, buffer: &mut String) {
+    buffer.clear();
+    *editing = false;
 }
 
 /// Resolve a typed address against the tab's own path (relative input means "under here",
