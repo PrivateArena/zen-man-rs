@@ -318,6 +318,21 @@ impl SessionPaths {
         self.db_open = DbOpenBudget { attempts, backoff };
         self
     }
+
+    /// The directory user-picked icons are copied into (`.scratch/PLAN_file-picker.md` step 1).
+    ///
+    /// Deliberately *next to* `config.json` rather than a fourth caller-named path: the copy then
+    /// follows a `Layout::Portable` data directory wherever the app moves, and a method rather than a
+    /// `new()` argument keeps both existing constructors (`apps/zenman`, the session tests) untouched.
+    /// The fallback parent is the config path itself — `config` is a file path, so it only has no
+    /// parent when the caller named a bare filename, and the relative directory is theirs.
+    #[must_use]
+    pub fn icons_dir(&self) -> PathBuf {
+        self.config
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("icons")
+    }
 }
 
 /// What [`Session::open`] had to repair or give up on. Every variant is a *user-visible* fact: the
@@ -694,6 +709,19 @@ impl Session {
         let bookmarks = candidate.bookmarks.clone();
         *lock(&self.inner.config) = candidate;
         Ok(bookmarks)
+    }
+
+    /// Copy a user-picked icon into [`SessionPaths::icons_dir`] and return the stored name — the
+    /// value a custom action's `icon` field keeps. The format is sniffed from the bytes and the
+    /// extension forced to match; see [`crate::services::icons::install`] for the rules.
+    pub fn install_icon(&self, src: &Path) -> Result<String, CoreError> {
+        crate::services::icons::install(src, &self.inner.paths.icons_dir())
+    }
+
+    /// The bytes of a stored icon, by the name [`Self::install_icon`] returned (validated before it
+    /// reaches the filesystem; shared so the UI can hand one copy to egui and keep none of its own).
+    pub fn read_icon(&self, name: &str) -> Result<Arc<[u8]>, CoreError> {
+        crate::services::icons::read(&self.inner.paths.icons_dir(), name)
     }
 
     /// The shell's UI zoom, in per cent ([`ZenConfig::zoom_percent`]): the same write path as the

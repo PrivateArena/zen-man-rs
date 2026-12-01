@@ -19,6 +19,7 @@ pub mod action_log;
 pub mod actions;
 pub mod archive;
 pub mod dirs;
+pub mod icons;
 pub mod name_match;
 pub mod places;
 pub mod search_index;
