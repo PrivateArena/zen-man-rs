@@ -10,8 +10,8 @@
 //!   beside a listing that did not disappear — re-committing the shown folder clears that line;
 //! * the target decides what is a pick: `Files{exts}` mutes and refuses what it will not take,
 //!   `Folder` answers with the folder the bar shows, and a symlink to a folder walks like one;
-//! * the answer lands in [`ZenApp::take_pending_pick`] (including over an open action editor, whose
-//!   draft the answer must not touch), and Cancel lands nothing;
+//! * the answer lands in [`ZenApp::take_pending_pick`] for a pick the shell does not own — including
+//!   over an open action editor, whose draft that answer must not touch — and Cancel lands nothing;
 //! * **the regression the placement exists for**: a picker opened while a dialog is up does not
 //!   replace that dialog, and the <kbd>Escape</kbd>s close the surfaces in the right order — the
 //!   address field first, then the picker, then the card underneath;
@@ -132,7 +132,10 @@ fn picker_harness(
     let start = initial
         .map(<Path>::to_path_buf)
         .unwrap_or_else(|| root.join("pick"));
-    app.open_file_picker(target, Some(fs_path(&start)));
+    // No shell owner: the *test* is the caller here, and takes the answer back itself with
+    // `take_pending_pick` (the pick the shell answers for itself is the Icon `Browse…`, whose
+    // round trip is proven in `tests/action_editor.rs`).
+    app.open_file_picker(None, target, Some(fs_path(&start)));
     build(app)
 }
 
@@ -732,9 +735,11 @@ fn the_frame_a_card_opened_in_is_never_dismissed_by_the_press_that_opened_it() {
         pressed: true,
         modifiers: Default::default(),
     });
-    harness
-        .state_mut()
-        .open_file_picker(PickerTarget::Folder, Some(fs_path(&root.join("pick"))));
+    harness.state_mut().open_file_picker(
+        None,
+        PickerTarget::Folder,
+        Some(fs_path(&root.join("pick"))),
+    );
     harness.step();
     assert!(
         harness.state().file_picker.is_some(),
@@ -764,6 +769,7 @@ fn a_picker_opened_over_a_dialog_leaves_the_dialog_up() {
     app.open_action_editor(PaneSlot::Left, None);
     assert!(app.dialogs.is_open(), "the editor is up");
     app.open_file_picker(
+        None,
         PickerTarget::Files { exts: &["svg"] },
         Some(fs_path(&root.join("pick"))),
     );
@@ -793,9 +799,11 @@ fn a_picker_opened_over_a_dialog_leaves_the_dialog_up() {
 
 #[test]
 fn a_browse_answer_lands_in_the_shell_and_leaves_the_draft_alone() {
-    // The step-4 round trip, through the shell's real doors: the picker opens over the action
-    // editor, an answer is clicked, `take_pending_pick` carries it, and the editor card underneath
-    // is still open holding the draft it was given.
+    // The other half of step 4's routing, through the shell's real doors: a pick opened for **no
+    // owner in the shell** (`None`) is the caller's answer, so it waits in `take_pending_pick` — and
+    // the editor card under the picker keeps the draft it was given, because the shell delivers a
+    // pick it was *asked* for and nothing else. The addressed round trip is in
+    // `tests/action_editor.rs`.
     let root = tree("fp-round");
     let mut app = ZenApp::new(common::session("fp-round"), Vec::new());
     app.set_layout(panes_for(LayoutMode::Single));
@@ -809,6 +817,7 @@ fn a_browse_answer_lands_in_the_shell_and_leaves_the_draft_alone() {
         panic!("the editor is up");
     }
     app.open_file_picker(
+        None,
         PickerTarget::Files { exts: &["svg"] },
         Some(fs_path(&root.join("pick"))),
     );
@@ -843,7 +852,11 @@ fn escape_closes_the_picker_first_and_the_card_underneath_second() {
     app.set_layout(panes_for(LayoutMode::Single));
     app.open_tab(PaneSlot::Left, fs_path(&root.join("pane")));
     app.open_action_editor(PaneSlot::Left, None);
-    app.open_file_picker(PickerTarget::Folder, Some(fs_path(&root.join("pick"))));
+    app.open_file_picker(
+        None,
+        PickerTarget::Folder,
+        Some(fs_path(&root.join("pick"))),
+    );
     let mut harness = build(app);
     // First <kbd>Escape</kbd>: the top card only. `consume_key` deletes the event, so if the editor
     // read it first the draft would be gone and the picker would be stranded over nothing.
@@ -905,7 +918,11 @@ fn escape_with_the_address_open_over_a_card_closes_the_field_then_the_picker_the
     app.set_layout(panes_for(LayoutMode::Single));
     app.open_tab(PaneSlot::Left, fs_path(&root.join("pane")));
     app.open_action_editor(PaneSlot::Left, None);
-    app.open_file_picker(PickerTarget::Folder, Some(fs_path(&root.join("pick"))));
+    app.open_file_picker(
+        None,
+        PickerTarget::Folder,
+        Some(fs_path(&root.join("pick"))),
+    );
     let mut harness = build(app);
     open_address(&mut harness);
     press_key(&mut harness, Key::Escape);
@@ -1060,7 +1077,11 @@ fn the_sidebar_lists_the_favourites_and_walks_to_one() {
     let mut app = ZenApp::new(session, Vec::new());
     app.set_layout(panes_for(LayoutMode::Single));
     app.open_tab(PaneSlot::Left, fs_path(&root.join("pane")));
-    app.open_file_picker(PickerTarget::Folder, Some(fs_path(&root.join("pick"))));
+    app.open_file_picker(
+        None,
+        PickerTarget::Folder,
+        Some(fs_path(&root.join("pick"))),
+    );
     let mut harness = build(app);
     assert_eq!(
         harness.query_all_by_label("other").count(),

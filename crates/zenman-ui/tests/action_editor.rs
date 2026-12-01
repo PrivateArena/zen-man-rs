@@ -642,3 +642,396 @@ fn the_card_survives_its_own_save() {
         "Discard wrote the draft anyway"
     );
 }
+
+// ============================================================ the Icon popup's `Browse…` (step 4)
+//
+// The row that asks for a picture of the user's own. Everything the round trip has to prove is
+// *routing*: the row must not write the draft (the name is the engine's answer, and it does not
+// exist yet), the card must survive the picker that opens over it, the answer must be addressed to
+// this card and no other (`PickOwner::ActionIcon`), what lands in the draft is the **stored
+// basename** and not the picked path, and none of it is a save.
+//
+// These tests ride the accessibility check **on**, like the picker's suite: the `Browse…` row, the
+// grid cells and the picker's rows are labelled by hand, so every settled frame here is also the
+// label proof. (`card_harness` above turns the check off for the reason told in its own comment;
+// nothing below depends on that either way.)
+
+use zenman_ui::icons::Glyph;
+
+/// Padding that puts `big.svg` over
+/// [`ICON_MAX_BYTES`](zenman_core::services::icons::ICON_MAX_BYTES) — one byte past the cap would
+/// do, and a whole page of them keeps the test honest if the cap ever moves.
+const OVER_CAP: usize = 256 * 1024;
+
+/// The step-4 harness: the real frame loop, a11y check on (module comment).
+fn browse_harness(app: ZenApp) -> Harness<'static, ZenApp> {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1200.0, 900.0))
+        .with_accessibility_check(true)
+        .with_context_setup(|ctx| {
+            egui_extras::install_image_loaders(ctx);
+            zenman_ui::theme::fonts::install(ctx);
+            zenman_ui::theme::apply(ctx, zenman_core::store::config::ThemeMode::Dark);
+        })
+        .build_ui_state(
+            |ui, app| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    settle(&mut harness);
+    harness
+}
+
+/// The folder the `Browse…` tests pick from: the **pane's own** folder, because that is where the
+/// row opens the picker (`initial: None` — the shell's default, the folder behind the card).
+///
+/// The two `.svg`s are the two halves of the answer: `logo.svg` is the smallest honest SVG, and
+/// `bad.svg` is the file whose extension is a lie, which the store refuses from the bytes (the
+/// target cannot mute a row whose extension *is* an icon's, so the refusal has to come from the
+/// engine). `notes.txt` is the row the target mutes. The over-cap case is `zenman-core`'s own test
+/// (`tests/icons_store.rs`): a 300 KiB write here would only slow the suite down for a branch the
+/// engine already proves.
+fn icon_fixture(tag: &str) -> PathBuf {
+    let dir = clean(tag);
+    std::fs::write(
+        dir.join("logo.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    )
+    .expect("fixture icon");
+    std::fs::write(dir.join("bad.svg"), "a text file wearing an icon's name\n")
+        .expect("fixture lie");
+    // Honest bytes, wrong size: the size pre-check is the other refusal the row can earn.
+    let mut big = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
+    big.push_str(&" ".repeat(OVER_CAP));
+    big.push_str("</svg>");
+    std::fs::write(dir.join("big.svg"), big).expect("fixture oversized icon");
+    // Not an icon at all: the target mutes it, so its row cannot answer.
+    std::fs::write(dir.join("notes.txt"), "text\n").expect("fixture text");
+    // A folder to walk to, for the test that commits the picker's address bar.
+    std::fs::create_dir_all(dir.join("sub")).expect("fixture folder");
+    dir
+}
+
+/// An editor open on a **stored** action whose glyph is `document` — so the round trip can tell
+/// the draft from the store, and a pick from a save.
+fn editor_over(tag: &str) -> (PathBuf, Harness<'static, ZenApp>) {
+    let dir = icon_fixture(tag);
+    let (session, _env) = recorder_session(tag);
+    let mut app = app_over(&dir, session);
+    let mut seed = draft("", "Echo", "files", "*.txt");
+    seed.icon = "document".to_string();
+    // The id is the engine's to mint, so the card is opened on the row the store gave back.
+    app.save_action(seed);
+    let stored = app.session.custom_actions()[0].clone();
+    app.open_action_editor(PaneSlot::Left, Some(stored));
+    let harness = browse_harness(app);
+    assert!(
+        harness.state().dialogs.is_open(),
+        "the editor did not open over the pane"
+    );
+    (dir, harness)
+}
+
+/// The point to click for one of the picker's rows. The pane behind the card lists the very folder
+/// `Browse…` opens on, so the name is painted twice and `get_by_label` would be a coin flip: the
+/// card's row is the one that starts further right (the pane's starts at the dock's left edge, the
+/// card's list starts after its sidebar).
+fn picker_row_point(harness: &Harness<'static, ZenApp>, label: &str) -> egui::Pos2 {
+    let rects: Vec<egui::Rect> = harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .collect();
+    assert!(!rects.is_empty(), "{label} is painted nowhere");
+    let rect = *rects
+        .iter()
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("at least one rect");
+    rect.center()
+}
+
+/// One real click (press frame, release frame) at a point, then the settle frames.
+fn click_at(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2) {
+    for pressed in [true, false] {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(at));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        harness.step();
+    }
+    settle(harness);
+}
+
+fn press_key(harness: &mut Harness<'static, ZenApp>, key: egui::Key) {
+    harness.input_mut().events.push(egui::Event::Key {
+        modifiers: Default::default(),
+        physical_key: None,
+        key,
+        pressed: true,
+        repeat: false,
+    });
+    harness.run();
+    settle(harness);
+}
+
+/// Open the Icon popup: one click on the box that previews the draft's glyph, whose a11y name is
+/// that glyph's label.
+fn open_icon_popup(harness: &mut Harness<'static, ZenApp>, glyph: &str) {
+    assert_eq!(
+        harness.query_all_by_label(glyph).count(),
+        1,
+        "the preview box is not the only node named {glyph} before the popup opens"
+    );
+    click(harness, glyph);
+}
+
+/// An [`FsPath`] for a fixture path, the way the picker's suite spells it.
+fn fs_path(path: &Path) -> FsPath {
+    FsPath::from_abs(AbsPath::try_from(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+#[test]
+fn browse_is_offered_above_none_and_asks_without_touching_the_draft() {
+    let (dir, mut harness) = editor_over("ae-browse-row");
+    open_icon_popup(&mut harness, "document");
+
+    // The order the user asked for: the grid, then `Browse…`, then the row that clears the pick.
+    // A label click would land on either row wherever they are painted, so this is rects.
+    let browse = harness.get_by_label("Browse…").rect();
+    let none = harness.get_by_label("none — follow the context").rect();
+    assert!(
+        browse.max.y <= none.min.y,
+        "`Browse…` is not above the clear row: browse {browse:?}, none {none:?}"
+    );
+
+    click(&mut harness, "Browse…");
+    // The card survives, untouched, with the shell's own card over it.
+    let draft = card_draft(&harness);
+    assert_eq!(draft.name, "Echo", "the request cost the draft its name");
+    assert_eq!(draft.command, "echo {name}", "the request cost the command");
+    assert_eq!(
+        draft.icon, "document",
+        "the row wrote the draft, which has no name to write yet"
+    );
+    assert!(
+        harness.state().file_picker.is_some(),
+        "the request did not open the picker"
+    );
+    let shown = harness
+        .state()
+        .file_picker
+        .as_ref()
+        .expect("open")
+        .dir()
+        .clone();
+    assert_eq!(
+        shown,
+        fs_path(&dir),
+        "the picker opened somewhere other than the folder behind the card"
+    );
+    // …and aimed at an icon: a row the target will not take is muted, so clicking it answers
+    // nothing (the picker suite owns the muting proof; this one is that *this* pick asked for it).
+    let at = picker_row_point(&harness, "notes.txt");
+    click_at(&mut harness, at);
+    assert_eq!(
+        harness
+            .state()
+            .file_picker
+            .as_ref()
+            .expect("open")
+            .body()
+            .cursor(),
+        None,
+        "the target is not Files{{svg,png}}"
+    );
+}
+
+#[test]
+fn a_browse_pick_lands_in_the_draft_as_the_stored_name_and_is_not_a_save() {
+    let (_dir, mut harness) = editor_over("ae-browse-round");
+    open_icon_popup(&mut harness, "document");
+    click(&mut harness, "Browse…");
+
+    let at = picker_row_point(&harness, "logo.svg");
+    click_at(&mut harness, at);
+    click(&mut harness, "Select File");
+
+    // The answer was addressed: the shell ran the verb on the frame the card answered, so there is
+    // nothing left in the mailbox for a caller of `take_pending_pick`.
+    assert!(
+        harness.state_mut().take_pending_pick().is_none(),
+        "the pick was still waiting for somebody else to come and take it"
+    );
+    assert!(harness.state().file_picker.is_none(), "the card closed");
+    assert!(
+        matches!(
+            harness.state().dialogs.active(),
+            Some(Dialog::ActionEditor(_))
+        ),
+        "the pick cost the user the card they were editing"
+    );
+
+    // The draft carries the **stored basename**, which is what `install_icon` returned — not the
+    // picked path, and not the picked name (the copy is the engine's to name).
+    let draft = card_draft(&harness);
+    assert_eq!(
+        draft.icon, "logo.svg",
+        "the draft did not get the stored name"
+    );
+    // The preview can paint it: the bytes went to the cache with the name, which is the one thing
+    // `prime` will not do for a name it has already seen as a miss.
+    assert_eq!(
+        Glyph::User("logo.svg".to_string()),
+        zenman_ui::icons::glyph_for_action(&draft),
+        "the preview would still paint the fallback"
+    );
+    // …and the card says so out loud: the preview box's a11y name is the glyph's label, so the
+    // stored name is in the tree twice — the box, and the pane's row behind the closed card.
+    assert_eq!(
+        harness.query_all_by_label("logo.svg").count(),
+        2,
+        "the preview box does not carry the stored name"
+    );
+    // The copy is in the engine's store, beside `config.json`.
+    let stored = harness.state().session.paths().icons_dir().join("logo.svg");
+    assert!(stored.is_file(), "no copy at {}", stored.display());
+    // …and the row in the config still has the old glyph: a pick is a preview.
+    assert_eq!(
+        harness.state().session.custom_actions()[0].icon,
+        "document",
+        "the pick saved the action"
+    );
+    // Save is the user's, and it writes the name the engine minted.
+    click(&mut harness, "Save");
+    assert_eq!(
+        harness.state().session.custom_actions()[0].icon,
+        "logo.svg",
+        "Save did not persist the picked icon"
+    );
+}
+
+#[test]
+fn a_refused_icon_toasts_and_leaves_the_draft_exactly_as_it_was() {
+    // Two refusals, both the *engine's*: the target cannot mute a row whose extension is an
+    // icon's, so a lying file and an over-cap one reach `install_icon` and come back as toasts in
+    // the action editor's own words — and the draft keeps the glyph it had.
+    let (_dir, mut harness) = editor_over("ae-browse-bad");
+    for (row, why) in [("bad.svg", "icon format"), ("big.svg", "icon bytes")] {
+        open_icon_popup(&mut harness, "document");
+        click(&mut harness, "Browse…");
+        let at = picker_row_point(&harness, row);
+        click_at(&mut harness, at);
+        click(&mut harness, "Select File");
+        let toasts: Vec<String> = harness
+            .state()
+            .notices
+            .queued()
+            .iter()
+            .map(|n| n.text.clone())
+            .collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|t| t.starts_with("action: ") && t.contains(why)),
+            "{row} was refused without a toast in the editor's words: {toasts:?}"
+        );
+        assert_eq!(
+            card_draft(&harness).icon,
+            "document",
+            "the refusal of {row} moved the draft"
+        );
+        assert!(
+            harness.state().file_picker.is_none(),
+            "the refusal left the card up"
+        );
+    }
+    assert!(
+        !harness.state().session.paths().icons_dir().exists(),
+        "a refused pick still copied the file into the store"
+    );
+}
+
+#[test]
+fn cancelling_the_picker_leaves_the_draft_alone_and_owes_no_answer() {
+    let (_dir, mut harness) = editor_over("ae-browse-cancel");
+    open_icon_popup(&mut harness, "document");
+    click(&mut harness, "Browse…");
+    assert!(harness.state().file_picker.is_some());
+
+    press_key(&mut harness, egui::Key::Escape);
+    // <kbd>Escape</kbd> belongs to the topmost card (`escape_first`), so the editor is still up —
+    // and it is up with the draft it had, because a cancelled pick is not an answer.
+    assert!(
+        harness.state().file_picker.is_none(),
+        "Escape did not close the picker"
+    );
+    assert_eq!(card_draft(&harness).icon, "document");
+    assert!(
+        harness.state().pending_pick.is_none(),
+        "a cancelled pick left an answer behind"
+    );
+    // And nothing was copied: a cancelled pick is not an answer, and the owner goes with the card
+    // (`deliver_picks` clears it once there is neither a picker nor a pending answer), so the next
+    // `Browse…` — for this card or any other — starts from nothing.
+    assert!(
+        !harness.state().session.paths().icons_dir().exists(),
+        "a cancelled pick copied a file"
+    );
+}
+
+#[test]
+fn enter_over_the_picker_walks_its_bar_and_saves_nothing() {
+    // The keystroke belongs to the card on top. Before the mute, the editor's unconditional
+    // <kbd>Enter</kbd> read ate the commit meant for the picker's address bar — and
+    // <kbd>Enter</kbd> *saves*, so typing a path quietly wrote the action underneath.
+    let (dir, mut harness) = editor_over("ae-enter-muted");
+    if let Some(Dialog::ActionEditor(card)) = harness.state_mut().dialogs.active_mut() {
+        // Dirty on purpose: this is the state in which a stolen <kbd>Enter</kbd> would write.
+        card.draft.name = "Renamed".to_string();
+    }
+    harness.run();
+    open_icon_popup(&mut harness, "document");
+    click(&mut harness, "Browse…");
+    harness
+        .state_mut()
+        .file_picker
+        .as_mut()
+        .expect("the picker is open")
+        .body_mut()
+        .open_address();
+    harness.step();
+    harness.step();
+    for c in dir.join("sub").display().to_string().chars() {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text(c.to_string()));
+        harness.run();
+    }
+    press_key(&mut harness, egui::Key::Enter);
+
+    let shown = harness
+        .state()
+        .file_picker
+        .as_ref()
+        .expect("the picker is still open")
+        .dir()
+        .clone();
+    assert_eq!(
+        shown,
+        fs_path(&dir.join("sub")),
+        "<kbd>Enter</kbd> did not reach the picker's bar"
+    );
+    assert_eq!(
+        harness.state().session.custom_actions()[0].name,
+        "Echo",
+        "the card under the picker saved itself"
+    );
+}

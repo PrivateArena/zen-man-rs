@@ -40,6 +40,7 @@ use zenman_core::store::config::{
 };
 use zenman_ui::app::ZenApp;
 use zenman_ui::dialogs::Dialog;
+use zenman_ui::dialogs::action_editor::ICON_EXTS;
 use zenman_ui::dialogs::batch_rename::BatchRename;
 use zenman_ui::dialogs::search_manager::ManagerRequest;
 use zenman_ui::keymap::{Chord, Command};
@@ -51,6 +52,7 @@ use zenman_ui::state::{
     GroupTarget, GroupVerb, SidebarMode, Tab, TabId, TabSelKind, panes_for, quad_slots,
 };
 use zenman_ui::theme::Tokens;
+use zenman_ui::widgets::file_browser::PickerTarget;
 
 const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
 
@@ -138,6 +140,19 @@ enum Scene {
         /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
         tag: &'static str,
     },
+    /// The file/folder **picker** card (`.scratch/PLAN_file-picker.md` step 3), open over a
+    /// populated listing with the Icon `Browse…` target: the folder the pane shows, plus one
+    /// `.svg` row the target will take and the `.txt`/`.md` rows it mutes.
+    FilePicker {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
+    /// The action editor's Icon popup, open: the glyph grid, the `Browse…` row (step 4) above the
+    /// row that clears the pick.
+    IconBrowse {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
 }
 
 /// Which drawer [`Scene::Drawer`] opens.
@@ -191,6 +206,8 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("20-autohide-floating.png", "", "the places drawer floating over the listing it holds no room for — ours alone: Go's drawers could only dock or vanish, so the auto-hide state has no reference frame"),
     ("21-autohide-edge.png", "", "the amber marker a tucked-away custom-actions drawer leaves at the frame's edge — ours alone: the state did not exist in Go"),
     ("22-action-editor.png", "", "the custom-action editor card, filled over a directory and two files with a token chip hovered — ours alone: Go's editor was a second modal in the page's own HTML, and no reference screenshot shows it"),
+    ("23-file-picker.png", "", "the file/folder picker card over the listing it was opened from, aimed at the Icon `Browse…` target — ours alone: Go handed every pick to the browser's native dialog, so no reference frame shows one"),
+    ("24-icon-browse.png", "", "the action editor's Icon popup, open: the glyph grid, then `Browse…`, then the row that clears the pick — ours alone: Go's icon field was plain text in the page's own HTML"),
 ];
 
 /// The `REFERENCE_MAP` row of one baseline: its Go reference (empty when it has none) and the note.
@@ -246,6 +263,8 @@ impl Scene {
             } => "18-recent-tabs.png",
             Self::Switcher { .. } => "19-recent-groups.png",
             Self::ActionEditor { .. } => "22-action-editor.png",
+            Self::FilePicker { .. } => "23-file-picker.png",
+            Self::IconBrowse { .. } => "24-icon-browse.png",
         }
     }
 
@@ -266,6 +285,8 @@ impl Scene {
             | Self::Switcher { tag, .. }
             | Self::AutoHide { tag, .. }
             | Self::ActionEditor { tag }
+            | Self::FilePicker { tag }
+            | Self::IconBrowse { tag }
             | Self::Index { tag, .. } => tag,
         }
     }
@@ -364,6 +385,7 @@ impl Scene {
             Self::BatchRename { tag }
             | Self::QuickFind { tag }
             | Self::ActionEditor { tag }
+            | Self::IconBrowse { tag }
             | Self::Address { tag }
             | Self::AppMenu { tag }
             | Self::Drawer { tag, .. }
@@ -371,6 +393,21 @@ impl Scene {
             | Self::Index { tag, .. } => {
                 app.set_layout(panes_for(LayoutMode::Single));
                 app.open_tab(PaneSlot::Left, fixture_path(&common::listing_tree(tag)));
+            }
+            Self::FilePicker { tag } => {
+                // The picker shows the folder the `Browse…` row opens it on, and that row only ever
+                // gets the pane's own folder: the artefact is the card over a real listing. One
+                // `.svg` is added to the fixture first (the tree has none), and the whole tree is
+                // then re-pinned, so the date column is not the wall clock.
+                let tree = common::listing_tree(tag);
+                std::fs::write(
+                    tree.join("logo.svg"),
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                )
+                .expect("fixture icon");
+                freeze_mtime(&tree, FIXED_UNIX as u64);
+                app.set_layout(panes_for(LayoutMode::Single));
+                app.open_tab(PaneSlot::Left, fixture_path(&tree));
             }
         }
         let mut builder = Harness::builder()
@@ -559,6 +596,8 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
         Scene::AutoHide { side, out, .. } => drive_auto_hide(&mut harness, *side, *out),
         Scene::Switcher { kind, .. } => drive_switcher(&mut harness, *kind),
         Scene::ActionEditor { .. } => drive_action_editor(&mut harness),
+        Scene::FilePicker { tag } => drive_file_picker(&mut harness, tag),
+        Scene::IconBrowse { .. } => drive_icon_browse(&mut harness),
         Scene::Index { running, .. } => drive_index(&mut harness, *running),
     }
 
@@ -743,6 +782,49 @@ fn click_at(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2, button: egui
     }
     harness.run();
     harness.run();
+}
+
+/// `23-file-picker`: the picker card over the listing it was opened from, aimed at the Icon
+/// `Browse…` target — the sidebar, the bar with its star, the `Files{exts}` muting, the footer.
+fn drive_file_picker(harness: &mut Harness<'static, ZenApp>, tag: &str) {
+    settle(harness);
+    // The shell's own open verb, with no owner in the shell: this artefact is the *card*, and the
+    // answer it owes belongs to whoever asked (`tests/file_picker.rs` proves that half, and
+    // `tests/action_editor.rs` the `PickOwner::ActionIcon` half).
+    let dir = fixture_path(&common::listing_tree(tag));
+    harness
+        .state_mut()
+        .open_file_picker(None, PickerTarget::Files { exts: ICON_EXTS }, Some(dir));
+    settle(harness);
+    assert!(
+        harness.state().file_picker.is_some(),
+        "the picker did not survive the settle frames"
+    );
+    // The row the target takes, and the footer's word for yes, are both in the frame.
+    assert_labels(harness, &["logo.svg", "Select File", "Cancel"]);
+}
+
+/// `24-icon-browse`: the Icon popup open over a filled card, which is where `Browse…` sits.
+fn drive_icon_browse(harness: &mut Harness<'static, ZenApp>) {
+    settle(harness);
+    harness.state_mut().open_action_editor(PaneSlot::Left, None);
+    settle(harness);
+    match harness.state_mut().dialogs.active_mut() {
+        Some(Dialog::ActionEditor(card)) => {
+            card.draft.name = "Open in VS Code".to_string();
+            card.draft.command = "code {files}".to_string();
+            card.draft.role = "files".to_string();
+            card.draft.patterns = "*.txt".to_string();
+            card.draft.icon = "code".to_string();
+        }
+        other => panic!("the action editor is not open: {other:?}"),
+    }
+    settle(harness);
+    // The preview box is the popup's trigger, and its a11y name is the glyph it paints — the grid
+    // that repeats the name only exists once this click has landed.
+    harness.get_by_label("code").click();
+    settle(harness);
+    assert_labels(harness, &["Browse…", "none — follow the context"]);
 }
 
 /// The frame is not blank *because of the widget tree*: these labels are in it.
@@ -1822,6 +1904,20 @@ fn action_editor_snapshot_renders_or_skips_with_a_reason() {
     let scene = Scene::ActionEditor { tag: "snap-action" };
     let Some(image) = render(&scene) else { return };
     assert_covers(&image, 0.2, "the custom-action editor card");
+}
+
+#[test]
+fn file_picker_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::FilePicker { tag: "snap-picker" };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(&image, 0.2, "the file/folder picker card");
+}
+
+#[test]
+fn icon_browse_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::IconBrowse { tag: "snap-icon" };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(&image, 0.2, "the Icon popup and its `Browse…` row");
 }
 
 #[test]

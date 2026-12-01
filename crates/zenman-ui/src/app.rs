@@ -236,9 +236,30 @@ pub struct ZenApp {
     /// a [`Dialog`], so it can float over one (`.scratch/PLAN_file-picker.md` step 3a; the why is
     /// `dialogs::file_picker`'s module doc).
     pub file_picker: Option<crate::dialogs::file_picker::FilePicker>,
-    /// A picker's answer, waiting for whoever opened the picker to take it on the next logic pass
+    /// A picker's answer, waiting for the owner it was addressed to
     /// ([`Self::take_pending_pick`]).
     pub pending_pick: Option<crate::dialogs::file_picker::Picked>,
+    /// Why the open picker was opened — which surface its answer belongs to. Written at open
+    /// ([`Self::open_file_picker`]) and cleared when the answer is delivered or the picker goes away
+    /// without one; `None` while no pick is in flight. Private because only this module routes
+    /// answers; a surface asks for one by passing a [`PickOwner`].
+    pick_owner: Option<PickOwner>,
+}
+
+/// Why a file/folder picker was opened: who the answer belongs to.
+///
+/// The picker's answer is **addressed**, not left on a counter for whoever notices it. A surface
+/// that can take its own answer (nothing in the shell today) opens the picker with no owner and
+/// reads [`ZenApp::take_pending_pick`]; a surface that cannot — a dialog card, which has no pass of
+/// its own — names itself here and has the shell run its verb (`ZenApp::deliver_picks`). `pub`
+/// only because [`ZenApp::open_file_picker`] is a public
+/// entry point and the picker's integration suite drives it directly; nothing outside the shell
+/// has a reason to name a variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickOwner {
+    /// The action editor's Icon popup `Browse…` row. The answer is copied into the engine's icon
+    /// store and the stored name lands in the open editor's `draft.icon` — a preview, not a save.
+    ActionIcon,
 }
 
 /// A reveal in flight: the navigation has been asked for, the selection cannot happen yet.
@@ -319,6 +340,7 @@ impl ZenApp {
             reveal: None,
             file_picker: None,
             pending_pick: None,
+            pick_owner: None,
         }
     }
 
@@ -363,6 +385,7 @@ impl ZenApp {
             reveal: None,
             file_picker: None,
             pending_pick: None,
+            pick_owner: None,
         };
         // `restore` needs the store and the app apart (the store lives *in* the app), so lift it
         // out, restore, and put it back.
@@ -1319,15 +1342,20 @@ impl ZenApp {
 
     // ------------------------------------------------------------------- the file/folder picker (3a)
 
-    /// Open the file/folder picker over `initial` (the active pane's folder when the caller has no
-    /// better idea), aimed at `target`.
+    /// Open the file/folder picker for `owner` (see [`PickOwner`]), over `initial` (the active
+    /// pane's folder when the caller has no better idea), aimed at `target`.
     ///
     /// The picker is **not** a [`Dialog`]: `Dialogs::open` holds one card and refuses a second, and the
     /// point of this card is that it opens over the action editor's Icon popup without touching the
-    /// draft in it (`dialogs::file_picker`'s module doc). Whoever opens it takes the answer back with
-    /// [`Self::take_pending_pick`] on its next logic pass.
+    /// draft in it (`dialogs::file_picker`'s module doc).
+    ///
+    /// `owner` says who the answer belongs to: `None` means the code calling this takes it back with
+    /// [`Self::take_pending_pick`] on its next pass, and a [`PickOwner`] means the shell runs that
+    /// surface's verb for it (`Self::deliver_picks`, which is how a dialog card — which has no pass
+    /// of its own — gets an answer at all).
     pub fn open_file_picker(
         &mut self,
+        owner: Option<PickOwner>,
         target: crate::widgets::file_browser::PickerTarget,
         initial: Option<zenman_core::path::FsPath>,
     ) {
@@ -1339,15 +1367,107 @@ impl ZenApp {
         picker
             .body_mut()
             .set_places(self.session.places().favourites);
-        // An answer the last opening's caller never came back for is not this opening's answer.
+        // An answer the last opening's owner never came back for is not this opening's answer — and
+        // neither is that opening's owner.
         self.pending_pick = None;
+        self.pick_owner = owner;
         self.file_picker = Some(picker);
     }
 
-    /// The picker's answer, for the caller that opened it: "whoever opened the picker takes the answer
-    /// on the next logic pass". Step 4's Icon `Browse…` is that caller; nothing consumes it yet.
+    /// The picker's answer, for the owner it was addressed to. `None` in [`Self::open_file_picker`]
+    /// means the caller is that owner and takes it here; a pick opened for a [`PickOwner`] never
+    /// reaches a caller — the shell consumed it in `Self::deliver_picks` on the frame the card
+    /// answered, which is why an `ActionIcon` answer reads `None` from here.
     pub fn take_pending_pick(&mut self) -> Option<crate::dialogs::file_picker::Picked> {
         self.pending_pick.take()
+    }
+
+    /// Run the verb the open pick was asked for, on the pass that drew the card
+    /// ([`Self::show_file_picker`], i.e. right here in [`Self::ui`] — a dialog has no pass of its
+    /// own, so the shell answers for it). A pick whose owner is `None` is left in
+    /// [`Self::pending_pick`] for that owner, and an owner whose card closed while the picker was up
+    /// owes nothing: its answer is dropped, and no copy is made for nobody.
+    fn deliver_picks(&mut self, ctx: &egui::Context) {
+        // The owner is only owed an answer while there is something to answer: a card that went away
+        // without one (`escape_first` takes the picker out whole, never through
+        // `show_file_picker`) is the pick's end, not a debt.
+        if self.file_picker.is_none() && self.pending_pick.is_none() {
+            self.pick_owner = None;
+        }
+        if !matches!(self.pick_owner, Some(PickOwner::ActionIcon)) {
+            return;
+        }
+        let Some(picked) = self.take_pending_pick() else {
+            return;
+        };
+        self.pick_owner = None;
+        if !matches!(self.dialogs.active(), Some(Dialog::ActionEditor(_))) {
+            return;
+        }
+        if self.install_picked_icon(&picked) {
+            // The card was drawn **before** the answer existed this frame, so its preview is one
+            // frame stale; without this it waits for the next event to show the new glyph.
+            ctx.request_repaint();
+        }
+    }
+
+    /// The Icon `Browse…` answer: hand the picked file to the engine's icon store, put its bytes in
+    /// the paint cache under the name the store returned, and write that name into the open editor's
+    /// `draft.icon`. `true` when the draft moved.
+    ///
+    /// This is **not a save** — the user still presses Save, and the pick only makes the preview (and
+    /// so the menu, after a save) draw the glyph. A refusal is a toast in the action editor's own
+    /// words, and the draft keeps what it had. None of it lifts the card out of [`Dialogs`], which
+    /// is the one thing the placement exists to avoid (`dialogs::mod`'s `put` is a silent no-op
+    /// while a card is up).
+    fn install_picked_icon(&mut self, picked: &crate::dialogs::file_picker::Picked) -> bool {
+        let Some(host) = Self::picked_host_path(picked) else {
+            self.notices.post(
+                toast::Level::Error,
+                format!(
+                    "action: {}",
+                    CoreError::Unsupported {
+                        what: "icon source"
+                    }
+                    .user_message()
+                ),
+            );
+            return false;
+        };
+        let name = match self.session.install_icon(host.as_path()) {
+            Ok(name) => name,
+            Err(e) => {
+                self.notices
+                    .post(toast::Level::Error, format!("action: {}", e.user_message()));
+                return false;
+            }
+        };
+        match self.session.read_icon(&name) {
+            Ok(bytes) => crate::icons::remember(&name, bytes),
+            // Copied but unreadable is a bug-level surprise, not a user error: say so, and still
+            // take the name (the glyph falls back until a later read succeeds).
+            Err(e) => self
+                .notices
+                .post(toast::Level::Error, format!("action: {}", e.user_message())),
+        }
+        if let Some(Dialog::ActionEditor(editor)) = self.dialogs.active_mut() {
+            editor.draft.icon.clone_from(&name);
+            return true;
+        }
+        false
+    }
+
+    /// A pick's path as the file on disk the engine can read, `None` when it is not one. An archive
+    /// member has no host path of its own — [`FsPath::host_abs`] answers its *container* — and the
+    /// picker mutes archive rows, so reaching here with one would be a bug; it is refused, not
+    /// unwrapped.
+    fn picked_host_path(
+        picked: &crate::dialogs::file_picker::Picked,
+    ) -> Option<zenman_core::path::AbsPath> {
+        if picked.path.store.is_archive() {
+            return None;
+        }
+        picked.path.host_abs()
     }
 
     /// Draw the picker, and turn what it produced into shell state: the bookmark writes it asked for
@@ -1390,6 +1510,11 @@ impl ZenApp {
         }
         if open {
             self.file_picker = Some(picker);
+        } else if self.pending_pick.is_none() {
+            // A card that went away with no answer — Cancel, the ✕, <kbd>Escape</kbd>, a click
+            // outside — leaves its owner nothing to deliver to (`deliver_picks` runs after this, on
+            // the same frame, so an answer still carries its owner into the delivery).
+            self.pick_owner = None;
         }
     }
 
@@ -1480,6 +1605,13 @@ impl ZenApp {
         // refusal by the same rule). Without this, step 4's Icon `Browse…` would cost the user the
         // action draft under the picker.
         crate::dialogs::file_picker::escape_first(&mut self.file_picker, ui);
+        // …and the same first-refusal rule for <kbd>Enter</kbd>, told to the card **before** it
+        // draws: while the picker is up, the keystroke belongs to the picker (its bar and its rows
+        // read the key later in this same frame), and a card that ate it would save the action
+        // underneath a half-typed path.
+        if let Some(Dialog::ActionEditor(editor)) = self.dialogs.active_mut() {
+            editor.set_keys_muted(self.file_picker.is_some());
+        }
         // **Last**, above the menu: a modal is the only thing on screen that may answer a key, and
         // `handle_keys` has already stood down for it. Its answers run here, after the draw, exactly
         // like the pane commands — a dialog never touches the engine itself.
@@ -1491,6 +1623,9 @@ impl ZenApp {
         // card and refuses a second, so this is the only placement that lets it open over an open card
         // and still win the pointer (last-allocated overlapping rect, `menus/mod.rs`).
         self.show_file_picker(ui);
+        // …and the answer it produced, run as the verb of whoever asked for it. Same frame, right
+        // after the card drew: a dialog has no pass of its own to check a mailbox on.
+        self.deliver_picks(ui.ctx());
         // The manager's non-closing requests (Rebuild / Apply / the watch toggle) run here, after the
         // draw, exactly like the answers — a dialog still never calls the engine itself.
         crate::dialogs::search_manager::drain(self, ui.ctx());

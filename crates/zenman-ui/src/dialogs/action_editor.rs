@@ -7,9 +7,11 @@
 //! in `config.json`, not what anybody should have to type. The card asks each question with the
 //! control that fits it, and shows the answer the way the menu will see it:
 //!
-//! * **what is it called** — a name box, and an icon picked from the shell's own set. The pick draws
-//!   the real glyph and [`crate::menus::custom_specs`] paints that same glyph in the context menu, so
-//!   the picker is its own preview;
+//! * **what is it called** — a name box, and an icon: one of the shell's own glyphs from the popup's
+//!   grid, or a picture of the user's own off the disk (`Browse…`, which copies it into the engine's
+//!   icon store and keeps the stored name). The pick draws the real glyph and
+//!   [`crate::menus::custom_specs`] paints that same glyph in the context menu, so the picker is its
+//!   own preview;
 //! * **where does it appear** — one toggle per context a pane has (a file, a folder, the empty area),
 //!   written back into Go's `role` string by [`role_string`], and a wildcard box for the names whose
 //!   **From selection** button fills in the extensions the user is looking at;
@@ -99,6 +101,10 @@ const ICON_INSET: f32 = 10.0;
 /// The picker's popup width and the side of one glyph's cell inside it.
 const PICKER_W: f32 = 310.0;
 const PICKER_CELL: f32 = 28.0;
+/// The image files the Icon popup's `Browse…` will take — the formats
+/// [`zenman_core::services::icons::install`] sniffs, spelled once because the target `drain` opens
+/// the picker with and the snapshot scene that draws that card both name them.
+pub const ICON_EXTS: &[&str] = &["svg", "png"];
 /// A context toggle's width, and the room the two pattern buttons keep at the field's right.
 const TOGGLE_W: f32 = 116.0;
 const PATTERN_BUTTONS: f32 = 190.0;
@@ -133,6 +139,13 @@ pub enum ActionRequest {
     },
     /// Remove it. The card closes afterwards: there is nothing left to edit.
     Delete(String),
+    /// The Icon popup's `Browse…`: ask the shell to open the file picker over an SVG/PNG
+    /// ([`ICON_EXTS`]). The answer does **not** come back through this request — the pick is opened
+    /// for [`PickOwner::ActionIcon`](crate::app::PickOwner), and the shell copies the file into the
+    /// engine's icon store and writes the stored name into the open draft itself
+    /// (`ZenApp::deliver_picks`). Asking for the pick is the only thing this does: the draft is
+    /// untouched, and the card stays up.
+    BrowseIcon,
 }
 
 /// One selected row, with the one fact a path does not carry. [`ActionContext`] keeps a single
@@ -221,6 +234,9 @@ pub struct ActionEditor {
     focus: Focus,
     /// Delete's second click. Any other verb clears it.
     armed: bool,
+    /// `true` while the shell's file picker is drawn over this card, which makes <kbd>Enter</kbd>
+    /// the card on top's key ([`ActionEditor::set_keys_muted`]).
+    keys_muted: bool,
     /// What the card has asked for and [`drain`] has not answered yet.
     requests: Vec<ActionRequest>,
 }
@@ -254,6 +270,7 @@ impl ActionEditor {
             saved,
             focus,
             armed: false,
+            keys_muted: false,
             requests: Vec::new(),
         }
     }
@@ -415,6 +432,18 @@ impl ActionEditor {
         }
     }
 
+    /// Stand down from <kbd>Enter</kbd> while another surface is up over the card.
+    ///
+    /// The shell's file picker is drawn *after* the dialog and owns the pointer and the keys while
+    /// it is up (`escape_first` is <kbd>Escape</kbd>'s half of the same rule). Without this the
+    /// card's unconditional <kbd>Enter</kbd> read would eat the keystroke meant for the picker's
+    /// address bar — and <kbd>Enter</kbd> *saves*, so typing a path would quietly write the action
+    /// underneath. <kbd>Escape</kbd> needs no muting: `consume_key` already deleted the event before
+    /// this card could read it.
+    pub(crate) fn set_keys_muted(&mut self, muted: bool) {
+        self.keys_muted = muted;
+    }
+
     /// The names of the rows in view, for [`Self::patterns_from`].
     #[must_use]
     pub fn selected_names(&self) -> Vec<String> {
@@ -448,9 +477,12 @@ impl ActionEditor {
     pub fn show(&mut self, ui: &mut Ui, tokens: &Tokens) -> Option<Answer> {
         self.validate();
         // Both decisive keys are read *before* any box is allocated: a focused `TextEdit` swallows
-        // them in this fork, and the card is the only thing that may answer them.
+        // them in this fork, and the card is the only thing that may answer them — unless a surface
+        // of the shell is up over it, in which case <kbd>Enter</kbd> is that surface's to take
+        // ([`ActionEditor::set_keys_muted`], and the short-circuit is the point: not read, not
+        // deleted).
         let escape = consume_key(ui, Key::Escape);
-        let enter = consume_key(ui, Key::Enter);
+        let enter = !self.keys_muted && consume_key(ui, Key::Enter);
         let width = tokens.dialog_width * 2.0;
         let preview = substitute(&self.draft.command, &self.context);
         let verdicts = self.verdicts();
@@ -470,7 +502,14 @@ impl ActionEditor {
                     // but every label still needs a gap beside it.
                     ui.spacing_mut().item_spacing = vec2(ROW_GAP, tokens.form_gap);
                     title(ui, tokens, self, &mut out);
-                    name_and_icon(ui, tokens, &mut self.draft, &mut self.focus, width);
+                    name_and_icon(
+                        ui,
+                        tokens,
+                        &mut self.draft,
+                        &mut self.focus,
+                        width,
+                        &mut out,
+                    );
                     contexts(ui, tokens, &mut self.draft);
                     patterns(ui, tokens, &mut self.draft, &names);
                     command(ui, tokens, self, width);
@@ -621,6 +660,7 @@ fn name_and_icon(
     draft: &mut CustomAction,
     focus: &mut Focus,
     width: f32,
+    out: &mut Out,
 ) {
     let icon_w = ICON_COL.min(width * ICON_SHARE);
     let gap = tokens.dialog_gap * 2.0;
@@ -647,14 +687,15 @@ fn name_and_icon(
         ui.add_space(gap);
         ui.vertical(|ui| {
             heading(ui, tokens, "Icon");
-            icon_picker(ui, tokens, draft, icon_w);
+            icon_picker(ui, tokens, draft, icon_w, out);
         });
     });
 }
 
-/// The icon box and its picker: the shell's own glyphs — plus a stored user icon, which is what
-/// the preview paints when the draft names one (`.scratch/PLAN_file-picker.md` step 2).
-fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f32) {
+/// The icon box and its picker: the shell's own glyphs, a stored user icon (which is what the
+/// preview paints when the draft names one — `.scratch/PLAN_file-picker.md` step 2), and the
+/// `Browse…` row that asks the shell for a new one (step 4).
+fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f32, out: &mut Out) {
     let shown = icons::glyph_for_action(draft);
     let named = draft.icon.trim().to_string();
     let (rect, response) =
@@ -714,6 +755,7 @@ fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f3
             info
         });
     let mut chosen: Option<Option<String>> = None;
+    let mut browse = false;
     egui::Popup::menu(&response).width(PICKER_W).show(|ui| {
         ui.horizontal_wrapped(|ui| {
             for name in icons::ACTION_ICONS {
@@ -755,6 +797,24 @@ fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f3
         ui.separator();
         if ui
             .button(
+                RichText::new("Browse…")
+                    .color(tokens.text_muted)
+                    .size(tokens.font_size - 1.0),
+            )
+            .on_hover_text(
+                "Pick an SVG or PNG of your own: the file is copied into the app's own icons \
+                 folder, so the action keeps its glyph even when the picked file is gone. Nothing \
+                 is saved until you press Save.",
+            )
+            .clicked()
+        {
+            // Collected, not acted on: the row must not write the draft (there is nothing to write
+            // until the engine has copied the file and named the copy), and the popup has to close
+            // before a card can be drawn over it.
+            browse = true;
+        }
+        if ui
+            .button(
                 RichText::new("none — follow the context")
                     .color(tokens.text_muted)
                     .size(tokens.font_size - 1.0),
@@ -770,6 +830,11 @@ fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f3
     });
     if let Some(picked) = chosen {
         draft.icon = picked.unwrap_or_default();
+    }
+    if browse {
+        // Asked for after the popup is closed and by the shell, never written into the draft here:
+        // the name is the engine's answer, and it arrives on a later frame than this one.
+        out.requests.push(ActionRequest::BrowseIcon);
     }
 }
 
@@ -1597,6 +1662,18 @@ pub fn drain(app: &mut ZenApp, ctx: &egui::Context) {
                     app.dialogs.close();
                     acted = true;
                 }
+            }
+            ActionRequest::BrowseIcon => {
+                // The card the user is typing in stays exactly where it is — the picker is the
+                // shell's own card (`file_picker`'s module doc), and the answer is addressed back
+                // here (`ZenApp::deliver_picks`). No initial directory: the picker opens over the
+                // pane behind the card, which is where a user's own images most likely are.
+                app.open_file_picker(
+                    Some(crate::app::PickOwner::ActionIcon),
+                    crate::widgets::file_browser::PickerTarget::Files { exts: ICON_EXTS },
+                    None,
+                );
+                acted = true;
             }
         }
     }
