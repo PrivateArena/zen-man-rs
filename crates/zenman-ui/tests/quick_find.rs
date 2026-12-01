@@ -746,10 +746,11 @@ fn copy_path_and_copy_name_write_the_text_clipboard() {
     let mut harness = pane_harness("qf-copy-path", &root);
     open_find(&mut harness);
     find_rows(&mut harness, ".txt");
-    // Go's format (`context-menu.js:582-591`): one line per path, plus a trailing newline — and,
-    // unlike `Copy Found`, plain text only: the file queue is untouched.
+    // Go's format (`context-menu.js:582-591`) was one line per path *plus* a trailing newline; the
+    // trailing one is dropped, the separator is not — and, unlike `Copy Found`, plain text only: the
+    // file queue is untouched.
     let want_paths = format!(
-        "{}\n{}\n",
+        "{}\n{}",
         root.join("f1.txt").to_string_lossy(),
         root.join("f2.txt").to_string_lossy()
     );
@@ -768,7 +769,7 @@ fn copy_path_and_copy_name_write_the_text_clipboard() {
     );
     assert!(clip(&harness).is_none(), "Copy Path is not Copy Found");
     click_one_frame(&mut harness, "Copy Name");
-    assert_eq!(copied_text(&harness).as_deref(), Some("f1.txt\nf2.txt\n"));
+    assert_eq!(copied_text(&harness).as_deref(), Some("f1.txt\nf2.txt"));
     // The dialog is still up for the verb that follows.
     harness.run();
     assert!(matches!(
@@ -1055,7 +1056,7 @@ fn the_menu_copies_one_row_and_leaves_the_card_up() {
     click_node(&mut harness, "Copy Name", 1);
     assert_eq!(
         copied_text(&harness).as_deref(),
-        Some("mid.log\n"),
+        Some("mid.log"),
         "the row's name, and only the row's — `Copy Found` would have written both"
     );
     let at = quick_find(&harness);

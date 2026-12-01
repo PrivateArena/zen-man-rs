@@ -787,7 +787,7 @@ fn copy_path_and_name_inside_an_archive_name_the_member() {
     activate(&mut harness, slot, "box.zip");
     select(&mut harness, slot, "a.txt");
 
-    let want = format!("{}/a.txt\n", root.join("box.zip").display());
+    let want = format!("{}/a.txt", root.join("box.zip").display());
     assert_eq!(
         copied(&mut harness, slot, Command::CopyPath).as_deref(),
         Some(want.as_str()),
@@ -795,7 +795,7 @@ fn copy_path_and_name_inside_an_archive_name_the_member() {
     );
     assert_eq!(
         copied(&mut harness, slot, Command::CopyName).as_deref(),
-        Some("a.txt\n"),
+        Some("a.txt"),
         "the member's own name"
     );
 }

@@ -2637,14 +2637,18 @@ impl ZenApp {
     }
 
     /// Put `lines` on the clipboard as one block — Go's `navigator.clipboard.writeText`
-    /// (`context-menu.js:582-591`); egui's way out is the `CopyText` output command, which the
-    /// shell's backend answers. An empty block is the loud no-op, never silence.
+    /// (`context-menu.js:582-591`), which joined with a newline and then **added** one. The trailing
+    /// newline is the one part worth losing: pasted into a shell or an editor it is a blank line, a
+    /// dangling argument, or an empty segment at the end of the last name. The separator stays.
+    ///
+    /// egui's way out is the `CopyText` output command, which the shell's backend answers. An empty
+    /// block is the loud no-op, never silence.
     pub(crate) fn copy_lines(&mut self, lines: &[String], ctx: &egui::Context) {
         let text = lines.join("\n");
         if text.is_empty() {
             self.nothing_selected("copy");
         } else {
-            ctx.copy_text(format!("{text}\n"));
+            ctx.copy_text(text);
         }
     }
 
@@ -4463,8 +4467,9 @@ impl ZenApp {
     }
 
     /// `Copy Path` / `Copy Name` over the match set (`quick-find.js:703-745`): the *text* clipboard,
-    /// which is what makes the result usable outside the app — Go wrote
-    /// `paths.join('\n') + '\n'` (`context-menu.js:582-591`), and so does [`Self::copy_lines`].
+    /// which is what makes the result usable outside the app — the same block [`Self::copy_lines`]
+    /// writes for the pane, Go's `paths.join('\n') + '\n'` (`context-menu.js:582-591`) without the
+    /// trailing newline.
     pub(crate) fn found_copy_text(&mut self, paths: &[AbsPath], named: bool, ctx: &egui::Context) {
         if paths.is_empty() {
             self.nothing_selected(if named { "copy name" } else { "copy path" });

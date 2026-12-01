@@ -26,7 +26,7 @@ use egui_kittest::kittest::{AccessKitNode, Queryable};
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{CustomAction, GroupColor, LayoutMode, PaneSlot, ViewMode};
 use zenman_ui::app::ZenApp;
-use zenman_ui::keymap::{Chord, KeyMap};
+use zenman_ui::keymap::{Chord, Command, KeyMap};
 use zenman_ui::menus::MenuTarget;
 use zenman_ui::panels::file_pane::PaneCommand;
 use zenman_ui::state::{Tab, panes_for};
@@ -1060,7 +1060,7 @@ fn the_folder_menu_copies_the_chip_and_not_the_selection() {
     one_frame_click(&mut harness, row);
     assert_eq!(
         copied(&harness),
-        Some(format!("{}\n", beta.display())),
+        Some(format!("{}", beta.display())),
         "`Copy path` copied the crumb"
     );
     assert!(
@@ -1075,9 +1075,61 @@ fn the_folder_menu_copies_the_chip_and_not_the_selection() {
     one_frame_click(&mut harness, row);
     assert_eq!(
         copied(&harness),
-        Some("beta\n".to_string()),
+        Some("beta".to_string()),
         "the listed path is still {inner:?}"
     );
+}
+
+/// Run one command and read the clipboard text of the frame that answered it: `Harness::run` settles
+/// past the frame and flushes the `CopyText` output command away.
+fn copy_of(harness: &mut Harness<'static, ZenApp>, command: Command) -> Option<String> {
+    let ctx = harness.ctx.clone();
+    harness.state_mut().dispatch(PaneSlot::Left, command, &ctx);
+    harness.step();
+    copied(harness)
+}
+
+/// The block a **batch** copy puts on the clipboard is `lines.join("\n")`: a newline *between* the
+/// rows, none at the *end* of the block. Go appended one (`context-menu.js:582-591`), where it reached
+/// a shell as an empty argument and an editor as a blank line.
+#[test]
+fn a_batch_copy_separates_the_rows_and_stops_there() {
+    let dir = tree("menus-copy-lines", &["a.txt", "b.txt", "c.md"]);
+    let mut harness = pane_harness("menus-copy-lines", &dir);
+    right_click(&mut harness, "a.txt");
+    select_two(&mut harness);
+    // Listing order, which is the order `selection_fs` walks (state.rs's `sel.contains` filter).
+    let names: Vec<String> = harness
+        .state()
+        .model
+        .panes
+        .get(&PaneSlot::Left)
+        .and_then(|pane| pane.active_tab())
+        .expect("the listing loaded")
+        .selected_names();
+    assert_eq!(
+        names,
+        ["a.txt", "b.txt", "c.md"],
+        "the whole listing is selected"
+    );
+
+    let want = names
+        .iter()
+        .map(|name| dir.join(name).display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let paths = copy_of(&mut harness, Command::CopyPath).expect("`Copy path` wrote the clipboard");
+    assert_eq!(paths, want, "one line per selected row");
+
+    let just = copy_of(&mut harness, Command::CopyName).expect("`Copy name` wrote the clipboard");
+    assert_eq!(just, names.join("\n"), "one name per selected row");
+
+    for (what, text) in [("path", &paths), ("name", &just)] {
+        assert!(
+            !text.ends_with('\n'),
+            "the copied {what} block ends in a newline: {text:?}"
+        );
+    }
 }
 
 /// `Open in new tab` on a crumb is Go's `open-path-in-new-tab` → `createTab(paneId, targetPath)`:
@@ -1298,7 +1350,7 @@ fn the_tab_menu_copies_the_tab_it_was_opened_over() {
     one_frame_click(&mut harness, row);
     assert_eq!(
         copied(&harness),
-        Some(format!("{}\n", fixture_path(&listing))),
+        Some(format!("{}", fixture_path(&listing))),
         "`Copy path` copied the shown tab ({docs:?}) instead of the right-clicked one"
     );
 
@@ -1309,8 +1361,8 @@ fn the_tab_menu_copies_the_tab_it_was_opened_over() {
     one_frame_click(&mut harness, row);
     assert_eq!(
         copied(&harness),
-        Some("listing\n".to_string()),
-        "`Copy name` is the tab's name, `copy_lines`'s newline and all"
+        Some("listing".to_string()),
+        "`Copy name` is the tab's name, and `copy_lines` adds no trailing newline"
     );
 }
 
