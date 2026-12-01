@@ -189,8 +189,8 @@ impl FilePicker {
 
     /// What the card was aimed at. The shell asks before it records a `Picked` answer into the
     /// recents ring: a `Files`/`Save` answer is a **file**, a `Folder` answer is the folder the
-    /// listing already recorded when it landed (step 3b R2 — the ring holds one entry per event,
-    /// not one per door).
+    /// listing already recorded when it landed (the ring holds one entry per event, not one per
+    /// door).
     #[must_use]
     pub fn target(&self) -> &PickerTarget {
         &self.target

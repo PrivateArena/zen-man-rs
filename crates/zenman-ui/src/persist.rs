@@ -19,7 +19,6 @@ use zenman_core::store::config::{LayoutMode, ThemeMode};
 use crate::app::ZenApp;
 use crate::dock::{self, ApplyReport, Dock};
 use crate::state::SidebarMode;
-use crate::widgets::file_browser::Recents;
 
 /// The shell state [`Persisted::autosave`] mirrors into the store each frame (assembled by the
 /// app, which is why it is a value and not a borrow of `ZenApp`).
@@ -42,7 +41,7 @@ pub struct ShellSnapshot {
 /// The debounce the plan names: 1.5 s, parity with the Go app's `workspace.js` autosave.
 pub const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
-/// How many entries each recents list keeps (`.scratch/PLAN_file-picker.md` step 3b): prepend,
+/// How many entries each recents list keeps (`.scratch/PLAN_file-picker.md` step 3): prepend,
 /// dedupe, cap. The cap evicts silently — it is the only way an entry ever leaves the store, on
 /// purpose: a path the engine cannot list is *hidden* by the picker's sidebar at paint time, not
 /// deleted here (a per-load `exists()` sweep would be IO the shell does not do, and `zenman-ui`
@@ -76,9 +75,22 @@ pub struct ShellSettings {
     /// Absolute paths; the picker's sidebar prints the basename and hovers the whole.
     pub recent_folders: Vec<String>,
     /// The files the picker has *accepted*, newest first. A file enters the ring when the user
-    /// picks it, and a folder when a listing of it landed — a click the engine refused records
-    /// nothing (step 3b R2).
+    /// picks it, and a folder when a walk the user caused listed it — a click the engine refused
+    /// records nothing, and neither does the arrival listing the card was opened on.
     pub recent_files: Vec<String>,
+}
+
+/// The two recents lists, as the picker's sidebar reads them (see
+/// [`crate::widgets::file_browser::FileBrowser::set_recents`]). Absolute paths, newest first —
+/// the shape [`ShellSettings`] stores, and the *persisted* type the body imports the way it
+/// imports [`Place`](zenman_core::services::places::Place) from core: the file format belongs
+/// here, not in a widget module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recents {
+    /// The folders the picker has listed, newest first.
+    pub folders: Vec<String>,
+    /// The files the picker has accepted, newest first.
+    pub files: Vec<String>,
 }
 
 impl Settings for ShellSettings {
@@ -108,8 +120,8 @@ where
 }
 
 /// Which recents list a path belongs to. The **caller's** statement of what happened, not a
-/// question the store can answer — it stats nothing: a folder is recorded when a listing of it
-/// landed, a file when the picker accepted it (step 3b R2).
+/// question the store can answer — it stats nothing: a folder is recorded when a walk the user
+/// caused listed it, a file when the picker accepted it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecentKind {
     Folder,
@@ -122,14 +134,23 @@ pub enum RecentKind {
 pub fn open(location: Location) -> (Persisted, LoadReport) {
     let options = OpenOptions::new(location).debounce(AUTOSAVE_DEBOUNCE);
     let (settings, report) = SettingsStore::<ShellSettings>::open_with(options);
-    (Persisted { settings }, report)
+    (
+        Persisted {
+            settings,
+            last_shell: None,
+        },
+        report,
+    )
 }
 
-/// The store plus the one fact the store does not keep: whether the dock has changed since the
-/// last write (a divider drag dirties the `Workspace`; a redraw does not).
+/// The store, plus what the store does not keep: the last [`ShellSnapshot`] the frame loop
+/// applied, so an unchanged frame does not clone and equality-walk the whole value again
+/// ([`Persisted::autosave`]).
 pub struct Persisted {
     /// The craft-settings store (atomic write, debounce, newer-file-is-shown-never-overwritten).
     pub settings: SettingsStore<ShellSettings>,
+    /// The snapshot [`Self::autosave`] last wrote into the value; `None` until the first call.
+    last_shell: Option<ShellSnapshot>,
 }
 
 impl Persisted {
@@ -185,17 +206,29 @@ impl Persisted {
     ///
     /// Takes the *snapshot*, not `&mut ZenApp`: the store lives inside `ZenApp`, and the split
     /// borrow that would need does not exist — the caller assembles what changed.
+    ///
+    /// **Guarded by a cached snapshot.** The guard compares the whole [`ShellSnapshot`] — layout,
+    /// theme, the three drawer modes, and the serialised dock text — against the last one applied.
+    /// When it is unchanged, `update_at` is skipped entirely: without the guard every frame cloned
+    /// the full `ShellSettings` (the dock JSON *and* up to [`RECENT_CAP`] recents strings on each
+    /// list) inside `update_at` and equality-walked the result, for nothing. The debounced
+    /// [`SettingsStore::tick`] still runs on every call — the value can be dirty from a source the
+    /// snapshot does not carry (a recorded recent, [`Self::save_dock`]), and that write is due on
+    /// its own clock.
     pub fn autosave(&mut self, shell: &ShellSnapshot, now: Instant) -> bool {
-        self.settings.update_at(now, |s| {
-            s.layout = shell.layout;
-            s.theme = shell.theme;
-            s.left_drawer = shell.left_drawer;
-            s.right_drawer = shell.right_drawer;
-            s.log_panel = shell.log_panel;
-            if let Some(text) = &shell.dock {
-                s.dock = Some(text.clone());
-            }
-        });
+        if self.last_shell.as_ref() != Some(shell) {
+            self.settings.update_at(now, |s| {
+                s.layout = shell.layout;
+                s.theme = shell.theme;
+                s.left_drawer = shell.left_drawer;
+                s.right_drawer = shell.right_drawer;
+                s.log_panel = shell.log_panel;
+                if let Some(text) = &shell.dock {
+                    s.dock = Some(text.clone());
+                }
+            });
+            self.last_shell = Some(shell.clone());
+        }
         let status = self.settings.tick(now).status;
         // Surface a failed write in the returned reason rather than swallowing it: `false` after
         // the debounce means either "still pending" or "failed", and only one of those is a bug.
@@ -205,7 +238,11 @@ impl Persisted {
         matches!(status, SaveStatus::Saved)
     }
 
-    /// Write now, whatever the debounce says (window close).
+    /// Write now, whatever the debounce says. Two deliberate writers beyond the tests: the
+    /// window-close path (`apps/zenman`'s `flush_state`), and [`ZenApp`](crate::app::ZenApp)'s
+    /// flush of the recents ring when the picker card goes away
+    /// ([`Self::record_recent`]). A clean store costs one boolean — `flush` no-ops when nothing
+    /// is dirty and the file exists.
     pub fn flush(&mut self) -> Result<(), String> {
         self.settings.flush().map_err(|e| format!("{e}"))
     }
@@ -225,13 +262,18 @@ impl Persisted {
     /// Prepend + dedupe + cap ([`RECENT_CAP`]): the newest entry goes first, and re-visiting a
     /// path moves the old copy up instead of adding a second one.
     ///
-    /// **Written now, not on the 1.5 s debounce.** A recents change is discrete — one listing,
-    /// one answer — and the store *does* have an immediate path ([`SettingsStore::flush`], the
-    /// same door [`Self::flush`] uses on window close), so the ring does not hang off the dock's
-    /// throttle. A failed write leaves the store dirty and the regular [`Self::autosave`] tick
-    /// retries it (craft-settings' own backoff), which is why the refusal is reported, not
-    /// panicked on; the in-memory store used by tests and `--smoke` simply has nothing to write.
-    pub fn record_recent(&mut self, kind: RecentKind, path: &str) -> Result<(), String> {
+    /// **In-memory now, on disk later — the write is coalesced, not per record.** The value is
+    /// updated (and the store dirtied) immediately, so [`Self::recents`] and the picker's sidebar
+    /// stay live; the *write* waits. One flush per recorded folder would be a read of the file
+    /// plus two atomic writes (temp + `sync_all` + rename + dir fsync for the file, and the
+    /// `.bak`) on the UI thread, once per navigation. The owner of the session is
+    /// [`ZenApp`](crate::app::ZenApp), which calls [`Self::flush`] once when the picker card goes
+    /// away and again on the window-close path — the choice made here over a mid-session timer,
+    /// because the ring only ever grows while the card is open, so the card's last frame *is* the
+    /// end of the burst. In between, a due [`Self::autosave`] tick writes the dirtied value with
+    /// everything else anyway; a failure leaves the store dirty and craft-settings' own backoff
+    /// retries. The in-memory store used by tests and `--smoke` has nothing to write.
+    pub fn record_recent(&mut self, kind: RecentKind, path: &str) {
         self.settings.update(|s| {
             let list = match kind {
                 RecentKind::Folder => &mut s.recent_folders,
@@ -241,7 +283,6 @@ impl Persisted {
             list.insert(0, path.to_string());
             list.truncate(RECENT_CAP);
         });
-        self.flush()
     }
 }
 
@@ -329,29 +370,27 @@ mod tests {
         );
     }
 
-    /// Step 3b: the ring is written on the *change*, not on the 1.5 s debounce — so a store
-    /// re-opened straight after the record must already show the lists, in order, deduped, and
-    /// capped at [`RECENT_CAP`] with the oldest evicted.
+    /// The recents ring round-trips through the file once the coalesced write is flushed: the
+    /// in-memory record is immediate, the *write* is batched (`record_recent`'s doc), so the test
+    /// flushes exactly where `ZenApp` flushes — once, when the session ends. A store re-opened
+    /// after that flush must show the lists, in order, deduped, and capped at [`RECENT_CAP`] with
+    /// the oldest evicted.
     #[test]
-    fn the_recents_ring_writes_on_the_change_and_round_trips() {
+    fn the_recents_ring_round_trips_after_one_flush_and_respects_the_cap() {
         // A real folder (tests may do IO; the crate may not), like the debounce test above.
         let dir = crate::scratch::create("ui-recents");
         let location = dir.join("ring");
         let (mut persisted, _report) = open(Location::Dir(location.clone()));
         // RECENT_CAP + 1 distinct folders: `/r00` is the oldest and must be the one evicted.
         for ix in 0..=RECENT_CAP {
-            persisted
-                .record_recent(RecentKind::Folder, &format!("/r{ix:02}"))
-                .expect("the immediate write lands");
+            persisted.record_recent(RecentKind::Folder, &format!("/r{ix:02}"));
         }
         // A file, then the *same* folder again: dedupe moves the re-visit to the front, and the
         // file list round-trips beside it.
-        persisted
-            .record_recent(RecentKind::File, "/r42/icon.svg")
-            .expect("the file write lands");
-        persisted
-            .record_recent(RecentKind::Folder, "/r42")
-            .expect("the re-visit lands");
+        persisted.record_recent(RecentKind::File, "/r42/icon.svg");
+        persisted.record_recent(RecentKind::Folder, "/r42");
+        // The one flush of the session — the door `ZenApp` walks through when the picker closes.
+        persisted.flush().expect("the coalesced write lands");
         // Re-open the store — a fresh reader of the same folder, not the same in-memory value.
         let (reopened, _report) = open(Location::Dir(location));
         let recents = reopened.recents();
@@ -392,15 +431,9 @@ mod tests {
     #[test]
     fn recording_a_recent_twice_moves_it_up_and_never_duplicates() {
         let mut persisted = Persisted::memory();
-        persisted
-            .record_recent(RecentKind::Folder, "/a")
-            .expect("memory writes nothing and never fails");
-        persisted
-            .record_recent(RecentKind::Folder, "/b")
-            .expect("memory writes nothing and never fails");
-        persisted
-            .record_recent(RecentKind::Folder, "/a")
-            .expect("memory writes nothing and never fails");
+        persisted.record_recent(RecentKind::Folder, "/a");
+        persisted.record_recent(RecentKind::Folder, "/b");
+        persisted.record_recent(RecentKind::Folder, "/a");
         assert_eq!(persisted.recents().folders, vec!["/a", "/b"]);
     }
 

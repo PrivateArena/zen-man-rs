@@ -13,11 +13,14 @@
 //! # The recents sections read a snapshot — the repair is the listing's verdict
 //!
 //! The body never touches the store and cannot stat anything (the io guard): the shell pushes the
-//! two [`Recents`] lists exactly as it pushes [`Place`]s. A path the *engine's listing* refused
-//! ([`FileBrowser::goto`]'s `Err`) is hidden from the sidebar for the rest of the card's life —
-//! lazily, at paint time, with no per-entry `exists()` probe on the draw thread — but a hidden
-//! entry is **not** deleted: the ring lives in `persist` and only its cap evicts. A folder that
-//! lists again clears its verdict.
+//! two [`Recents`] lists exactly as it pushes [`Place`]s. Two verdicts hide a sidebar row for the
+//! rest of the card's life, lazily, at paint time, with no per-entry `exists()` probe on the draw
+//! thread: a **listing the engine refused** ([`FileBrowser::goto`]'s `Err`), and a **name no page
+//! of a complete listing carried** — a recent-file row whose parent listed through every promised
+//! page without ever showing the name ([`FileBrowser::adopt_pending_sel`]; a miss against a
+//! listing that still owes a page is not a verdict, and the pending selection survives to the
+//! appended page). A hidden entry is **not** deleted: the ring lives in `persist` and only its
+//! cap evicts. A folder that lists again clears its verdict.
 //!
 //! # One click enters a directory — on purpose
 //!
@@ -64,6 +67,9 @@ use zenman_core::services::places::Place;
 use crate::icons;
 use crate::keymap::consume_key;
 use crate::panels::breadcrumb::{self, NavCommand, PathBar};
+// The persisted recents shape, imported the way `Place` comes from core: the file format is the
+// shell store's (`persist`), the body only reads it.
+use crate::persist::Recents;
 use crate::theme::Tokens;
 use crate::widgets::virtual_list::{
     self, ListSpec, RowColumns, RowEvent, RowHit, RowMetrics, ScrollState, SelKind,
@@ -87,6 +93,13 @@ const SECTION_HEAD_H: f32 = 18.0;
 /// The height a recents section's row list gets before it scrolls on its own — the reference's
 /// per-list `max-height`, in rows' worth of points. The heading and the empty note stay outside
 /// the cap, so an overflowing RECENT FOLDERS never pushes RECENT FILES out of the column.
+///
+/// The rows inside are **not virtualised**, unlike the listing beside them: the section lays out
+/// up to [`RECENT_CAP`] rows per frame to show a dozen of them in this window. That is honest,
+/// not an oversight — the cap bounds the cost, the card is a transient modal (a few seconds of
+/// a handful of frames, not a resident pane), and a row is a `place_row` (~2 small allocations:
+/// the a11y label, the hover text). Should the cap ever grow by an order of magnitude, the
+/// sections are where to reach for the scroller the list uses.
 const RECENTS_MAX_H: f32 = 132.0;
 /// The width a recents row keeps free at its right edge for the bookmark star marker. Reserved on
 /// every row, starred or not (DECISION §5.7: an unreserved hover-reveal width resizes rows).
@@ -117,6 +130,14 @@ const RECENT_FILES_HEAD: &str = "Recent files";
 const NO_BOOKMARKS: &str = "no bookmarks yet";
 const NO_RECENT_FOLDERS: &str = "no recent folders yet";
 const NO_RECENT_FILES: &str = "no recent files yet";
+/// The accessible-name qualifiers of the sidebar rows (S4 in the picker review). A recents row,
+/// a bookmark row and a list row can all carry the same basename, and `Role::Button` nodes with
+/// one name are a screen-reader collision (and a kittest `get_by_label` panic). The **painted**
+/// text stays the bare basename — the qualifier is only in the accessible name, which is exactly
+/// what the reference's hover-text design already implies.
+const A11Y_RECENT_FOLDER: &str = " (recent folder)";
+const A11Y_RECENT_FILE: &str = " (recent file)";
+const A11Y_BOOKMARK: &str = " (bookmark)";
 /// The star's tooltip, which doubles as its accessible name.
 const STAR_ON: &str = "Remove this folder from bookmarks";
 const STAR_OFF: &str = "Bookmark this folder";
@@ -209,7 +230,7 @@ impl PickerTarget {
 
     /// The card's title. Short on purpose: the chip bar one line below already prints the full
     /// path, and an unmeasured long title used to run under the ✕ *and* stretch the shrink-wrapped
-    /// card — the two visual defects step 3b's brief names V1 and V2.
+    /// card — the two visual defects (run-under, stretch) that made the columns look mis-bandged.
     #[must_use]
     pub fn title(&self) -> &'static str {
         match self {
@@ -218,16 +239,6 @@ impl PickerTarget {
             Self::Save { .. } => "Save as",
         }
     }
-}
-
-/// The two recents lists, as the shell hands them to the body (see [`FileBrowser::set_recents`]).
-/// Absolute paths, newest first — the shape [`crate::persist`] stores.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Recents {
-    /// The folders the picker has listed, newest first.
-    pub folders: Vec<String>,
-    /// The files the picker has accepted, newest first.
-    pub files: Vec<String>,
 }
 
 /// Everything a view is allowed to know about the world: the page reader and the tokens. Kept this
@@ -284,6 +295,11 @@ pub struct FileBrowser {
     next: Option<ListDir>,
     /// The listing has never been read — the frame the card opened, and the only frame this is true.
     pending: bool,
+    /// The folder on show has been **listed successfully** at least once. `false` after
+    /// [`Self::open`], and a refused first read leaves it `false` with the unlisted `dir` on show
+    /// — which is what lets the shell refuse to record a `Save`/`Folder` answer from a folder it
+    /// never saw ([`Self::dir_listed`]).
+    dir_listed: bool,
     /// The row cursor: what <kbd>Enter</kbd> and the footer act on. A row index, counting the `..`
     /// row when there is one.
     sel: Option<usize>,
@@ -301,12 +317,14 @@ pub struct FileBrowser {
     /// The folder the last *successful* page read listed, waiting for the shell to record it
     /// ([`Self::take_listed`]).
     listed: Option<FsPath>,
-    /// A listing refusal's path, remembered so the sidebar can hide a row the engine says is
-    /// gone (module doc: "the engine's listing decides"). The store keeps the entry regardless.
+    /// Paths the sidebar hides: a listing the engine refused (the refused folder's own path),
+    /// and a file no page of a complete listing ever carried (module doc: the two verdicts).
+    /// The store keeps every entry regardless. Deduped on push ([`Self::mark_gone`]): a
+    /// repeated refusal must not grow the list.
     gone: Vec<String>,
-    /// The file name a recent-files row asked to pre-select, and the full path it came from —
-    /// adopted by the next successful listing ([`Self::adopt_pending_sel`]).
-    pending_sel: Option<(String, String)>,
+    /// A recent-file row's promise: the file a click asked to pre-select, and the **one** listing
+    /// allowed to keep it ([`Self::adopt_pending_sel`]).
+    pending_sel: Option<PendingSel>,
     /// The list's scroller.
     scroll: ScrollState,
 }
@@ -321,6 +339,7 @@ impl FileBrowser {
             entries: Vec::new(),
             next: None,
             pending: true,
+            dir_listed: false,
             sel: None,
             editing: false,
             buffer: String::new(),
@@ -395,6 +414,16 @@ impl FileBrowser {
         self.next.is_some()
     }
 
+    /// Has the folder on show been **listed successfully** at least once? `false` until the first
+    /// read lands, and the card's very first read being refused leaves it `false` with the
+    /// unlisted folder still on show. The shell asks before recording an answer's path in the
+    /// recents ring: a `Save` answer is `dir().join(name)`, and a folder nobody ever listed is
+    /// not a place the user picked in.
+    #[must_use]
+    pub fn dir_listed(&self) -> bool {
+        self.dir_listed
+    }
+
     /// The favourites the sidebar paints. The shell owns the store and pushes the snapshot: once at
     /// open, and after every [`BrowserOutcome::BookmarkToggled`]. That is why this is a cache and not
     /// a per-frame [`Session::places`](zenman_core::session::Session::places) — the Places drawer
@@ -413,9 +442,12 @@ impl FileBrowser {
     }
 
     /// The folder the last successful listing produced, if the shell has not collected it yet.
-    /// **The listing is the event, not the click**: a walk that the engine refused answers
-    /// nothing here, so a refused address can never become a recent (step 3b R2). The shell
-    /// records it in the ring and pushes the fresh snapshot back with [`Self::set_recents`].
+    /// **The listing is the event, and only a walk the *user* caused is a listing**: a read the
+    /// engine refused answers nothing here, so a bad address can never become a recent, and
+    /// neither does the **arrival listing** — the first read after [`Self::open`] (the card
+    /// defaults to the pane's folder; landing there was not the user choosing to pick in it).
+    /// The shell records what it collects in the ring and pushes the fresh snapshot back with
+    /// [`Self::set_recents`].
     #[must_use]
     pub fn take_listed(&mut self) -> Option<FsPath> {
         self.listed.take()
@@ -521,20 +553,26 @@ impl FileBrowser {
             self.adopt_pending_sel();
             return;
         }
+        let arrival = self.pending;
         let req = ListDir::first(path.clone());
         match dirs.page(&req) {
             Ok(page) => {
                 let here = path.to_string();
                 self.dir = path;
                 self.pending = false;
+                self.dir_listed = true;
                 self.entries = page.entries.clone();
                 self.next = next_request(&req, &page);
                 self.error = None;
                 self.sel = None;
                 // A folder that lists again is not gone; and a folder that just listed is one the
-                // shell should have in its ring (`take_listed`).
+                // shell should have in its ring (`take_listed`) — *unless* this is the arrival
+                // listing the card opened on, which the user did not choose (module doc of
+                // `take_listed`).
                 self.gone.retain(|gone| gone != &here);
-                self.listed = Some(self.dir.clone());
+                if !arrival {
+                    self.listed = Some(self.dir.clone());
+                }
                 // Back to the top of a listing the user has not seen yet…
                 self.scroll.jump_to_row = Some(0);
                 self.scroll.reset_load_more();
@@ -548,30 +586,60 @@ impl FileBrowser {
                 self.pending = false;
                 self.error = Some(e.user_message());
                 // The engine's verdict on this path: hide its sidebar row (the store keeps the
-                // entry — see the module-level note on the recents repair).
-                self.gone.push(path.to_string());
+                // entry — see the module-level note on the two verdicts). Deduped: a refusal that
+                // repeats must not repeat the row's burial.
+                self.mark_gone(&path.to_string());
                 // A pending pre-selection aimed *into* this folder can never land; drop it rather
-                // than let it adopt a same-named row in an unrelated listing.
-                self.pending_sel = None;
+                // than let it adopt a same-named row in an unrelated listing. One armed for
+                // another folder is none of this refusal's business — it keeps its promise.
+                if self
+                    .pending_sel
+                    .as_ref()
+                    .is_some_and(|pending| pending.folder == path)
+                {
+                    self.pending_sel = None;
+                }
             }
         }
     }
 
-    /// If a recent-files row armed a name and this listing carries it, put the cursor on that row
-    /// (the reference's behaviour: jump to the parent *and* pre-select the file). No such row —
-    /// the file was deleted or renamed since — is the engine's verdict on **it**: the pending
-    /// entry joins `gone` so its sidebar row hides, the ring keeps it, and the selection stays
-    /// empty (step 3b R3).
+    /// If a recent-files row armed a name *for this listing*, put the cursor on that row (the
+    /// reference's behaviour: jump to the parent *and* pre-select the file). The promise is
+    /// scoped to the folder it was armed for — any other listing neither keeps nor breaks it —
+    /// and it is held while the engine still owes a page: a name missing from the first page of a
+    /// paginated folder has not been refused anything, so the promise survives to the appended
+    /// page (`load_more` asks again). Only a miss against a **complete** listing is the engine's
+    /// verdict on the file: the entry then joins `gone` (hidden in the sidebar, kept in the
+    /// ring — only the cap evicts) and the selection stays empty.
     fn adopt_pending_sel(&mut self) {
-        let Some((name, raw)) = self.pending_sel.take() else {
+        let Some(pending) = self.pending_sel.take() else {
             return;
         };
-        match self.row_of_name(&name) {
-            Some(ix) => {
-                self.sel = Some(ix);
-                self.scroll.jump_to_row = Some(ix);
-            }
-            None => self.gone.push(raw),
+        if pending.folder != self.dir {
+            // The promise was armed for another folder; this listing cannot judge it.
+            self.pending_sel = Some(pending);
+            return;
+        }
+        if let Some(ix) = self.row_of_name(&pending.name) {
+            self.sel = Some(ix);
+            self.scroll.jump_to_row = Some(ix);
+            return;
+        }
+        if self.next.is_some() {
+            // A page is still owed: not-found proves nothing yet. Keep the promise and let the
+            // next appended page answer for it.
+            self.pending_sel = Some(pending);
+            return;
+        }
+        // Every promised page has landed and none carried the name: the verdict.
+        self.mark_gone(&pending.raw);
+    }
+
+    /// Hide a path's sidebar row — deduped, because `gone` is a `Vec` and a repeated refusal or
+    /// a repeated miss must not grow it.
+    fn mark_gone(&mut self, raw: &str) {
+        if !self.gone.iter().any(|gone| gone == raw) {
+            self.gone.push(raw.to_string());
         }
     }
 
@@ -604,6 +672,10 @@ impl FileBrowser {
                 // The latch is per row count: the rows just added may need no scrolling at all, and
                 // the bottom must be able to ask again.
                 self.scroll.reset_load_more();
+                // The appended page gets the chance the landing frame did not: a pending
+                // pre-selection whose row lives past the first page adopts here (or, once the
+                // listing is complete, answers for itself).
+                self.adopt_pending_sel();
             }
             Err(e) => {
                 // Drop the request (see the doc): the card says the rest is unavailable rather
@@ -613,6 +685,10 @@ impl FileBrowser {
                     "{} — the rest of this folder is unavailable",
                     e.user_message()
                 ));
+                // The listing is now as complete as it will ever be, so a pending pre-selection
+                // aimed here is answered by the rows that did land — the same rule `adopt_pending_sel`
+                // states, with the unreadable rest counted as "not there".
+                self.adopt_pending_sel();
             }
         }
     }
@@ -864,9 +940,12 @@ impl FileBrowser {
     /// A recents row prints the basename and carries the full path as its hover text (the
     /// reference does exactly this); a folder row walks, a file row walks to its parent and arms
     /// the file for pre-selection ([`FileBrowser::adopt_pending_sel`]). A recents folder that is
-    /// also bookmarked wears the star; a row the engine's listings keep refusing
-    /// ([`FileBrowser::gone`]) is hidden, not deleted — the ring lives in `persist` and only the
-    /// cap evicts entries.
+    /// also bookmarked wears the star; a row whose path is in [`FileBrowser::gone`] — hidden, not
+    /// deleted, because the ring lives in `persist` and only the cap evicts — is one the engine
+    /// refused to list, or a name no page of a *complete* listing ever carried (module doc). The
+    /// accessible names of these rows are qualified ([`A11Y_RECENT_FOLDER`] and friends): the
+    /// painted text stays the bare basename, but the same word can be a list row, a crumb chip
+    /// and a sidebar row in one frame, and a screen reader must not hear three identical buttons.
     fn show_sidebar(
         &mut self,
         ui: &mut Ui,
@@ -887,7 +966,9 @@ impl FileBrowser {
                     empty_note(ui, tokens, NO_BOOKMARKS);
                 }
                 for place in &places {
-                    if place_row(ui, tokens, &place.label, true, None, false).clicked() {
+                    if place_row(ui, tokens, &place.label, true, None, false, A11Y_BOOKMARK)
+                        .clicked()
+                    {
                         clicked = Some(SidebarClick::Walk(place.path.clone()));
                     }
                 }
@@ -920,10 +1001,16 @@ impl FileBrowser {
                 }
             }
             Some(SidebarClick::OpenFile { raw, folder, name }) => {
-                // The reference's jump: list the parent, and let the landing frame put the cursor
-                // on the file (`adopt_pending_sel`, through `goto`).
+                // The reference's jump: list the parent, and let the landing frame — or the frame
+                // an appended page lands in — put the cursor on the file
+                // (`adopt_pending_sel`, through `goto`/`load_more`). The promise is scoped to
+                // this folder: no other listing adopts it, and no other listing can break it.
                 if let Ok(path) = resolve_place(&folder) {
-                    self.pending_sel = Some((name, raw));
+                    self.pending_sel = Some(PendingSel {
+                        name,
+                        raw,
+                        folder: path.clone(),
+                    });
                     navs.push(NavCommand::Navigate(path));
                 }
             }
@@ -1285,6 +1372,11 @@ fn empty_note(ui: &mut Ui, tokens: &Tokens, text: &str) {
 /// A recents row passes its full path as `hover` (the reference's hover text) and whether the
 /// folder is also bookmarked (`starred`) — the marker's width is reserved on **every** row
 /// ([`STAR_MARK_W`]), starred or not, so the label never resizes (DECISION §5.7).
+///
+/// `a11y_suffix` qualifies the *accessible* name ("`<basename>` (recent folder)" and friends):
+/// the painted text is the bare `label`, the node a screen reader reads is `label + suffix`, so a
+/// sidebar row, a list row and a crumb chip that share a basename stay tellable apart — by an
+/// assistive tech, and by a test's `get_by_label`.
 fn place_row(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -1292,6 +1384,7 @@ fn place_row(
     folder: bool,
     hover: Option<&str>,
     starred: bool,
+    a11y_suffix: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), tokens.row_height),
@@ -1342,7 +1435,7 @@ fn place_row(
             icons::paint(ui, mark, "star", tokens.row_icon_size, tokens.warning);
         }
     }
-    let name = label.to_string();
+    let name = format!("{label}{a11y_suffix}");
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::new(egui::Role::Button);
         info.label = Some(name.clone());
@@ -1354,6 +1447,18 @@ fn place_row(
     }
 }
 
+/// A recent-file row's armed promise: the file to pre-select, the **one** listing that may keep
+/// it, and the ring entry a verdict marks as [`FileBrowser::gone`].
+struct PendingSel {
+    /// The basename to find in the listing.
+    name: String,
+    /// The file as the ring holds it — the string a missed adoption marks as gone (a refusal of
+    /// the *folder* marks the folder's own entry, not this one).
+    raw: String,
+    /// The folder the promise was armed for: only this listing may judge it.
+    folder: FsPath,
+}
+
 /// What one click in the sidebar asked for: walk to a folder, or walk to a file's parent and
 /// pre-select the file. The body reports; the navigation runs through the frame's own
 /// [`NavCommand`] sink so one frame's walks stay in one place.
@@ -1361,7 +1466,8 @@ enum SidebarClick {
     /// A bookmark or recent-folder row: list this path.
     Walk(String),
     /// A recent-file row: list `folder`, then put the cursor on `name`. `raw` is the entry as the
-    /// ring holds it — the string a refusal or a missed adoption marks as [`FileBrowser::gone`].
+    /// ring holds it — the string a missed adoption marks as [`FileBrowser::gone`] (a refused
+    /// `folder` marks the folder's entry instead).
     OpenFile {
         raw: String,
         folder: String,
@@ -1388,9 +1494,10 @@ impl RecentsKind {
     }
 }
 
-/// One recents section: the heading, the capped scroll of rows, the italic empty note. Rows the
-/// listings refused ([`FileBrowser::gone`]) are skipped — hidden, never deleted (the ring is the
-/// store's, and only the cap evicts).
+/// One recents section: the heading, the capped scroll of rows, the italic empty note. Rows whose
+/// paths are in [`FileBrowser::gone`] — a listing the engine refused, or a name no page of a
+/// complete listing carried — are skipped: hidden, never deleted (the ring is the store's, and
+/// only the cap evicts). Not virtualised; see the honest bound on [`RECENTS_MAX_H`].
 fn recents_section(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -1427,7 +1534,18 @@ fn recents_section(
                     continue;
                 };
                 let starred = folder && places.iter().any(|place| place.path == raw);
-                let row = place_row(ui, tokens, name, folder, Some(raw), starred);
+                let row = place_row(
+                    ui,
+                    tokens,
+                    name,
+                    folder,
+                    Some(raw),
+                    starred,
+                    match kind {
+                        RecentsKind::Folder => A11Y_RECENT_FOLDER,
+                        RecentsKind::File => A11Y_RECENT_FILE,
+                    },
+                );
                 if clicked.is_none() && row.clicked() {
                     *clicked = Some(match kind {
                         RecentsKind::Folder => SidebarClick::Walk(raw.to_string()),

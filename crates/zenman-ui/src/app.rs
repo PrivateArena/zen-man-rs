@@ -1368,7 +1368,8 @@ impl ZenApp {
             .body_mut()
             .set_places(self.session.places().favourites);
         // …and the recents ring, loaded at startup with the rest of the persisted shell state and
-        // handed to the body as a snapshot, exactly like the favourites (step 3b).
+        // handed to the body as a snapshot, exactly like the favourites
+        // (`.scratch/PLAN_file-picker.md` step 3).
         picker.body_mut().set_recents(self.persist.recents());
         // An answer the last opening's owner never came back for is not this opening's answer — and
         // neither is that opening's owner.
@@ -1475,12 +1476,28 @@ impl ZenApp {
 
     /// Write one path into the recents ring. The shell is the ring's only writer — the same
     /// one-way door as the star's (`add_favourite_path`): the body reports outcomes, the shell
-    /// acts on them (plan §4.1). A failed immediate write is left to the store's own retry: the
-    /// value stays dirty and the next [`crate::persist::Persisted::autosave`] tick writes it with
-    /// craft-settings' backoff, so the picker keeps working and the ring catches up — a slipped
-    /// recents write costs a convenience, not an answer, and gets no toast.
+    /// acts on them (plan §4.1). An **archive** path records nothing: the picker opened over a
+    /// pane inside an archive can aim `dir()` at the store, and an archive member is not a place
+    /// the user can pick in again — the same `is_archive` guard the `Browse…` answer runs through
+    /// in [`Self::picked_host_path`]. The write itself is coalesced — the in-memory ring is
+    /// immediate, the file waits for [`Self::flush_recents`] (see
+    /// [`crate::persist::Persisted::record_recent`]).
     fn record_recent(&mut self, kind: crate::persist::RecentKind, path: &FsPath) {
-        let _ = self.persist.record_recent(kind, &path.to_string());
+        if path.store.is_archive() {
+            return;
+        }
+        self.persist.record_recent(kind, &path.to_string());
+    }
+
+    /// One coalesced write of the recents the open card recorded, on the frame the card goes away
+    /// ([`Self::show_file_picker`]'s drop, the <kbd>Escape</kbd> door, and the window-close flush
+    /// in `apps/zenman`). Per-record flushes were a settings read plus two atomic writes on the
+    /// UI thread *per navigation*; the ring only grows while the card is open, so the card's
+    /// last frame is the end of the burst. A failed write leaves the store dirty: the
+    /// [`crate::persist::Persisted::autosave`] tick and the close-time flush both retry it, so
+    /// the refusal costs a convenience, not an answer, and gets no toast.
+    fn flush_recents(&mut self) {
+        let _ = self.persist.flush();
     }
 
     /// Draw the picker, and turn what it produced into shell state: the bookmark writes it asked
@@ -1521,13 +1538,16 @@ impl ZenApp {
         let open = matches!(exit, crate::dialogs::file_picker::PickerExit::Open);
         if let crate::dialogs::file_picker::PickerExit::Picked(picked) = exit {
             // A `Files`/`Save` answer is a *file* in the ring; a `Folder` answer is the folder the
-            // listing already recorded when it landed (step 3b R2 — the write is the shell's, the
-            // body only reports outcomes).
+            // listing already recorded when it landed (the write is the shell's, the body only
+            // reports outcomes). A `Save` answer is `dir().join(name)` and the bar can be showing
+            // a folder the engine never listed — the card's very first read refused — so the file
+            // is only earned when the folder holding it was (`dir_listed`).
             if matches!(
                 picker.target(),
                 crate::widgets::file_browser::PickerTarget::Files { .. }
                     | crate::widgets::file_browser::PickerTarget::Save { .. }
-            ) {
+            ) && picker.body().dir_listed()
+            {
                 self.record_recent(crate::persist::RecentKind::File, &picked.path);
             }
             self.pending_pick = Some(picked);
@@ -1542,11 +1562,17 @@ impl ZenApp {
         }
         if open {
             self.file_picker = Some(picker);
-        } else if self.pending_pick.is_none() {
-            // A card that went away with no answer — Cancel, the ✕, <kbd>Escape</kbd>, a click
-            // outside — leaves its owner nothing to deliver to (`deliver_picks` runs after this, on
-            // the same frame, so an answer still carries its owner into the delivery).
-            self.pick_owner = None;
+        } else {
+            // The card is gone: this is the frame the coalesced recents write belongs to
+            // ([`Self::flush_recents`]).
+            self.flush_recents();
+            if self.pending_pick.is_none() {
+                // A card that went away with no answer — Cancel, the ✕, <kbd>Escape</kbd>, a click
+                // outside — leaves its owner nothing to deliver to (`deliver_picks` runs after
+                // this, on the same frame, so an answer still carries its owner into the
+                // delivery).
+                self.pick_owner = None;
+            }
         }
     }
 
@@ -1635,8 +1661,13 @@ impl ZenApp {
         // `keymap::consume_key` deletes the event, so whoever reads first owns the dismissal, and the
         // topmost card is the one the user is pointing at (`escape_first`, and `quick_find`'s menu
         // refusal by the same rule). Without this, step 4's Icon `Browse…` would cost the user the
-        // action draft under the picker.
+        // action draft under the picker. The door drops the card whole — never through
+        // `show_file_picker` — so it is the *other* frame the coalesced recents write owes.
+        let picker_was_open = self.file_picker.is_some();
         crate::dialogs::file_picker::escape_first(&mut self.file_picker, ui);
+        if picker_was_open && self.file_picker.is_none() {
+            self.flush_recents();
+        }
         // …and the same first-refusal rule for <kbd>Enter</kbd>, told to the card **before** it
         // draws: while the picker is up, the keystroke belongs to the picker (its bar and its rows
         // read the key later in this same frame), and a card that ate it would save the action
