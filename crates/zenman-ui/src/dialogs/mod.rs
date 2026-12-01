@@ -37,6 +37,7 @@ pub mod file_picker;
 pub mod prompt;
 pub mod properties;
 pub mod quick_find;
+pub mod quick_launch_editor;
 pub mod result_menu;
 pub mod search_manager;
 
@@ -48,6 +49,7 @@ pub use file_picker::{BookmarkWrite, FilePicker, Picked, PickerExit};
 pub use prompt::{Prompt, Validation};
 pub use properties::{PropertiesDialog, Subject as PropertiesSubject};
 pub use quick_find::{QuickFind, QuickOutcome, QuickRequest};
+pub use quick_launch_editor::{QuickLaunchEditor, QuickLaunchRequest};
 pub use result_menu::{MenuShot, ResultMenu};
 pub use search_manager::{IndexOutcome, SearchManager};
 
@@ -129,6 +131,13 @@ pub enum DialogKind {
     /// The custom-action editor (step 14b) — the subject is the pane a test run is aimed at.
     ActionEditor {
         /// The pane whose selection the applicability preview was computed against.
+        slot: PaneSlot,
+    },
+    /// The Quick Launch editor (`docs/quick-launch-plan.md` §5) — the subject is the pane the card
+    /// was opened from, and the only answer is its dismissal (Save and both `Browse…` picks are
+    /// requests `quick_launch_editor::drain` answers without closing the card).
+    QuickLaunch {
+        /// The pane the drawer that asked for the card belongs to.
         slot: PaneSlot,
     },
     /// `Confirm` → `Session::workspace_delete` (step 14b; destructive, so it asks).
@@ -265,6 +274,8 @@ pub enum Dialog {
     BatchRename(Box<BatchRename>),
     /// The custom-action editor (step 14b).
     ActionEditor(Box<ActionEditor>),
+    /// The Quick Launch editor (`docs/quick-launch-plan.md` §5).
+    QuickLaunchEditor(Box<QuickLaunchEditor>),
 }
 
 impl Dialog {
@@ -278,6 +289,7 @@ impl Dialog {
             Self::Properties(dialog) => dialog.show(ui, tokens),
             Self::BatchRename(dialog) => dialog.show(ui, tokens),
             Self::ActionEditor(editor) => editor.show(ui, tokens),
+            Self::QuickLaunchEditor(editor) => editor.show(ui, tokens),
         }
     }
 }

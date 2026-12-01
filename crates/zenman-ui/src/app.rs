@@ -34,10 +34,11 @@ use zenman_core::services::actions::ActionContext;
 use zenman_core::services::dirs::ListDir;
 use zenman_core::session::Origin;
 use zenman_core::session::{Receipt, Session, StartupNote};
-use zenman_core::store::config::{LayoutMode, PaneSlot, ThemeMode};
+use zenman_core::store::config::{LayoutMode, PaneSlot, QuickLaunch, ThemeMode};
 
 use crate::dialogs::{
-    self, Answer, Choice, Confirm, ConfirmButton, Dialog, DialogKind, Prompt, Validation,
+    self, Answer, Choice, Confirm, ConfirmButton, Dialog, DialogKind, Prompt, QuickLaunchEditor,
+    Validation,
 };
 use crate::dock::{self, Dock};
 use crate::jobs_ui::JobsUi;
@@ -52,8 +53,8 @@ use crate::panels::{
 use crate::persist::Persisted;
 use crate::sidebars::Sidebar;
 use crate::state::{
-    AppModel, DropTarget, GroupId, GroupTarget, GroupVerb, SidebarMode, Tab, TabId, TabSelKind,
-    base_name_len, panes_for, quad_slots,
+    AppModel, DrawerSection, DropTarget, GroupId, GroupTarget, GroupVerb, SidebarMode, Tab, TabId,
+    TabSelKind, base_name_len, panes_for, quad_slots,
 };
 use crate::theme::{self, Tokens};
 use crate::widgets::toast;
@@ -262,6 +263,25 @@ pub enum PickOwner {
     /// The action editor's Icon popup `Browse…` row. The answer is copied into the engine's icon
     /// store and the stored name lands in the open editor's `draft.icon` — a preview, not a save.
     ActionIcon,
+    /// The Quick Launch card's Path `Browse…`. The answer is **not** copied anywhere: the picked
+    /// path is the value the config keeps, so it lands in the open card's `draft.path` as a string
+    /// (`docs/quick-launch-plan.md` §6).
+    QuickLaunchPath,
+    /// The Quick Launch card's Icon `Browse…`. Same verb as [`Self::ActionIcon`] — copy, keep the
+    /// stored name — and the name lands in the open card's `draft.icon` instead.
+    QuickLaunchIcon,
+}
+
+impl PickOwner {
+    /// The owner's word for itself, which is the prefix of every toast its verb posts: an answer
+    /// refused while picking an icon for a Quick Launch row must not read like an action's refusal.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ActionIcon => "action",
+            Self::QuickLaunchPath | Self::QuickLaunchIcon => "quick launch",
+        }
+    }
 }
 
 /// A reveal in flight: the navigation has been asked for, the selection cannot happen yet.
@@ -1085,10 +1105,11 @@ impl ZenApp {
         // reason: after the event drain, so an answer never races the request that superseded it.
         crate::dialogs::search_manager::tick(self, ctx);
         self.reload_stale();
-        // The user-icon prime (`.scratch/PLAN_file-picker.md` step 2): the action list's stored
-        // icon names reach `icons::prime` from the frame's logic pass, before any painter can ask
-        // for a glyph — and only on the frames after the list itself changed.
-        self.prime_action_icons();
+        // The user-icon prime (`.scratch/PLAN_file-picker.md` step 2, widened to Quick Launch by
+        // `docs/quick-launch-plan.md` §4): the stored icon names of the action list *and* the quick
+        // rows reach `icons::prime` from the frame's logic pass, before any painter can ask for a
+        // glyph — and only on the frames after one of those lists changed.
+        self.prime_user_icons();
         // The reveal's second half: a row can only be selected and scrolled onto once its directory
         // is on screen, which is a frame later when the pane has never listed it.
         self.apply_reveal();
@@ -1292,20 +1313,34 @@ impl ZenApp {
         }
     }
 
-    /// Hand every distinct user-icon name the action list carries to [`crate::icons::prime`].
+    /// Hand every distinct user-icon name the action list **and** the Quick Launch list carry to
+    /// [`crate::icons::prime`].
     ///
-    /// Runs on the frame after the list changed ([`Self::icons_stale`]), not on every frame: reading
+    /// Runs on the frame after either list changed ([`Self::icons_stale`]), not on every frame: reading
     /// the names costs a config clone, and the engine has no cheaper accessor. Built-in registry names
     /// never reach the engine: a stored name always carries its extension and a registry name never
     /// does, so the two namespaces cannot collide and a built-in is skipped outright. The per-name
     /// guard is `icons::prime`'s own cache — one read per name for the process, hit or miss — which is
-    /// also why a repeated name in the list needs no dedupe here.
-    fn prime_action_icons(&mut self) {
+    /// also why a repeated name across the two lists needs no dedupe here.
+    fn prime_user_icons(&mut self) {
         if !self.icons_stale {
             return;
         }
+        // The per-name guard is `icons::prime`'s own cache, so neither loop needs to mind whether
+        // the other already asked about the same name.
         for action in self.session.custom_actions() {
             let name = action.icon.trim();
+            if name.is_empty() || crate::icons::KNOWN_ICONS.contains(&name) {
+                continue;
+            }
+            crate::icons::prime(&self.session, name);
+        }
+        // The Quick Launch rows (`docs/quick-launch-plan.md` §4): the same stored-name rule, so a
+        // row's `icon` reaches the cache exactly like an action's — and `mark_icons_stale`, which
+        // `save_quick_launch` already raises on a changed icon, finally has a pass that reads these
+        // rows.
+        for entry in self.session.quick_launch() {
+            let name = entry.icon.trim();
             if name.is_empty() || crate::icons::KNOWN_ICONS.contains(&name) {
                 continue;
             }
@@ -1315,11 +1350,12 @@ impl ZenApp {
     }
 
     /// The action list changed, so its user-icon names need priming again (see
-    /// [`Self::prime_action_icons`]). Called by the two verbs that can introduce or remove a stored
-    /// icon name; a name whose bytes were *just* installed needs none of this because the caller
-    /// hands them to [`crate::icons::remember`] directly and does not wait for a read.
-    /// Crate-internal: both callers are in this crate (`dialogs::action_editor`); there is no
-    /// external reader.
+    /// [`Self::prime_user_icons`]). Called by the verbs that can introduce or remove a stored
+    /// icon name — the action editor's save and delete (`dialogs::action_editor`) and
+    /// [`Self::save_quick_launch`], which raises it when a Quick Launch row's `icon` changed; a
+    /// name whose bytes were *just* installed needs none of this because the caller hands them to
+    /// [`crate::icons::remember`] directly and does not wait for a read. Crate-internal: every
+    /// caller is in this crate; there is no external reader.
     pub(crate) fn mark_icons_stale(&mut self) {
         self.icons_stale = true;
     }
@@ -1339,6 +1375,202 @@ impl ZenApp {
                 continue;
             };
             self.list_at(slot, ix, false, false);
+        }
+    }
+
+    // ---------------------------------------------------------------- Quick Launch (plan §5, §6)
+
+    /// Open the Quick Launch card for a new row (`at` is `None`) or for the stored row at `at`,
+    /// seeded with `entry`. The drawer's `+` and `edit` rows both come here.
+    ///
+    /// Like [`Self::open_action_editor`](crate::dialogs::action_editor::ZenApp::open_action_editor):
+    /// the card is one of the modal stack, so a second one is refused with a toast rather than
+    /// replacing the first — and the entry is handed over as it stands, because the index (when
+    /// there is one) is the only fact the card cannot read out of a draft.
+    pub fn open_quick_launch_editor(&mut self, at: Option<usize>, entry: QuickLaunch) {
+        let slot = self.model.active_pane;
+        let card = QuickLaunchEditor::new(slot, at, entry);
+        if !self.open_dialog(Dialog::QuickLaunchEditor(Box::new(card))) {
+            self.notices.post(
+                toast::Level::Warning,
+                "quick launch editor: a dialog is already open",
+            );
+        }
+    }
+
+    /// `Session::add_quick_launch` / `Session::update_quick_launch`, chosen by whether the card
+    /// already has a row, and back with the **row's index and the stored row** — the draft as the
+    /// engine kept it. `None` when the write was refused, in a toast, with no byte changed.
+    ///
+    /// The trim is the shell's, not the engine's: the card's own [`stored_form`](crate::dialogs::quick_launch_editor::QuickLaunchEditor::stored_form)
+    /// trims for the same reason, and [`ZenConfig::validate`](zenman_core::store::config::ZenConfig::validate)
+    /// now refuses a *blank* one outright — a field of spaces is empty to the drawer that has to
+    /// draw it and to the launcher that has to run it. Trimming here is also what makes the stored
+    /// row the honest answer to hand back — the card adopts it as its `origin`, so the state word
+    /// reads *saved* under exactly the words the config holds.
+    ///
+    /// The write is refused unless the row sitting at `at` **is the row the card was opened with**
+    /// (`origin`, as the engine reads it now). The card is only modal for the keyboard: the
+    /// backdrop takes no clicks, so the drawer behind it answers them — a row can be edited, or
+    /// its `×` pressed, while this card is open, and position-addressed rows mean a card that
+    /// kept a stale index would write its draft into whichever row slid into that slot. The
+    /// remove path re-aims the card when it can (`remove_quick_launch_row`, in
+    /// `panels::side_panel`); this guard is the door that still shuts when the shift arrived
+    /// some other way.
+    pub fn save_quick_launch(
+        &mut self,
+        at: Option<usize>,
+        draft: QuickLaunch,
+        origin: &QuickLaunch,
+    ) -> Option<(usize, QuickLaunch)> {
+        let rows = self.session.quick_launch();
+        if let Some(at) = at
+            && rows.get(at) != Some(origin)
+        {
+            // Said as an error and written nowhere: overwriting the wrong row is worse than
+            // the surprise of a Save that refused, and the card is still open with its draft.
+            self.notices.post(
+                toast::Level::Error,
+                "quick launch: the row moved — re-open it",
+            );
+            return None;
+        }
+        // The glyph name the row had before this write, for the staleness check below — the guard
+        // above just proved the row at `at` is `origin`.
+        let before = at.map_or("", |_| origin.icon.as_str());
+        let entry = QuickLaunch {
+            name: draft.name.trim().to_string(),
+            path: draft.path.trim().to_string(),
+            icon: draft.icon,
+        };
+        let written = match at {
+            None => self.session.add_quick_launch(entry.clone()),
+            Some(at) => self
+                .session
+                .update_quick_launch(at, entry.clone())
+                .map(|()| at),
+        };
+        // Whether this write appended — the toast's count needs it, and the match arm below
+        // rebinds `at` to the written index.
+        let created = at.is_none();
+        match written {
+            Ok(at) => {
+                if before != entry.icon.as_str() {
+                    // The same invalidation `save_action` posts: a name that has never been read
+                    // needs a prime before anything can paint it, and `prime_user_icons` now walks
+                    // these rows, so the flag lands on the next frame's logic pass.
+                    self.mark_icons_stale();
+                }
+                // A row the user just saved is a row they want to *see*: unfold the section, for
+                // the same reason the `+` does (a save into a folded section used to toast
+                // “saved” while drawing nothing).
+                self.model
+                    .left_sections
+                    .set_folded(DrawerSection::QuickLaunch, false);
+                // `add` answers the index it appended at; `update` keeps the list's size and the
+                // card's index. Either way the answer is the row this write owns.
+                let total = rows.len() + usize::from(created);
+                self.notices.post(
+                    toast::Level::Success,
+                    format!("quick launch saved ({total} total)"),
+                );
+                Some((at, entry))
+            }
+            Err(e) => {
+                self.toast_error("quick launch", e);
+                None
+            }
+        }
+    }
+
+    /// Run the program the Quick Launch row at `at` names (`docs/quick-launch-plan.md` §4) — the
+    /// row click's answer, the launch sibling of [`Self::run_launch`]'s selection verb.
+    ///
+    /// The path is taken **exactly as stored**: no PATH lookup, no home expansion, no silent
+    /// resolution. A relative entry is a config the user (or a hand-edit) wrote wrong, and the
+    /// only honest answer is the refusal that names it — guessing a directory here would run a
+    /// different program than the one the row shows.
+    ///
+    /// The launch is `Session::launch(_, false)` — detached, `cwd` = the program's parent. A
+    /// path the launcher refused *before spawning* gets one more chance through
+    /// `Session::open_paths`, the desktop opener: [`launch::classify`](zenman_core::ops::launch::classify)
+    /// is one `stat` plus one magic read and refuses, correctly for its own question, both a
+    /// `.desktop` file and a program without the exec bit — and those are exactly the two shapes
+    /// the desktop *does* know how to start. A directory is refused the same way, and the opener
+    /// answers it with `navigated`: the row then shows its folder, the way `run_open` acts on a
+    /// directory in a selection. A refusal the fallback does not take is toasted with the
+    /// launcher's own [`CoreError::detail`] (the phrasing `run_launch` uses for the same reason:
+    /// the typed error is the only thing that says *why*).
+    pub fn run_quick_launch(&mut self, at: usize) {
+        let rows = self.session.quick_launch();
+        // An index the drawer did not just draw is a caller bug, not user input — said, not
+        // panicked on, because a stale frame must not take the shell down.
+        let Some(entry) = rows.get(at) else {
+            self.notices
+                .post(toast::Level::Error, format!("quick launch: no row #{at}"));
+            return;
+        };
+        let path = entry.path.clone();
+        // Built the way every drawer path is built (`SidePanelCommand::folder`): `AbsPath::from_path`
+        // parses *and* refuses, and its refusal is exactly "not an absolute path".
+        let Ok(abs) = AbsPath::from_path(&path) else {
+            self.notices.post(
+                toast::Level::Error,
+                format!("quick launch: {path} is not an absolute path"),
+            );
+            return;
+        };
+        match self.session.launch(&[abs], false) {
+            Ok(report) => {
+                // Success is silent, like `run_launch`'s. A failed path falls back **only when the
+                // launcher refused it before spawning anything** — `CoreError::Unsupported`, the
+                // answer `build` gives for a `classify` `NotRunnable` (directory, `.desktop`, no
+                // exec bit). A failure of a request that *ran* must never reach the opener: on a
+                // host without `setsid` the request is the program itself and `exec_program` waits
+                // for it (`platform::linux` only nulls the pipes, not the wait), so a program that
+                // exited non-zero *after running* lands here as `Shell`, and handing the same path
+                // to `open_paths` would start a second instance of it.
+                for (path, e) in &report.failed {
+                    if !matches!(**e, CoreError::Unsupported { .. }) {
+                        self.notices.post(
+                            toast::Level::Error,
+                            format!("quick launch {}: {}", path.as_path().display(), e.detail()),
+                        );
+                        continue;
+                    }
+                    let opened = self.session.open_paths(std::slice::from_ref(path));
+                    match opened {
+                        // The opener's own routing: a directory is *reported*, never opened —
+                        // `run_open` navigates the asking pane for it (`ops::open`'s contract:
+                        // only the caller knows which pane asked), and a Quick Launch row is
+                        // asked by the active one. Until this arm existed the row simply did
+                        // nothing at all.
+                        Ok(opened) => {
+                            if let Some(dir) = opened.navigated.first() {
+                                let slot = self.model.active_pane;
+                                self.navigate_shown(slot, FsPath::from_abs(dir.clone()));
+                            }
+                            if !opened.failed.is_empty() {
+                                // Both verbs refused: the launcher's `detail` is the truer words.
+                                self.notices.post(
+                                    toast::Level::Error,
+                                    format!(
+                                        "quick launch {}: {}",
+                                        path.as_path().display(),
+                                        e.detail()
+                                    ),
+                                );
+                            }
+                        }
+                        // The whole batch refused — the row really did not start.
+                        Err(_) => self.notices.post(
+                            toast::Level::Error,
+                            format!("quick launch {}: {}", path.as_path().display(), e.detail()),
+                        ),
+                    }
+                }
+            }
+            Err(e) => self.toast_error("quick launch", e),
         }
     }
 
@@ -1400,64 +1632,129 @@ impl ZenApp {
         if self.file_picker.is_none() && self.pending_pick.is_none() {
             self.pick_owner = None;
         }
-        if !matches!(self.pick_owner, Some(PickOwner::ActionIcon)) {
+        let Some(owner) = self.pick_owner else {
             return;
-        }
+        };
         let Some(picked) = self.take_pending_pick() else {
             return;
         };
         self.pick_owner = None;
-        if !matches!(self.dialogs.active(), Some(Dialog::ActionEditor(_))) {
+        // The card the answer belongs to has to be there to receive it — decided **before** the
+        // engine is asked for a copy, so a pick whose card closed mid-flight copies nothing.
+        if !self.pick_card_is_open(owner) {
             return;
         }
-        if self.install_picked_icon(&picked) {
+        let delivered = match owner {
+            // Both icon owners take the same verb — copy, remember, keep the stored name — and
+            // differ only in whose draft the name lands in.
+            PickOwner::ActionIcon | PickOwner::QuickLaunchIcon => self
+                .install_picked_icon(&picked, owner)
+                .is_some_and(|name| self.write_picked_icon(owner, &name)),
+            // The path owner copies nothing: the config field is a plain path string, so the pick
+            // is the answer (`docs/quick-launch-plan.md` §6).
+            PickOwner::QuickLaunchPath => self.write_picked_path(&picked),
+        };
+        if delivered {
             // The card was drawn **before** the answer existed this frame, so its preview is one
             // frame stale; without this it waits for the next event to show the new glyph.
             ctx.request_repaint();
         }
     }
 
-    /// The Icon `Browse…` answer: hand the picked file to the engine's icon store, put its bytes in
-    /// the paint cache under the name the store returned, and write that name into the open editor's
-    /// `draft.icon`. `true` when the draft moved.
+    /// Is the card `owner` asked for still the one on screen? The two icon owners want their own
+    /// card in particular: a name written into the wrong draft is a defect no test would catch,
+    /// and a copy made for a card that closed is IO for nobody.
+    fn pick_card_is_open(&self, owner: PickOwner) -> bool {
+        match owner {
+            PickOwner::ActionIcon => matches!(self.dialogs.active(), Some(Dialog::ActionEditor(_))),
+            PickOwner::QuickLaunchPath | PickOwner::QuickLaunchIcon => {
+                matches!(self.dialogs.active(), Some(Dialog::QuickLaunchEditor(_)))
+            }
+        }
+    }
+
+    /// The Icon `Browse…` answer: hand the picked file to the engine's icon store and put its bytes
+    /// in the paint cache, answering with the **stored name** the engine returned — which each
+    /// owner then writes where it belongs ([`Self::write_picked_icon`]). `None` when the store
+    /// refused, which is already a toast in the owner's own words.
     ///
     /// This is **not a save** — the user still presses Save, and the pick only makes the preview (and
-    /// so the menu, after a save) draw the glyph. A refusal is a toast in the action editor's own
-    /// words, and the draft keeps what it had. None of it lifts the card out of [`Dialogs`], which
-    /// is the one thing the placement exists to avoid (`dialogs::mod`'s `put` is a silent no-op
-    /// while a card is up).
-    fn install_picked_icon(&mut self, picked: &crate::dialogs::file_picker::Picked) -> bool {
+    /// so the menu, or the drawer, after a save) draw the glyph. None of it lifts the card out of
+    /// [`Dialogs`], which is the one thing the placement exists to avoid (`dialogs::mod`'s `put` is
+    /// a silent no-op while a card is up).
+    fn install_picked_icon(
+        &mut self,
+        picked: &crate::dialogs::file_picker::Picked,
+        owner: PickOwner,
+    ) -> Option<String> {
+        let label = owner.label();
         let Some(host) = Self::picked_host_path(picked) else {
             self.notices.post(
                 toast::Level::Error,
                 format!(
-                    "action: {}",
+                    "{label}: {}",
                     CoreError::Unsupported {
                         what: "icon source"
                     }
                     .user_message()
                 ),
             );
-            return false;
+            return None;
         };
         let name = match self.session.install_icon(host.as_path()) {
             Ok(name) => name,
             Err(e) => {
-                self.notices
-                    .post(toast::Level::Error, format!("action: {}", e.user_message()));
-                return false;
+                self.toast_error(label, e);
+                return None;
             }
         };
         match self.session.read_icon(&name) {
             Ok(bytes) => crate::icons::remember(&name, bytes),
             // Copied but unreadable is a bug-level surprise, not a user error: say so, and still
             // take the name (the glyph falls back until a later read succeeds).
-            Err(e) => self
-                .notices
-                .post(toast::Level::Error, format!("action: {}", e.user_message())),
+            Err(e) => self.toast_error(label, e),
         }
-        if let Some(Dialog::ActionEditor(editor)) = self.dialogs.active_mut() {
-            editor.draft.icon.clone_from(&name);
+        Some(name)
+    }
+
+    /// Write the stored icon name into the open card's `draft.icon`. `true` when a draft moved.
+    fn write_picked_icon(&mut self, owner: PickOwner, name: &str) -> bool {
+        match self.dialogs.active_mut() {
+            Some(Dialog::ActionEditor(editor)) if owner == PickOwner::ActionIcon => {
+                editor.draft.icon = name.to_string();
+                true
+            }
+            Some(Dialog::QuickLaunchEditor(card)) if owner == PickOwner::QuickLaunchIcon => {
+                card.draft.icon = name.to_string();
+                true
+            }
+            // The card went away between the guard and the write — the answer is dropped, and the
+            // copy the engine already made costs a stored file and no draft.
+            _ => false,
+        }
+    }
+
+    /// The Path `Browse…` answer: the picked file's own path, as the string the config keeps (like
+    /// [`Bookmark::path`](zenman_core::store::config::Bookmark::path)), in the open card's
+    /// `draft.path`. `true` when the draft moved; an archive member is refused, the same answer the
+    /// icon owners get, because a member has no path to run from.
+    fn write_picked_path(&mut self, picked: &crate::dialogs::file_picker::Picked) -> bool {
+        let Some(host) = Self::picked_host_path(picked) else {
+            self.notices.post(
+                toast::Level::Error,
+                format!(
+                    "{}: {}",
+                    PickOwner::QuickLaunchPath.label(),
+                    CoreError::Unsupported {
+                        what: "program path"
+                    }
+                    .user_message()
+                ),
+            );
+            return false;
+        };
+        if let Some(Dialog::QuickLaunchEditor(card)) = self.dialogs.active_mut() {
+            card.draft.path = host.as_path().display().to_string();
             return true;
         }
         false
@@ -1532,7 +1829,7 @@ impl ZenApp {
                 self.remove_favourite_path(&path);
             }
             // The star's own lit state comes from the snapshot, so it is re-read **here and only
-            // here** — a change, not a frame (the pattern `prime_action_icons` sets).
+            // here** — a change, not a frame (the pattern `prime_user_icons` sets).
             picker
                 .body_mut()
                 .set_places(self.session.places().favourites);
@@ -1587,6 +1884,7 @@ impl ZenApp {
             left_drawer: self.model.left_drawer.mode,
             right_drawer: self.model.right_drawer.mode,
             log_panel: self.model.log_panel.mode,
+            left_sections: self.model.left_sections,
             dock: dock::snapshot(&self.dock).ok().map(|v| v.to_string()),
         }
     }
@@ -1677,6 +1975,9 @@ impl ZenApp {
         if let Some(Dialog::ActionEditor(editor)) = self.dialogs.active_mut() {
             editor.set_keys_muted(self.file_picker.is_some());
         }
+        if let Some(Dialog::QuickLaunchEditor(card)) = self.dialogs.active_mut() {
+            card.set_keys_muted(self.file_picker.is_some());
+        }
         // **Last**, above the menu: a modal is the only thing on screen that may answer a key, and
         // `handle_keys` has already stood down for it. Its answers run here, after the draw, exactly
         // like the pane commands — a dialog never touches the engine itself.
@@ -1700,6 +2001,9 @@ impl ZenApp {
         // …and the action editor's Save / Test run / Move / Delete, which must not cost the user the
         // card they are typing in.
         crate::dialogs::action_editor::drain(self, ui.ctx());
+        // …and the Quick Launch card's Save and the two `Browse…` picks, by the same rule: the row
+        // index the engine mints has to come back to the card that asked for it.
+        crate::dialogs::quick_launch_editor::drain(self, ui.ctx());
         // The drag ghost, on the foreground layer, paint-only: it must never claim a click from the row
         // under the pointer (`drag_drop::paint_ghost`).
         if let Some(payload) = self.drag.clone()
@@ -3253,6 +3557,10 @@ impl ZenApp {
             // Batch rename and the action editor ran above; a *cancelled* workspace delete is the
             // only thing that reaches this match from 14b, and it changes nothing.
             DialogKind::BatchRename { .. } | DialogKind::ActionEditor { .. } => {}
+            // The Quick Launch card does its own closing, and its only answer is that dismissal:
+            // Save and both picks are requests `quick_launch_editor::drain` answers while the card
+            // stays up, so there is nothing here to run.
+            DialogKind::QuickLaunch { .. } => {}
             // The workspace popup's two prompts. A cancelled one is a no-op; an empty name never
             // reaches here (`Validation::None`), and an illegal one is core's to refuse.
             DialogKind::NewWorkspace => {

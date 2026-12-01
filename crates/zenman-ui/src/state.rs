@@ -1632,6 +1632,107 @@ impl SidebarMode {
     }
 }
 
+/// The left drawer's sections, in the order they are drawn
+/// ([`crate::panels::side_panel::show_left`]).
+///
+/// An enum and not a `&'static str` because the drawer's fold has to be *addressed*: a header click
+/// reports which section it was, and the shell must be able to answer for one section without
+/// guessing at its name. `QuickLaunch` is here before its rows are: the header exists now, and a
+/// section that can be folded has to be nameable whether or not it has anything to fold away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawerSection {
+    /// Go's fixed places list (`sidebar.js:9-15`).
+    Places,
+    /// The port-only quick-launch rows, between Places and Bookmarks
+    /// (`docs/quick-launch-plan.md` §1).
+    QuickLaunch,
+    /// This port's favourites (Go's "bookmarks").
+    Bookmarks,
+    /// The mount table (`api/places.go:236-291`).
+    Drives,
+}
+
+impl DrawerSection {
+    /// Every section, in the order the drawer draws them.
+    pub const ALL: [Self; 4] = [
+        Self::Places,
+        Self::QuickLaunch,
+        Self::Bookmarks,
+        Self::Drives,
+    ];
+
+    /// The section's name as it is written — the drawer uppercases it for the header, and the
+    /// accessibility label is that uppercase form, which is what the tests resolve a section by.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Places => "Places",
+            Self::QuickLaunch => "Quick Launch",
+            Self::Bookmarks => "Bookmarks",
+            Self::Drives => "Mounted Drives",
+        }
+    }
+}
+
+impl std::fmt::Display for DrawerSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.title())
+    }
+}
+
+/// Which of the left drawer's sections are folded away.
+///
+/// **Shell view state, not engine state**: the fold answers "how much of this panel does the user
+/// want to see", the same question [`SidebarMode`] answers about the panel itself, so it lives with
+/// the drawer modes in `persist.rs` / `config.toml` — never in `config.json`, which is the Go-parity
+/// contract `zenman-core` writes and must not grow a craft-settings dependency for
+/// (`docs/quick-launch-plan.md` §2).
+///
+/// `true` = collapsed, and nobody is collapsed by default: a drawer the user has never folded must
+/// look exactly as it did before folding existed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SectionFold {
+    /// The Places section.
+    pub places: bool,
+    /// The Quick Launch section.
+    pub quick_launch: bool,
+    /// The Bookmarks section.
+    pub bookmarks: bool,
+    /// The Mounted Drives section.
+    pub drives: bool,
+}
+
+impl SectionFold {
+    /// `true` when the section's rows are folded away and only its header is drawn.
+    #[must_use]
+    pub fn is_folded(self, section: DrawerSection) -> bool {
+        match section {
+            DrawerSection::Places => self.places,
+            DrawerSection::QuickLaunch => self.quick_launch,
+            DrawerSection::Bookmarks => self.bookmarks,
+            DrawerSection::Drives => self.drives,
+        }
+    }
+
+    /// The header click: folded becomes expanded and the other way round.
+    pub fn toggle(&mut self, section: DrawerSection) {
+        let on = !self.is_folded(section);
+        self.set_folded(section, on);
+    }
+
+    /// The direct answer: this section is, or is not, folded. [`Self::toggle`] is the header's verb;
+    /// this is the one for a caller that already knows the state it wants (and what `toggle` writes).
+    pub fn set_folded(&mut self, section: DrawerSection, on: bool) {
+        match section {
+            DrawerSection::Places => self.places = on,
+            DrawerSection::QuickLaunch => self.quick_launch = on,
+            DrawerSection::Bookmarks => self.bookmarks = on,
+            DrawerSection::Drives => self.drives = on,
+        }
+    }
+}
+
 /// An off-canvas sidebar (the Go app's two drawers): its place in the frame's cycle, and nothing else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawerState {
@@ -1674,6 +1775,9 @@ pub struct AppModel {
     pub right_drawer: DrawerState,
     /// Action-log slide-in (`panels/action_log.rs`), on the same three states as the drawers.
     pub log_panel: DrawerState,
+    /// Which of the left drawer's sections are folded away (`panels::side_panel` draws a folded
+    /// section as its header alone). View state like the drawer modes, and persisted with them.
+    pub left_sections: SectionFold,
     /// The tabs a [`DirChanged`](zenman_core::events::EngineEvent::DirChanged) invalidated and that
     /// have not been re-listed yet (see [`AppModel::mark_stale`]). A *set* — that is what coalesces
     /// ten events of one paste into one reload per tab.
@@ -1693,6 +1797,7 @@ impl Default for AppModel {
             left_drawer: DrawerState::default(),
             right_drawer: DrawerState::default(),
             log_panel: DrawerState::default(),
+            left_sections: SectionFold::default(),
             stale: BTreeSet::new(),
             next_tab: 1,
             next_group: 1,

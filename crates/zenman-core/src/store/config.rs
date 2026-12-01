@@ -462,6 +462,29 @@ pub struct Bookmark {
     pub added_at: Option<i64>,
 }
 
+/// One Quick Launch row: a name, the program to run, and an optional stored user-icon name.
+///
+/// There is no Go shape to depart from: Quick Launch is a port-only section (plan
+/// `docs/quick-launch-plan.md` §1), so the key is camelCase like every other port key
+/// (`zoomPercent`, `autoHide`, `migratedAt`) and the migration's Go-key walk never sees it.
+/// Unlike [`Bookmark`], a row *runs* rather than navigates, which is why `path` is a plain program
+/// path (a `.desktop` file counts) and is never normalised through `services::places::normalize`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuickLaunch {
+    /// Menu label; [`ZenConfig::validate`] refuses an empty one because the drawer would draw a
+    /// row with nothing on it.
+    pub name: String,
+    /// Absolute path to the program (a `.desktop` file counts); empty is refused for the same
+    /// reason — there would be nothing to run.
+    pub path: String,
+    /// Stored user-icon name, extension included — the value [`Session::install_icon`] returns;
+    /// `""` means "no user icon": the drawer draws the default glyph.
+    ///
+    /// [`Session::install_icon`]: crate::session::Session::install_icon
+    pub icon: String,
+}
+
 /// A user-defined action (Go's `custom_actions`). Snake_case on purpose — see the module docs and
 /// `tests/golden/actions.json`; this struct is the *same bytes* the Go app wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,6 +619,8 @@ pub struct ZenConfig {
     pub schema_version: ConfigVersion,
     /// Sidebar bookmarks.
     pub bookmarks: Vec<Bookmark>,
+    /// Quick Launch rows, in the order they were added (port-only key; see [`QuickLaunch`]).
+    pub quick_launch: Vec<QuickLaunch>,
     /// Named workspaces. `BTreeMap` (plan §5.4) so a saved file is byte-stable and the workspace list
     /// is alphabetised without the UI sorting it.
     pub workspaces: BTreeMap<String, Workspace>,
@@ -654,6 +679,7 @@ impl Default for ZenConfig {
         Self {
             schema_version: CURRENT_CONFIG_VERSION,
             bookmarks: Vec::new(),
+            quick_launch: Vec::new(),
             workspaces: BTreeMap::new(),
             custom_actions: Vec::new(),
             indexer: IndexerSettings::default(),
@@ -732,8 +758,8 @@ impl ZenConfig {
     ///
     /// # Errors
     /// [`CoreError::Config`] for a bad schema version, a non-finite or absurd column width, a page size
-    /// above [`MAX_PAGE_SIZE`]; [`CoreError::CapacityExceeded`] for any `limits.*` override outside its
-    /// compiled ceiling.
+    /// above [`MAX_PAGE_SIZE`], a Quick Launch row whose name or path is empty or blank;
+    /// [`CoreError::CapacityExceeded`] for any `limits.*` override outside its compiled ceiling.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != CURRENT_CONFIG_VERSION {
             return Err(CoreError::Config {
@@ -753,6 +779,20 @@ impl ZenConfig {
             if !value.is_finite() || value <= 0.0 || value > 100_000.0 {
                 return Err(CoreError::Config {
                     msg: format!("{name} must be a finite width in 0.0..=100000.0, got {value}"),
+                });
+            }
+        }
+        for (at, row) in self.quick_launch.iter().enumerate() {
+            // *Blank*, not merely *empty*: a hand-edited `config.json` never passes the card that
+            // trims, and a row called `   ` draws no text a screen reader could name while its
+            // path still runs a program on click. The engine is the last door for a file typed by
+            // hand, so the last door tests what the drawer will actually see.
+            if row.name.trim().is_empty() || row.path.trim().is_empty() {
+                return Err(CoreError::Config {
+                    msg: format!(
+                        "quickLaunch[{at}] needs a name and a path that are not blank \
+                         (a row we can neither draw nor run)"
+                    ),
                 });
             }
         }
@@ -1112,6 +1152,7 @@ mod tests {
         for key in [
             "schemaVersion",
             "bookmarks",
+            "quickLaunch",
             "workspaces",
             "columnWidths",
             "deleteStrategy",
@@ -1150,6 +1191,87 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["config.json".to_string()]);
         std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn quick_launch_rows_survive_save_and_reload() {
+        // The port-only half of the file: rows go through the same atomic `save` as the bookmarks
+        // and come back byte-for-byte, which is what the drawer's per-frame `Session::places()`
+        // clone reads out of.
+        let dir = tmp_dir("quick-launch");
+        let path = dir.join("config.json");
+        let mut cfg = ZenConfig::default();
+        cfg.quick_launch.push(QuickLaunch {
+            name: "Terminal".into(),
+            path: "/usr/bin/xterm".into(),
+            icon: "terminal.svg".into(),
+        });
+        cfg.quick_launch.push(QuickLaunch {
+            name: "Files".into(),
+            path: "/usr/share/applications/nautilus.desktop".into(),
+            icon: String::new(),
+        });
+        cfg.save(&path).expect("saved");
+        assert_eq!(ZenConfig::load(&path).expect("loads"), cfg);
+        let json = serde_json::to_value(&cfg).expect("value");
+        assert!(json.get("quickLaunch").is_some(), "camelCase: {json}");
+        assert!(json["quickLaunch"][0].get("icon").is_some());
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn a_config_written_before_quick_launch_loads_with_an_empty_list() {
+        // `default` on the container: a file from before the key existed is not a migration event,
+        // it is the same "a field added in version 2 cannot break a version-1 file" promise the
+        // module docs make.
+        let dir = tmp_dir("quick-launch-legacy");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"schemaVersion":1,"bookmarks":[]}"#).expect("written");
+        let cfg = ZenConfig::load(&path).expect("the older file still reads");
+        assert!(cfg.quick_launch.is_empty(), "no key, no rows");
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn validate_refuses_a_quick_launch_row_without_a_name_or_path() {
+        let row = |name: &str, path: &str| QuickLaunch {
+            name: name.into(),
+            path: path.into(),
+            icon: String::new(),
+        };
+        let mut nameless = ZenConfig::default();
+        nameless.quick_launch.push(row("", "/usr/bin/true"));
+        assert!(
+            matches!(nameless.validate(), Err(CoreError::Config { .. })),
+            "an empty name is a row the drawer cannot draw"
+        );
+        let mut pathless = ZenConfig::default();
+        pathless.quick_launch.push(row("true", ""));
+        assert!(
+            matches!(pathless.validate(), Err(CoreError::Config { .. })),
+            "an empty path is a row that cannot be run"
+        );
+        let mut both = ZenConfig::default();
+        both.quick_launch.push(row("", ""));
+        assert!(both.validate().is_err(), "and either half alone is enough");
+        // The blank case a hand-edited `config.json` can carry past the card: spaces are not
+        // *empty* to `is_empty()` but are empty to the drawer that must draw the name and to
+        // the launcher that must run the path, so `validate` trims before it asks.
+        let mut blank_name = ZenConfig::default();
+        blank_name.quick_launch.push(row("   ", "/usr/bin/true"));
+        assert!(
+            matches!(blank_name.validate(), Err(CoreError::Config { .. })),
+            "a name of spaces is a row the drawer cannot draw either"
+        );
+        let mut blank_path = ZenConfig::default();
+        blank_path.quick_launch.push(row("true", " \t "));
+        assert!(
+            matches!(blank_path.validate(), Err(CoreError::Config { .. })),
+            "and a path of spaces runs nothing"
+        );
+        let mut good = ZenConfig::default();
+        good.quick_launch.push(row("true", "/usr/bin/true"));
+        good.validate().expect("a complete row is valid");
     }
 
     #[test]

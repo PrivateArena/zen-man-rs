@@ -18,7 +18,7 @@ use egui::{Color32, Image, ImageSource, Rect, Ui, Vec2, load::Bytes};
 
 use zenman_core::entry::FileEntry;
 use zenman_core::services::actions::{Role, roles};
-use zenman_core::store::config::CustomAction;
+use zenman_core::store::config::{CustomAction, QuickLaunch};
 
 /// Every shipped icon, name → bytes. The names are the plan row's registry; a test asserts every
 /// name used anywhere in code exists in the set (`set().contains`).
@@ -369,6 +369,22 @@ pub fn glyph_for_action(action: &CustomAction) -> Glyph {
     Glyph::Builtin(icon_for_action(action))
 }
 
+/// [`glyph_for_action`]'s sibling for a Quick Launch row: the user's stored icon when its bytes are
+/// in the cache, and the terminal otherwise.
+///
+/// The fallback is fixed rather than read from the row, the way an action's is: a Quick Launch entry
+/// is a program to run, so there is no context to infer a kind from — `docs/quick-launch-plan.md` §3
+/// draws every row without a stored glyph as a terminal, and the editor's live preview calls this
+/// same helper so what it shows is what the drawer will show.
+#[must_use]
+pub fn glyph_for_quick_launch(entry: &QuickLaunch) -> Glyph {
+    let wanted = entry.icon.trim();
+    if is_user_icon(wanted) {
+        return Glyph::User(wanted.to_owned());
+    }
+    Glyph::Builtin("terminal")
+}
+
 /// Paint a [`Glyph`] centred in `rect` — [`paint`]'s contract for the whole icon world, built-in
 /// and user alike: **paint-only**, interaction belongs to the caller's own `ui.interact`/button.
 /// A [`Glyph::User`] whose bytes are not (or no longer) cached paints the `"file"` stand-in,
@@ -453,6 +469,12 @@ pub const KNOWN_ICONS: &[&str] = &[
     "video",
     "workspace",
 ];
+
+/// The image files an `Icon` `Browse…` will take — the formats
+/// [`zenman_core::services::icons::install`] sniffs, spelled once because both cards that offer a
+/// stored icon (the action editor and the Quick Launch editor) open the shell's picker with it, and
+/// the snapshot scene that draws one of those cards names it too.
+pub const ICON_EXTS: &[&str] = &["svg", "png"];
 
 /// The names the custom-action editor offers as an icon picker.
 ///

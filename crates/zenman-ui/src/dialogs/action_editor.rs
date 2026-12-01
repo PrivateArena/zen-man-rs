@@ -101,10 +101,6 @@ const ICON_INSET: f32 = 10.0;
 /// The picker's popup width and the side of one glyph's cell inside it.
 const PICKER_W: f32 = 310.0;
 const PICKER_CELL: f32 = 28.0;
-/// The image files the Icon popup's `Browse…` will take — the formats
-/// [`zenman_core::services::icons::install`] sniffs, spelled once because the target `drain` opens
-/// the picker with and the snapshot scene that draws that card both name them.
-pub const ICON_EXTS: &[&str] = &["svg", "png"];
 /// A context toggle's width, and the room the two pattern buttons keep at the field's right.
 const TOGGLE_W: f32 = 116.0;
 const PATTERN_BUTTONS: f32 = 190.0;
@@ -140,7 +136,7 @@ pub enum ActionRequest {
     /// Remove it. The card closes afterwards: there is nothing left to edit.
     Delete(String),
     /// The Icon popup's `Browse…`: ask the shell to open the file picker over an SVG/PNG
-    /// ([`ICON_EXTS`]). The answer does **not** come back through this request — the pick is opened
+    /// ([`crate::icons::ICON_EXTS`]). The answer does **not** come back through this request — the pick is opened
     /// for [`PickOwner::ActionIcon`](crate::app::PickOwner), and the shell copies the file into the
     /// engine's icon store and writes the stored name into the open draft itself
     /// (`ZenApp::deliver_picks`). Asking for the pick is the only thing this does: the draft is
@@ -1670,7 +1666,9 @@ pub fn drain(app: &mut ZenApp, ctx: &egui::Context) {
                 // pane behind the card, which is where a user's own images most likely are.
                 app.open_file_picker(
                     Some(crate::app::PickOwner::ActionIcon),
-                    crate::widgets::file_browser::PickerTarget::Files { exts: ICON_EXTS },
+                    crate::widgets::file_browser::PickerTarget::Files {
+                        exts: icons::ICON_EXTS,
+                    },
                     None,
                 );
                 acted = true;

@@ -18,7 +18,7 @@ use zenman_core::store::config::{LayoutMode, ThemeMode};
 
 use crate::app::ZenApp;
 use crate::dock::{self, ApplyReport, Dock};
-use crate::state::SidebarMode;
+use crate::state::{SectionFold, SidebarMode};
 
 /// The shell state [`Persisted::autosave`] mirrors into the store each frame (assembled by the
 /// app, which is why it is a value and not a borrow of `ZenApp`).
@@ -34,6 +34,8 @@ pub struct ShellSnapshot {
     pub right_drawer: SidebarMode,
     /// Action-log panel's mode.
     pub log_panel: SidebarMode,
+    /// Which of the left drawer's sections are folded away.
+    pub left_sections: SectionFold,
     /// The serialised dock, when it can be serialised.
     pub dock: Option<String>,
 }
@@ -67,6 +69,12 @@ pub struct ShellSettings {
     /// Action-log slide-in's mode.
     #[serde(deserialize_with = "mode_or_legacy_bool")]
     pub log_panel: SidebarMode,
+    /// Which of the left drawer's sections are folded away. The container's `#[serde(default)]` is
+    /// what reads a file written before the field existed: a missing `left_sections` key is
+    /// [`SectionFold::default()`], which folds nothing. (The block's own keys are camelCase —
+    /// `quickLaunch` — because [`SectionFold`] carries `rename_all = "camelCase"`; the file's top
+    /// level stays snake_case, the way the drawer modes above it are spelled.)
+    pub left_sections: SectionFold,
     /// The serialised `Workspace<DockId>` (divider positions included) as **JSON text**, or `None`
     /// for "default". Text, not `Value`: the settings file is TOML (`craft-settings`), and TOML
     /// cannot carry a `serde_json::Value` — a measured fork-integration fact, recorded in §9.2.
@@ -175,6 +183,7 @@ impl Persisted {
         app.model.left_drawer.mode = saved.left_drawer;
         app.model.right_drawer.mode = saved.right_drawer;
         app.model.log_panel.mode = saved.log_panel;
+        app.model.left_sections = saved.left_sections;
         let default = dock::default_workspace(saved.layout);
         match &saved.dock {
             None => {
@@ -208,7 +217,8 @@ impl Persisted {
     /// borrow that would need does not exist — the caller assembles what changed.
     ///
     /// **Guarded by a cached snapshot.** The guard compares the whole [`ShellSnapshot`] — layout,
-    /// theme, the three drawer modes, and the serialised dock text — against the last one applied.
+    /// theme, the three drawer modes, the drawer's fold, and the serialised dock text — against the
+    /// last one applied.
     /// When it is unchanged, `update_at` is skipped entirely: without the guard every frame cloned
     /// the full `ShellSettings` (the dock JSON *and* up to [`RECENT_CAP`] recents strings on each
     /// list) inside `update_at` and equality-walked the result, for nothing. The debounced
@@ -223,6 +233,7 @@ impl Persisted {
                 s.left_drawer = shell.left_drawer;
                 s.right_drawer = shell.right_drawer;
                 s.log_panel = shell.log_panel;
+                s.left_sections = shell.left_sections;
                 if let Some(text) = &shell.dock {
                     s.dock = Some(text.clone());
                 }
@@ -331,7 +342,14 @@ mod tests {
             "the store resolved the folder we named"
         );
         let session = crate::app::tests::memory_session();
-        let app = ZenApp::new(session, Vec::new());
+        let mut app = ZenApp::new(session, Vec::new());
+        // Fold one section before the snapshot, so this test also owns what no JSON encoding can
+        // prove: the fold must survive the **TOML** craft-settings actually writes — the key at
+        // the file's top level is snake_case `left_sections` while the block's own key is
+        // camelCase `quickLaunch`, because `ShellSettings` inherits the file's naming and
+        // `SectionFold` carries its own `rename_all`. A serde_json round trip (the integration
+        // test in `tests/side_panel.rs`) never shows that pair meeting in one document.
+        app.model.left_sections.quick_launch = true;
         let now = Instant::now();
         let snap = app.snapshot();
         let wrote_early = persisted.autosave(&snap, now);
@@ -344,6 +362,22 @@ mod tests {
         assert!(
             text.contains("schema_version"),
             "the file is a settings file: {text}"
+        );
+        assert!(
+            text.contains("left_sections") && text.contains("quickLaunch"),
+            "the folded Quick Launch section is in the file under both of its names — the \
+             snake_case block and the camelCase key inside it: {text}"
+        );
+
+        // …and a store re-opened from that file hands the fold back to the model the drawer
+        // reads: the mixed naming round-trips through the real format, not just in memory.
+        let (reopened, _report) = open(Location::Dir(dir.join("autosave")));
+        let session = crate::app::tests::memory_session();
+        let mut next = ZenApp::new(session, Vec::new());
+        reopened.restore(&mut next, &|_| true);
+        assert!(
+            next.model.left_sections.quick_launch,
+            "the fold did not come back out of the TOML: {text}"
         );
     }
 

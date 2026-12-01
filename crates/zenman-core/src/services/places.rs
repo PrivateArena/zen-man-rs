@@ -1,11 +1,16 @@
-//! Places, favourites and disks — the data behind the left drawer (plan §5.3 `services/places.rs`,
-//! §5.8 `panels/side_panel.rs`; defects D8/D9 of §9.2 step-15a).
+//! Places, quick launch, favourites and disks — the data behind the left drawer (plan §5.3
+//! `services/places.rs`, §5.8 `panels/side_panel.rs`; defects D8/D9 of §9.2 step-15a;
+//! `docs/quick-launch-plan.md` §1).
 //!
 //! # Where the list comes from (read out of the Go sources, not invented)
 //!
 //! * **Places** — `frontend/js/sidebar.js:9-15`: a *hardcoded* frontend list, `Home (~)`, `Root (/)`,
 //!   `~/Downloads`, `~/Documents`, `~/Desktop`. Go never read `~/.config/user-dirs.dirs`, so there is
 //!   no XDG-user-dirs port to make — that hypothesis is retired here.
+//! * **Quick Launch** — no Go source: a port-only `config.json` `quickLaunch` list
+//!   (`docs/quick-launch-plan.md` §1). The rows *run* a program rather than navigate, so they are
+//!   carried as the stored [`QuickLaunch`] rows, not probed [`Place`] rows — there is nothing to
+//!   probe at build time and the drawer needs the icon name to draw the row.
 //! * **Bookmarks** (this port's *favourites*) — `api/places.go:120-197`: `config.json`
 //!   `bookmarks: ["/path", …]`, POST `{"action":"add"|"remove","path":…}`, deduplicated on add,
 //!   display label = the last path component (`sidebar.js:66`).
@@ -23,7 +28,7 @@ use std::path::Path;
 use crate::error::CoreError;
 use crate::path::AbsPath;
 use crate::platform::Env;
-use crate::store::config::Bookmark;
+use crate::store::config::{Bookmark, QuickLaunch};
 
 /// Go's fixed Places list below `$HOME` (`frontend/js/sidebar.js:12-14`), in Go's order.
 pub const GO_USER_DIRS: [&str; 3] = ["Downloads", "Documents", "Desktop"];
@@ -131,18 +136,28 @@ pub struct Places {
     pub user: Vec<Place>,
     /// The favourites (Go's bookmarks), in the order they were added.
     pub favourites: Vec<Place>,
+    /// The Quick Launch rows, in the order they were added (port-only; see [`QuickLaunch`]).
+    /// Carried verbatim rather than as [`Place`] rows: a row launches a program, it does not
+    /// navigate, and the drawer needs the stored icon name to draw it.
+    pub quick: Vec<QuickLaunch>,
     /// The mounted drives, root filesystem first.
     pub disks: Vec<Disk>,
 }
 
 impl Places {
     /// Fold the platform answers into rows. `home` is `platform::home_dir()`, `favourites` the
-    /// persisted `config.json` bookmarks.
+    /// persisted `config.json` bookmarks, `quick` the persisted `config.json` `quickLaunch` rows.
     #[must_use]
-    pub fn build(env: &dyn Env, home: Option<&Path>, favourites: &[Bookmark]) -> Self {
+    pub fn build(
+        env: &dyn Env,
+        home: Option<&Path>,
+        favourites: &[Bookmark],
+        quick: &[QuickLaunch],
+    ) -> Self {
         Self {
             user: user_places(home),
             favourites: favourite_places(favourites),
+            quick: quick.to_vec(),
             disks: disks(env),
         }
     }
@@ -338,6 +353,34 @@ mod tests {
             rows[0].unavailable.is_some(),
             "with a reason the drawer can print: {:?}",
             rows[0].unavailable
+        );
+    }
+
+    #[test]
+    fn build_folds_quick_launch_rows_through_untouched() {
+        // The drawer launches these rows; probing them here would be a per-frame `stat` of someone
+        // else's binary for a state the row never shows (`docs/quick-launch-plan.md` §1).
+        let env = crate::platform::stub::Unsupported::new();
+        let quick = vec![
+            QuickLaunch {
+                name: "Terminal".into(),
+                path: "/usr/bin/xterm".into(),
+                icon: "terminal.svg".into(),
+            },
+            QuickLaunch {
+                name: "Files".into(),
+                path: "/usr/share/applications/nautilus.desktop".into(),
+                icon: String::new(),
+            },
+        ];
+        let places = Places::build(&env, None, &[], &quick);
+        assert_eq!(
+            places.quick, quick,
+            "the rows arrive as stored, in the order they were added"
+        );
+        assert!(
+            Places::build(&env, None, &[], &[]).quick.is_empty(),
+            "and no rows is the empty section, not a missing one"
         );
     }
 

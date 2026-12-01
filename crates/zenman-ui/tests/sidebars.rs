@@ -11,7 +11,7 @@
 //! * every header carries the same two buttons, so the state is readable and changeable from the bar
 //!   itself and not only from the ribbon a floating bar is busy covering;
 //! * the state, not the reveal, is what the store keeps — including for a file written when the answer
-//!   was a bool.
+//!   was a bool, or before the drawer's sections could be folded at all.
 
 mod common;
 
@@ -22,7 +22,7 @@ use egui_kittest::kittest::Queryable;
 use zenman_ui::app::ZenApp;
 use zenman_ui::persist::ShellSettings;
 use zenman_ui::sidebars::Sidebar;
-use zenman_ui::state::SidebarMode;
+use zenman_ui::state::{SectionFold, SidebarMode};
 
 /// The shell harness every other suite uses: window-sized, dark, accessibility-checked.
 fn harness() -> Harness<'static, ZenApp> {
@@ -76,8 +76,8 @@ fn click(harness: &mut Harness<'static, ZenApp>, label: &str) {
 /// from a docked one, and the one a user asks first.
 fn shown(harness: &Harness<'static, ZenApp>, side: Sidebar) -> bool {
     let label = match side {
-        // The places drawer's one uppercase section title, the actions drawer's `.sidebar-header`,
-        // and the log panel's Go title.
+        // The places drawer's first section title (it has four, and they are all uppercase), the
+        // actions drawer's `.sidebar-header`, and the log panel's Go title.
         Sidebar::Places => "PLACES",
         Sidebar::Actions => "Custom Actions",
         Sidebar::History => "Action History",
@@ -375,11 +375,30 @@ fn the_store_keeps_the_state_a_file_written_before_auto_hide_still_loads() {
     assert_eq!(legacy.left_drawer, SidebarMode::On);
     assert_eq!(legacy.right_drawer, SidebarMode::Off);
     assert_eq!(legacy.log_panel, SidebarMode::On);
+    // The same argument covers the section fold, which arrived later still: no `leftSections` key is
+    // not "fold everything", it is "this file never spoke of folds".
+    assert_eq!(
+        legacy.left_sections,
+        SectionFold::default(),
+        "and such a file opens every drawer section"
+    );
     // The state's own name, and a partial file: everything else falls back to its default.
-    let named: ShellSettings = serde_json::from_str(r#"{"left_drawer": "autoHide"}"#)
-        .expect("the state's name, and nothing else");
+    let named: ShellSettings = serde_json::from_str(
+        r#"{"left_drawer": "autoHide", "left_sections": {"quickLaunch": true}}"#,
+    )
+    .expect("the state's name, and one folded section");
     assert_eq!(named.left_drawer, SidebarMode::AutoHide);
     assert_eq!(named.log_panel, SidebarMode::Off);
+    assert_eq!(
+        named.left_sections,
+        SectionFold {
+            places: false,
+            quick_launch: true,
+            bookmarks: false,
+            drives: false,
+        },
+        "and a fold block naming one section leaves the other three alone"
+    );
     let text = serde_json::to_string(&named).expect("the state writes its own name");
     let again: ShellSettings = serde_json::from_str(&text).expect("the file it writes reads back");
     assert_eq!(again, named, "one round trip is enough");

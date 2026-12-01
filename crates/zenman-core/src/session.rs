@@ -652,14 +652,17 @@ impl Session {
             .clone()
     }
 
-    /// The left drawer's content: places, favourites, mounted drives (plan §5.8 `side_panel.rs`).
+    /// The left drawer's content: places, quick launch, favourites, mounted drives (plan §5.8
+    /// `side_panel.rs`).
     #[must_use]
     pub fn places(&self) -> crate::services::places::Places {
         let home = crate::platform::home_dir();
+        let config = self.config();
         crate::services::places::Places::build(
             &**self.env(),
             home.as_deref(),
-            &self.config().bookmarks,
+            &config.bookmarks,
+            &config.quick_launch,
         )
     }
 
@@ -710,6 +713,89 @@ impl Session {
         let bookmarks = candidate.bookmarks.clone();
         *lock(&self.inner.config) = candidate;
         Ok(bookmarks)
+    }
+
+    /// The Quick Launch rows of the left drawer (port-only `config.json` key `quickLaunch`; no Go
+    /// counterpart, so nothing here cites a Go source — see [`QuickLaunch`]).
+    ///
+    /// [`QuickLaunch`]: crate::store::config::QuickLaunch
+    #[must_use]
+    pub fn quick_launch(&self) -> Vec<crate::store::config::QuickLaunch> {
+        self.config().quick_launch
+    }
+
+    /// Append one Quick Launch row. Like [`Self::add_favourite`] — a row is not deduplicated (two
+    /// rows may run the same program under different names) — but unlike a favourite it has no
+    /// normalisation step: the path is a program, not a place.
+    ///
+    /// Returns the index of the new row, which is what the drawer addresses every later edit by.
+    ///
+    /// # Errors
+    /// [`CoreError::Config`] when the row has an empty name or path ([`ZenConfig::validate`] refuses
+    /// it before anything is written), plus the config write's own failures.
+    pub fn add_quick_launch(
+        &self,
+        entry: crate::store::config::QuickLaunch,
+    ) -> Result<usize, CoreError> {
+        let mut candidate = self.config();
+        candidate.quick_launch.push(entry);
+        let at = candidate.quick_launch.len() - 1;
+        self.write_quick_launch(candidate)?;
+        Ok(at)
+    }
+
+    /// Replace the row at `at` in place — the drawer's `edit` command.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] for an index outside the list (a caller bug, not user input: the
+    /// drawer only ever passes an index it just drew), plus [`Self::add_quick_launch`]'s set.
+    pub fn update_quick_launch(
+        &self,
+        at: usize,
+        entry: crate::store::config::QuickLaunch,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.config();
+        let row = candidate
+            .quick_launch
+            .get_mut(at)
+            .ok_or_else(|| CoreError::NotFound {
+                path: format!("quick launch row {at}"),
+                source_path: None,
+            })?;
+        *row = entry;
+        self.write_quick_launch(candidate)
+    }
+
+    /// Remove the row at `at`, returning it — the drawer's `×`, and the row a "restore" would
+    /// re-insert. An out-of-range index is refused (see [`Self::update_quick_launch`]), so the
+    /// `Ok(None)` arm means "nothing was there to take", which today cannot happen; the option
+    /// keeps the signature honest for a caller that removes speculatively.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] for an index outside the list, plus the config write.
+    pub fn remove_quick_launch(
+        &self,
+        at: usize,
+    ) -> Result<Option<crate::store::config::QuickLaunch>, CoreError> {
+        let mut candidate = self.config();
+        if at >= candidate.quick_launch.len() {
+            return Err(CoreError::NotFound {
+                path: format!("quick launch row {at}"),
+                source_path: None,
+            });
+        }
+        let removed = Some(candidate.quick_launch.remove(at));
+        self.write_quick_launch(candidate)?;
+        Ok(removed)
+    }
+
+    /// The single write path of the three above: validate, save atomically, adopt — the exact shape
+    /// of [`Self::write_bookmarks`] for the port-only `quickLaunch` key.
+    fn write_quick_launch(&self, candidate: ZenConfig) -> Result<(), CoreError> {
+        candidate.validate()?;
+        candidate.save(&self.inner.paths.config)?;
+        *lock(&self.inner.config) = candidate;
+        Ok(())
     }
 
     /// Copy a user-picked icon into [`SessionPaths::icons_dir`] and return the stored name — the
@@ -3031,7 +3117,7 @@ mod tests {
     use crate::path::FsPath;
     use crate::platform::stub::Unsupported;
     use crate::store::config::{
-        DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, ZenConfig,
+        DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, QuickLaunch, ZenConfig,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -3290,6 +3376,133 @@ mod tests {
             .expect("accepted");
         assert_eq!(session.watch_policy(), WatchPolicy::Off, "and back down");
         drop(session);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn quick_launch_rows_round_trip_and_an_out_of_range_row_is_refused() {
+        // Same write path as the favourites' and the zoom's — validate, save, adopt — exercised on
+        // the port-only `quickLaunch` key (`docs/quick-launch-plan.md` §1).
+        let dir = temp_dir("quick-launch");
+        let paths = paths(&dir);
+        let (session, _notes) = Session::open(
+            paths.clone(),
+            ZenConfig::default(),
+            Arc::new(Unsupported::new()),
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+        assert!(
+            session.quick_launch().is_empty(),
+            "a fresh config has no rows"
+        );
+        let terminal = QuickLaunch {
+            name: "Terminal".into(),
+            path: "/usr/bin/xterm".into(),
+            icon: "terminal.svg".into(),
+        };
+        let files = QuickLaunch {
+            name: "Files".into(),
+            path: "/usr/share/applications/nautilus.desktop".into(),
+            icon: String::new(),
+        };
+        assert_eq!(
+            session
+                .add_quick_launch(terminal.clone())
+                .expect("appended"),
+            0,
+            "the first row reports its index"
+        );
+        assert_eq!(
+            session.add_quick_launch(files.clone()).expect("appended"),
+            1,
+            "and so does the second"
+        );
+        assert_eq!(
+            session.quick_launch(),
+            vec![terminal.clone(), files.clone()]
+        );
+        assert_eq!(
+            ZenConfig::load(&paths.config)
+                .expect("the written file parses")
+                .quick_launch,
+            session.quick_launch(),
+            "the settings file carries the rows, not just the mutex"
+        );
+        // `edit` replaces in place, it does not append.
+        let renamed = QuickLaunch {
+            name: "XTerm".into(),
+            ..terminal.clone()
+        };
+        session
+            .update_quick_launch(0, renamed.clone())
+            .expect("row 0 is there");
+        assert_eq!(
+            session.quick_launch(),
+            vec![renamed.clone(), files.clone()],
+            "replaced in place, order kept"
+        );
+        // A row the drawer cannot draw or run is refused before anything is written.
+        let nameless = QuickLaunch {
+            name: String::new(),
+            path: "/usr/bin/true".into(),
+            icon: String::new(),
+        };
+        assert!(
+            matches!(
+                session.add_quick_launch(nameless),
+                Err(CoreError::Config { .. })
+            ),
+            "an empty name is a config error, not a stored row"
+        );
+        assert_eq!(session.quick_launch().len(), 2, "and the list did not grow");
+        // An out-of-range index is a typed refusal (a caller bug) that changes no bytes.
+        let before = fs::read(&paths.config).expect("the file is there");
+        assert!(
+            matches!(
+                session.update_quick_launch(9, files.clone()),
+                Err(CoreError::NotFound { .. })
+            ),
+            "update past the end says which row it looked for"
+        );
+        assert!(
+            matches!(
+                session.remove_quick_launch(9),
+                Err(CoreError::NotFound { .. })
+            ),
+            "and so does remove"
+        );
+        assert_eq!(
+            fs::read(&paths.config).expect("the file is still there"),
+            before,
+            "a refusal changes no bytes"
+        );
+        // `×` returns the row it took out.
+        assert_eq!(
+            session.remove_quick_launch(0).expect("row 0 is there"),
+            Some(renamed),
+            "the removed row comes back for an undo to re-insert"
+        );
+        assert_eq!(session.quick_launch(), vec![files.clone()]);
+        drop(session);
+        let (again, _notes) = Session::open(
+            paths.clone(),
+            ZenConfig::load(&paths.config).expect("reopen reads what was written"),
+            Arc::new(Unsupported::new()),
+            crate::limits::Limits::default(),
+        )
+        .expect("the session reopens on the saved rows");
+        assert_eq!(
+            again.quick_launch(),
+            vec![files.clone()],
+            "the rows survive a restart"
+        );
+        assert_eq!(
+            again.places().quick,
+            vec![files],
+            "and `places()` hands the drawer the same list"
+        );
+        drop(again);
         cleanup(&dir);
     }
 

@@ -40,9 +40,9 @@ use zenman_core::store::config::{
 };
 use zenman_ui::app::ZenApp;
 use zenman_ui::dialogs::Dialog;
-use zenman_ui::dialogs::action_editor::ICON_EXTS;
 use zenman_ui::dialogs::batch_rename::BatchRename;
 use zenman_ui::dialogs::search_manager::ManagerRequest;
+use zenman_ui::icons::ICON_EXTS;
 use zenman_ui::keymap::{Chord, Command};
 use zenman_ui::menus::MenuTarget;
 use zenman_ui::panels::file_pane::PaneCommand;
@@ -153,6 +153,12 @@ enum Scene {
         /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
         tag: &'static str,
     },
+    /// The left drawer with one Quick Launch row, the pointer on it: the hover-revealed `edit`
+    /// glyph and `×` both show (`docs/quick-launch-plan.md` §3's row half).
+    QuickLaunch {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
 }
 
 /// Which drawer [`Scene::Drawer`] opens.
@@ -208,6 +214,7 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("22-action-editor.png", "", "the custom-action editor card, filled over a directory and two files with a token chip hovered — ours alone: Go's editor was a second modal in the page's own HTML, and no reference screenshot shows it"),
     ("23-file-picker.png", "", "the file/folder picker card over the listing it was opened from, aimed at the Icon `Browse…` target — ours alone: Go handed every pick to the browser's native dialog, so no reference frame shows one"),
     ("24-icon-browse.png", "", "the action editor's Icon popup, open: the glyph grid, then `Browse…`, then the row that clears the pick — ours alone: Go's icon field was plain text in the page's own HTML"),
+    ("25-quick-launch.png", "", "the left drawer with one Quick Launch row hovered, so the hover-revealed `edit` glyph and `×` both show — ours alone: Quick Launch is a port-only section with no Go counterpart, and no reference frame shows it (empty Go reference)"),
 ];
 
 /// The `REFERENCE_MAP` row of one baseline: its Go reference (empty when it has none) and the note.
@@ -265,6 +272,7 @@ impl Scene {
             Self::ActionEditor { .. } => "22-action-editor.png",
             Self::FilePicker { .. } => "23-file-picker.png",
             Self::IconBrowse { .. } => "24-icon-browse.png",
+            Self::QuickLaunch { .. } => "25-quick-launch.png",
         }
     }
 
@@ -287,6 +295,7 @@ impl Scene {
             | Self::ActionEditor { tag }
             | Self::FilePicker { tag }
             | Self::IconBrowse { tag }
+            | Self::QuickLaunch { tag }
             | Self::Index { tag, .. } => tag,
         }
     }
@@ -295,7 +304,12 @@ impl Scene {
     /// by one record per run, an index database that would? Then its session directory is wiped first:
     /// the fixture trees persist between runs, and so would the records.
     fn needs_fresh_session(&self) -> bool {
-        matches!(self, Self::ActionLog { .. } | Self::Index { .. })
+        // The Quick Launch scene *writes* a row into `config.json` on every build, so a stale
+        // session directory would seed it twice.
+        matches!(
+            self,
+            Self::ActionLog { .. } | Self::Index { .. } | Self::QuickLaunch { .. }
+        )
     }
 
     /// Build the shell for this scene: a real `Session` over a private temp data directory, the
@@ -393,6 +407,20 @@ impl Scene {
             | Self::Index { tag, .. } => {
                 app.set_layout(panes_for(LayoutMode::Single));
                 app.open_tab(PaneSlot::Left, fixture_path(&common::listing_tree(tag)));
+            }
+            Self::QuickLaunch { tag } => {
+                app.set_layout(panes_for(LayoutMode::Single));
+                app.open_tab(PaneSlot::Left, fixture_path(&common::listing_tree(tag)));
+                // One stored row, seeded through the engine's own writer so the drawer reads it
+                // exactly the way a user's Save would have left it. The session directory is
+                // fresh (`needs_fresh_session`), so one build draws exactly one row.
+                app.session
+                    .add_quick_launch(zenman_core::store::config::QuickLaunch {
+                        name: "Quick Xterm".to_string(),
+                        path: "/usr/bin/xterm".to_string(),
+                        icon: String::new(),
+                    })
+                    .expect("the seed row is valid");
             }
             Self::FilePicker { tag } => {
                 // The picker shows the folder the `Browse…` row opens it on, and that row only ever
@@ -598,6 +626,7 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
         Scene::ActionEditor { .. } => drive_action_editor(&mut harness),
         Scene::FilePicker { tag } => drive_file_picker(&mut harness, tag),
         Scene::IconBrowse { .. } => drive_icon_browse(&mut harness),
+        Scene::QuickLaunch { .. } => drive_quick_launch(&mut harness),
         Scene::Index { running, .. } => drive_index(&mut harness, *running),
     }
 
@@ -864,6 +893,43 @@ fn drive_icon_browse(harness: &mut Harness<'static, ZenApp>) {
     assert_labels(harness, &["Browse…", "none — follow the context"]);
 }
 
+/// `25-quick-launch`: the left drawer with one seeded Quick Launch row, the pointer resting on it
+/// so both hover-revealed glyphs — the `edit` icon and the `×` — are painted (`edit <name>` and
+/// `remove <name>` are then in the tree too, which is what the driver asserts).
+fn drive_quick_launch(harness: &mut Harness<'static, ZenApp>) {
+    settle(harness);
+    dispatch(harness, Command::ToggleLeftDrawer);
+    settle(harness);
+    let width = harness.state().tokens.left_drawer_width;
+    let row = harness
+        .query_all_by_label("Quick Xterm")
+        .map(|node| node.rect())
+        .find(|rect| rect.max.x <= width)
+        .expect("the seeded row is a row of the drawer");
+    let at = row.center();
+    for _ in 0..3 {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(at));
+        harness.run();
+    }
+    settle(harness);
+    assert!(
+        harness.state().model.left_drawer.is_shown(),
+        "the drawer is open for the row to live in"
+    );
+    assert_labels(
+        harness,
+        &[
+            "QUICK LAUNCH",
+            "Quick Xterm",
+            "edit Quick Xterm",
+            "remove Quick Xterm",
+        ],
+    );
+}
+
 /// The frame is not blank *because of the widget tree*: these labels are in it.
 fn assert_labels(harness: &Harness<'static, ZenApp>, labels: &[&str]) {
     for label in labels {
@@ -969,7 +1035,7 @@ fn drive_drawer(harness: &mut Harness<'static, ZenApp>, side: Side) {
     assert_labels(
         harness,
         match side {
-            Side::Left => &["PLACES", "BOOKMARKS", "MOUNTED DRIVES"],
+            Side::Left => &["PLACES", "QUICK LAUNCH", "BOOKMARKS", "MOUNTED DRIVES"],
             // Go's right drawer is headed by its `.sidebar-header h2` (`index.html:427`), not by a
             // section title — the title *is* the panel's name.
             Side::Right => &["Custom Actions"],
@@ -1955,6 +2021,17 @@ fn icon_browse_snapshot_renders_or_skips_with_a_reason() {
     let scene = Scene::IconBrowse { tag: "snap-icon" };
     let Some(image) = render(&scene) else { return };
     assert_covers(&image, 0.2, "the Icon popup and its `Browse…` row");
+}
+
+#[test]
+fn quick_launch_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::QuickLaunch { tag: "snap-quick" };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(
+        &image,
+        0.2,
+        "the left drawer with a hovered Quick Launch row",
+    );
 }
 
 #[test]

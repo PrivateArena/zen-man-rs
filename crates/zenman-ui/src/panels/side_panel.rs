@@ -1,10 +1,15 @@
 //! The side panels (plan §5.8 `panels/side_panel.rs`, §7 row 15; defects D8/D9 of §9.2 step-15a).
 //!
-//! **Left** — Go's `aside.sidebar` (`index.html:19-34`, `frontend/js/sidebar.js`): three sections, in
-//! Go's order — *Places* (Home, Root, Downloads, Documents, Desktop), *Bookmarks* (this port's
-//! **favourites**, with the `+` of `index.html:29` and the hover-revealed `×` of `sidebar.js:78-92`),
-//! and *Mounted Drives*. The rows come from `Session::places` (`services/places.rs`), so the list is
+//! **Left** — Go's `aside.sidebar` (`index.html:19-34`, `frontend/js/sidebar.js`): four sections —
+//! *Places* (Home, Root, Downloads, Documents, Desktop), the port-only *Quick Launch*
+//! (`docs/quick-launch-plan.md`), *Bookmarks* (this port's **favourites**, with the `+` of
+//! `index.html:29` and the hover-revealed `×` of `sidebar.js:78-92`), and *Mounted Drives*, the first
+//! three in Go's order. The rows come from `Session::places` (`services/places.rs`), so the list is
 //! the platform's answer and the persisted config, never a UI-side guess.
+//!
+//! Every section header is also its own fold control (`state::SectionFold`): clicking the line folds
+//! the section to its header alone, which is how the drawer survives a long bookmarks list on a short
+//! screen without the panel itself growing a scrollbar nobody asked for.
 //!
 //! **Right** — Go's `aside.right-sidebar` (`index.html:425-487`): the **Custom Actions** manager.
 //! That is what Go shows there, which is why the disks left this panel: they are Go's *left* drawer
@@ -36,13 +41,15 @@ use zenman_core::metrics::ByteSize;
 use zenman_core::path::FsPath;
 use zenman_core::services::actions::roles;
 use zenman_core::services::places::{Disk, Place, PlaceKind, Places};
-use zenman_core::store::config::{CustomAction, PaneSlot};
+use zenman_core::store::config::{CustomAction, PaneSlot, QuickLaunch};
 
 use crate::app::ZenApp;
+use crate::dialogs::Dialog;
 use crate::icons;
 use crate::panels::file_pane::PaneCommand;
 use crate::panels::nav_bar;
 use crate::sidebars::Sidebar;
+use crate::state::{DrawerSection, SectionFold};
 use crate::theme::Tokens;
 use crate::widgets::{disk_meter, toast};
 
@@ -70,6 +77,26 @@ pub enum SidePanelCommand {
     NewAction,
     /// Edit one custom action (Go's per-row edit).
     EditAction(CustomAction),
+    /// Fold or unfold one section of the left drawer — the section header is the click target, and
+    /// the fold is shell view state (`state::SectionFold`), so the drawer reports the intent and the
+    /// shell owns the answer.
+    ToggleSection(DrawerSection),
+    /// The `+` in the Quick Launch section header: open the card on a **new** row
+    /// (`docs/quick-launch-plan.md` §3).
+    AddQuickLaunch,
+    /// The hover-revealed `edit` glyph on a Quick Launch row: re-open the card seeded with the
+    /// entry, which the row carries because the drawer drew it (`docs/quick-launch-plan.md` §3).
+    EditQuickLaunch {
+        /// The row's position in `config.quick_launch`.
+        at: usize,
+        /// The stored entry, handed over as the card's draft.
+        entry: QuickLaunch,
+    },
+    /// The `×` on a Quick Launch row: drop the row at this index (`docs/quick-launch-plan.md` §3).
+    RemoveQuickLaunch(usize),
+    /// Click on a Quick Launch row: run the program the entry names
+    /// (`docs/quick-launch-plan.md` §4).
+    RunQuickLaunch(usize),
 }
 
 /// One drawer row's content: Go's `.sidebar-item` — an icon, a label, and a right-hand column.
@@ -92,6 +119,13 @@ struct RowSpec {
     muted: bool,
     activate: Option<SidePanelCommand>,
     remove: Option<SidePanelCommand>,
+    /// The hover-revealed `edit` glyph: a row the user can re-open (Quick Launch), `None` for a
+    /// row that only ever navigates or launches.
+    edit: Option<SidePanelCommand>,
+    /// What the `×` says it removes. Bookmarks keep the panel's original `"Remove Bookmark"` by
+    /// leaving this `None`; a Quick Launch row overrides it, because a launcher is not a bookmark
+    /// and a `×` that claims otherwise teaches the user the wrong word for what they clicked.
+    remove_hint: Option<&'static str>,
     /// The path a right-click on this row opens the folder menu for — `Some` for a row that **is** a
     /// folder (place, favourite, mount), `None` for the right drawer's custom-action rows.
     folder: Option<FsPath>,
@@ -109,6 +143,8 @@ impl RowSpec {
             muted: false,
             activate: None,
             remove: None,
+            edit: None,
+            remove_hint: None,
             folder: None,
         }
     }
@@ -121,36 +157,79 @@ impl RowSpec {
     }
 }
 
-/// Draw the left drawer: places, favourites, mounted drives.
+/// Draw the left drawer: places, quick launch, favourites, mounted drives.
 pub fn show_left(app: &mut ZenApp, ui: &mut Ui) {
     let tokens = app.tokens;
     let places = app.session.places();
+    // The fold is read once for the frame: a header click reports [`SidePanelCommand::ToggleSection`],
+    // the shell flips it, and the *next* frame draws the folded section.
+    let fold = app.model.left_sections;
     let mut out: Vec<SidePanelCommand> = Vec::new();
     if let Some(command) = drawer(app, ui, &tokens, Sidebar::Places, "Zen-Man", None, |ui| {
-        section(ui, &tokens, "Places", None, &mut out);
-        for place in &places.user {
-            show_row(ui, &tokens, &place_spec(place), &mut out);
-        }
         section(
             ui,
             &tokens,
-            "Bookmarks",
-            Some(SidePanelCommand::AddCurrent),
+            &fold,
+            DrawerSection::Places,
+            None,
             &mut out,
+            |ui, out| {
+                for place in &places.user {
+                    show_row(ui, &tokens, &place_spec(place), out);
+                }
+            },
         );
-        if places.favourites.is_empty() {
-            empty_note(ui, &tokens, "No bookmarks");
-        }
-        for place in &places.favourites {
-            show_row(ui, &tokens, &favourite_spec(place), &mut out);
-        }
-        section(ui, &tokens, "Mounted Drives", None, &mut out);
-        if places.disks.is_empty() {
-            empty_note(ui, &tokens, "No mounted drives");
-        }
-        for disk in &places.disks {
-            show_row(ui, &tokens, &disk_spec(disk), &mut out);
-        }
+        // The header is drawn whether or not the section has rows: the fold and the `+` live in
+        // it, so an empty Quick Launch is still a section the user can reach and fill.
+        section(
+            ui,
+            &tokens,
+            &fold,
+            DrawerSection::QuickLaunch,
+            Some((SidePanelCommand::AddQuickLaunch, "Add a Quick Launch app")),
+            &mut out,
+            |ui, out| {
+                if places.quick.is_empty() {
+                    empty_note(ui, &tokens, "No quick launch");
+                }
+                for (at, entry) in places.quick.iter().enumerate() {
+                    show_row(ui, &tokens, &quick_spec(entry, at), out);
+                }
+            },
+        );
+        section(
+            ui,
+            &tokens,
+            &fold,
+            DrawerSection::Bookmarks,
+            // Go's `#btn-add-bookmark` (`index.html:29`), whose `title` is this sentence.
+            Some((SidePanelCommand::AddCurrent, "Add Current to Bookmarks")),
+            &mut out,
+            |ui, out| {
+                if places.favourites.is_empty() {
+                    empty_note(ui, &tokens, "No bookmarks");
+                }
+                for place in &places.favourites {
+                    show_row(ui, &tokens, &favourite_spec(place), out);
+                }
+            },
+        );
+        section(
+            ui,
+            &tokens,
+            &fold,
+            DrawerSection::Drives,
+            None,
+            &mut out,
+            |ui, out| {
+                if places.disks.is_empty() {
+                    empty_note(ui, &tokens, "No mounted drives");
+                }
+                for disk in &places.disks {
+                    show_row(ui, &tokens, &disk_spec(disk), out);
+                }
+            },
+        );
     }) {
         out.push(command);
     }
@@ -306,37 +385,135 @@ fn run(app: &mut ZenApp, commands: Vec<SidePanelCommand>) {
     }
 }
 
-/// A section title — Go's `.sidebar-section-title` (uppercase, muted, `+` on the right).
+/// A section — Go's `.sidebar-section-title` (uppercase, muted, `+` on the right) — and the drawer's
+/// fold control in the same line.
+///
+/// The whole header rect is the toggle: the chevron alone is a 12 px target nobody aims at, and a
+/// section title that only half of it answers a click is the mistake this file's rows already avoid
+/// (see [`show_row`]'s one rect, everything painted inside it). `body` is the section's rows, and it
+/// is *called* only while the section is unfolded — a folded section draws its header and nothing
+/// else, which is the rule in one place rather than at every call site.
+///
+/// The header's accessibility node is a button named exactly `title().to_uppercase()`: that string is
+/// how the tests (and a screen reader) address a section, so it survives the fold. The title itself is
+/// *painted*, never `ui.label`ed — a label would put a second node of the same name in the tree, and
+/// `Harness::get_by_label` refuses an ambiguous name.
 fn section(
     ui: &mut Ui,
     tokens: &Tokens,
-    title: &str,
-    add: Option<SidePanelCommand>,
+    fold: &SectionFold,
+    at: DrawerSection,
+    add: Option<(
+        SidePanelCommand,
+        &str, /*the hover text Go's `title` attribute carries*/
+    )>,
     out: &mut Vec<SidePanelCommand>,
+    body: impl FnOnce(&mut Ui, &mut Vec<SidePanelCommand>),
 ) {
+    let folded = fold.is_folded(at);
     ui.add_space(tokens.drawer_section_top);
-    ui.horizontal(|ui| {
-        ui.add_space(tokens.drawer_section_pad_x);
-        ui.label(
-            RichText::new(title.to_uppercase())
-                .color(tokens.text_muted)
-                .size(tokens.font_size - 1.0)
-                .strong(),
-        );
-        if let Some(command) = add {
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                // Go's `#btn-add-bookmark` (`index.html:29`), whose `title` is this sentence.
-                if ui
-                    .button(RichText::new("+").color(tokens.text_muted))
-                    .on_hover_text("Add Current to Bookmarks")
-                    .clicked()
-                {
-                    out.push(command);
-                }
-            });
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), section_height(tokens)),
+        Sense::click(),
+    );
+    let hovered = response.hovered();
+    // The highlight wears the section title's own CSS inset — `.sidebar-section-title { padding:
+    // 15px 20px 5px 20px }` — 2 points wider than a row's band because Go styles the two elements
+    // apart. The hit-area is wider than the band, because it is the whole line.
+    let edge = tokens.drawer_section_pad_x;
+    let band = Rect::from_min_max(
+        egui::pos2(rect.min.x + edge, rect.min.y),
+        egui::pos2(rect.max.x - edge, rect.max.y),
+    );
+    let title = at.title().to_uppercase();
+    if ui.is_rect_visible(rect) {
+        if hovered {
+            ui.painter().rect_filled(
+                band,
+                CornerRadius::same(tokens.drawer_row_corner),
+                tokens.bg_hover,
+            );
         }
+        // Go's section title had one colour; the fold gives it two states, and the row's own
+        // muted → active swap on hover is the one the rows already teach.
+        let ink = if hovered {
+            tokens.text_active
+        } else {
+            tokens.text_muted
+        };
+        let chevron = Rect::from_min_size(
+            egui::pos2(band.min.x, rect.center().y - CHEVRON_SIZE / 2.0),
+            Vec2::splat(CHEVRON_SIZE),
+        );
+        icons::paint(
+            ui,
+            chevron,
+            if folded {
+                "chevron-right"
+            } else {
+                "chevron-down"
+            },
+            CHEVRON_SIZE,
+            ink,
+        );
+        ui.painter().text(
+            egui::pos2(chevron.max.x + CHEVRON_GAP, rect.center().y),
+            Align2::LEFT_CENTER,
+            &title,
+            FontId::proportional(tokens.font_size - 1.0),
+            ink,
+        );
+    }
+
+    // The `+` is drawn *inside* the header, and allocated after it: the later rect is the one that
+    // answers, so adding a bookmark never folds the section it lives in.
+    if let Some((command, hint)) = add {
+        crate::widgets::in_rect(ui, rect, Layout::right_to_left(egui::Align::Center), |ui| {
+            let plus = ui
+                .button(RichText::new("+").color(tokens.text_muted))
+                .on_hover_text(hint);
+            // The visible glyph stays a bare `+` and the hover behaviour stays `on_hover_text`;
+            // what the button *adds* is an accessible name equal to the hover text, because the
+            // drawer has two `+` buttons and `sidebars.rs`' rule is that a test or a screen
+            // reader must be able to tell two controls apart — a tooltip only names one while
+            // the pointer is on it, and the two suites that resolve these buttons had been
+            // paying for the missing name with header-band geometry filters.
+            plus.clone().widget_info(|| {
+                let mut info = egui::WidgetInfo::new(egui::Role::Button);
+                info.label = Some(hint.to_string());
+                info
+            });
+            if plus.clicked() {
+                out.push(command);
+            }
+        });
+    }
+
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::Button);
+        info.label = Some(title.clone());
+        info
     });
+    if response.clicked() {
+        out.push(SidePanelCommand::ToggleSection(at));
+    }
+    if !folded {
+        body(ui, out);
+    }
 }
+
+/// A section header's line: the title's own height plus the row gap above and below it, which is what
+/// the label sat in while the header was a plain `ui.horizontal`.
+fn section_height(tokens: &Tokens) -> f32 {
+    tokens.font_size + tokens.drawer_row_gap * 2.0
+}
+
+/// The fold chevron's side. Smaller than a row's [`Tokens::drawer_icon_size`] glyph on purpose: it
+/// labels a group of rows, it does not compete with them.
+const CHEVRON_SIZE: f32 = 12.0;
+
+/// The gap between the chevron and the section title it belongs to.
+const CHEVRON_GAP: f32 = 6.0;
 
 fn empty_note(ui: &mut Ui, tokens: &Tokens, text: &str) {
     ui.horizontal(|ui| {
@@ -374,7 +551,7 @@ fn show_row(ui: &mut Ui, tokens: &Tokens, spec: &RowSpec, out: &mut Vec<SidePane
         let hit = columns.remove;
         let remove = ui
             .interact(hit, response.id.with("zenman-row-remove"), Sense::click())
-            .on_hover_text("Remove Bookmark");
+            .on_hover_text(spec.remove_hint.unwrap_or("Remove Bookmark"));
         remove_hovered = remove.hovered();
         remove.widget_info(|| {
             let mut info = egui::WidgetInfo::new(egui::Role::Button);
@@ -392,6 +569,30 @@ fn show_row(ui: &mut Ui, tokens: &Tokens, spec: &RowSpec, out: &mut Vec<SidePane
         {
             out.push(command);
         }
+    }
+
+    // The `edit` glyph, a sibling of the `×` in every respect: allocated after the row so it
+    // answers for itself, hover-revealed while its slot is always reserved (`RowColumns::plan`
+    // walks right-to-left, parks `remove` at the content edge and `edit` one gap inside it), and
+    // is given its own id and a11y name so the two affordances never shadow each other.
+    let mut edit_hovered = false;
+    if let Some(command) = &spec.edit {
+        let hit = columns.edit;
+        let edit = ui
+            .interact(hit, response.id.with("zenman-row-edit"), Sense::click())
+            .on_hover_text("Edit quick launch");
+        edit_hovered = edit.hovered();
+        edit.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::Role::Button);
+            info.label = Some(format!("edit {}", spec.label));
+            info
+        });
+        if edit.clicked() {
+            out.push(command.clone());
+        }
+        // The `edit` slot deliberately does *not* bubble a right-click to the folder menu the way
+        // the `×` above does: a Quick Launch row's path is a program, not a directory (`quick_spec`
+        // leaves `folder` `None` for exactly that reason), so there is no folder menu to open.
     }
 
     let label = spec.label.clone();
@@ -420,13 +621,26 @@ fn show_row(ui: &mut Ui, tokens: &Tokens, spec: &RowSpec, out: &mut Vec<SidePane
     }
 
     // Go reveals the `×` on hover with `opacity: 0 → 1` (`sidebar.js:93-100`); the slot is always
-    // there, so the row never changes width between frames.
+    // there, so the row never changes width between frames. The `edit` glyph follows the same rule.
     if spec.remove.is_some() && (hovered || remove_hovered) && ui.is_rect_visible(columns.remove) {
         ui.painter().text(
             columns.remove.center(),
             Align2::CENTER_CENTER,
             "×",
             FontId::proportional(tokens.font_size),
+            if spec.muted {
+                tokens.disabled_text
+            } else {
+                tokens.text_main
+            },
+        );
+    }
+    if spec.edit.is_some() && (hovered || edit_hovered) && ui.is_rect_visible(columns.edit) {
+        icons::paint(
+            ui,
+            columns.edit,
+            "edit",
+            tokens.drawer_icon_size,
             if spec.muted {
                 tokens.disabled_text
             } else {
@@ -466,6 +680,8 @@ struct RowColumns {
     trailing_right: f32,
     /// The `×` slot, `Some` only for a removable row.
     remove: Rect,
+    /// The `edit` slot, drawn only for a row that has the affordance (Quick Launch).
+    edit: Rect,
     /// The meter slot, `Some` only for a volume with a capacity.
     meter: Option<Rect>,
 }
@@ -486,14 +702,38 @@ impl RowColumns {
         );
         let text_x = content.min.x + tokens.drawer_icon_box + tokens.row_icon_gap;
         let side = (tokens.row_height - tokens.drawer_row_pad_x).max(tokens.drawer_icon_box);
-        let remove = Rect::from_min_max(
-            egui::pos2(content.max.x - side, rect.min.y),
-            egui::pos2(content.max.x, rect.max.y),
-        );
-        let mut right = if spec.remove.is_some() {
-            content.max.x - side - tokens.drawer_trailing_gap
+        // The right-to-left walk: the two hover-revealed glyph slots first — `remove` outermost,
+        // at the row's content right edge (the *same* rect a bookmark's `×` gets, so the delete
+        // glyphs line up across sections), then `edit` one `side + drawer_trailing_gap` inside
+        // it — then the trailing text, then the meter. The row therefore reads `name ✎ ×`, the
+        // edit button *before* the x button. A slot is only *reserved* (only paid for out of the
+        // label's ellipsis budget) when the row has that affordance; a row without one still gets
+        // a rect here, parked where the slot would sit, because nothing paints or interacts with
+        // it (`show_row` guards on the `Option`, not the `Rect`).
+        let mut right = content.max.x;
+        let reserve = |right: &mut f32| -> Rect {
+            let slot = Rect::from_min_max(
+                egui::pos2(*right - side, rect.min.y),
+                egui::pos2(*right, rect.max.y),
+            );
+            *right -= side + tokens.drawer_trailing_gap;
+            slot
+        };
+        let remove = if spec.remove.is_some() {
+            reserve(&mut right)
         } else {
-            content.max.x
+            Rect::from_min_max(
+                egui::pos2(right - side, rect.min.y),
+                egui::pos2(right, rect.max.y),
+            )
+        };
+        let edit = if spec.edit.is_some() {
+            reserve(&mut right)
+        } else {
+            Rect::from_min_max(
+                egui::pos2(right - side, rect.min.y),
+                egui::pos2(right, rect.max.y),
+            )
         };
         let trailing_width = spec.trailing.as_deref().map_or(0.0, |text| {
             measure_text(ui, text, tokens.font_size - 1.0, tokens)
@@ -518,6 +758,7 @@ impl RowColumns {
             text_x,
             trailing_right: right,
             remove,
+            edit,
             meter,
         }
     }
@@ -647,6 +888,33 @@ fn favourite_spec(place: &Place) -> RowSpec {
     spec
 }
 
+/// One Quick Launch row: the stored entry, drawn at its index in `config.quick_launch` — which
+/// **is** the command's `at`, because the drawer and the engine read the same vec in the same
+/// order and the writers (`Session::{add,update,remove}_quick_launch`) are the only things that
+/// reshuffle it.
+///
+/// Deliberately *not* built on [`place_spec`]: a Quick Launch row's path is a program, not a
+/// directory, so it gets no `folder` (no right-click folder menu — there is no folder to open),
+/// and it stays **un-muted with no existence probe**. `place_spec` can afford `muted =
+/// !place.exists` because the engine's `Places::build` already statted the directory for the
+/// frame's whole list; nothing probes a program, so a row whose target is temporarily absent
+/// still draws like every other row and says its path in the hover text — `run_quick_launch`
+/// is the place that finds out, and it says so there.
+fn quick_spec(entry: &QuickLaunch, at: usize) -> RowSpec {
+    let mut spec = RowSpec::new(crate::icons::glyph_for_quick_launch(entry), &entry.name);
+    spec.hover = Some(entry.path.clone());
+    spec.activate = Some(SidePanelCommand::RunQuickLaunch(at));
+    spec.edit = Some(SidePanelCommand::EditQuickLaunch {
+        at,
+        entry: entry.clone(),
+    });
+    spec.remove = Some(SidePanelCommand::RemoveQuickLaunch(at));
+    // The `×` removes a launcher, not a bookmark — the shared slot's default words would say
+    // otherwise (`show_row`'s remove tooltip).
+    spec.remove_hint = Some("Remove Quick Launch");
+    spec
+}
+
 fn disk_spec(disk: &Disk) -> RowSpec {
     let mut spec = RowSpec::new(if disk.removable { "eject" } else { "drive" }, &disk.label);
     match &disk.unavailable {
@@ -748,6 +1016,77 @@ impl ZenApp {
                 let slot = self.model.active_pane;
                 self.open_action_editor(slot, Some(action));
             }
+            SidePanelCommand::ToggleSection(at) => self.model.left_sections.toggle(at),
+            SidePanelCommand::AddQuickLaunch => {
+                // Unfold first, both for the card the `+` opens *now* and for the row the Save
+                // will append: saving into a folded section used to report “saved (N total)”
+                // while drawing nothing, and the row appeared only when the user thought to
+                // unfold. The fold is the shell's view state, so clearing it here rides the
+                // existing autosave path exactly like a header click does.
+                self.model
+                    .left_sections
+                    .set_folded(DrawerSection::QuickLaunch, false);
+                self.open_quick_launch_editor(None, QuickLaunch::default());
+            }
+            SidePanelCommand::EditQuickLaunch { at, entry } => {
+                self.open_quick_launch_editor(Some(at), entry);
+            }
+            SidePanelCommand::RemoveQuickLaunch(at) => self.remove_quick_launch_row(at),
+            SidePanelCommand::RunQuickLaunch(at) => self.run_quick_launch(at),
+        }
+    }
+
+    /// The `×` on a Quick Launch row, in the words `remove_favourite_path` uses for the bookmark
+    /// `×`: the count the list has now, so the toast says what the row's disappearance left.
+    fn remove_quick_launch_row(&mut self, at: usize) {
+        match self.session.remove_quick_launch(at) {
+            Ok(_) => {
+                // The list just shifted under anything that addresses rows by position — the
+                // open card first among them (the retarget lives here, at the remove, because
+                // this is the frame that moves the rows).
+                self.retarget_quick_launch_editor(at);
+                let left = self.session.quick_launch().len();
+                self.notices.post(
+                    toast::Level::Success,
+                    format!("quick launch removed — {left} row(s)"),
+                );
+            }
+            Err(e) => self.notices.post(
+                toast::Level::Error,
+                format!("quick launch: {}", e.user_message()),
+            ),
+        }
+    }
+
+    /// Re-aim or close the Quick Launch card after the row at `removed` left the list.
+    ///
+    /// The card addresses its row by index, and the drawer behind it stays live — the backdrop
+    /// allocates no input sense (`dialogs::paint_backdrop`), so the `×` of the very row the card
+    /// is editing answers a click from under the open card. Without this, the card would Save
+    /// onto whatever row slid into its index: deleting the edited row re-created it on top of
+    /// its neighbour, and deleting a row *above* it wrote the draft into the wrong row.
+    /// A card aimed at the removed row has no subject left — it closes, in the words the
+    /// action editor's `Delete` says with its silent [`crate::dialogs::Dialogs::close`]: a card that stayed
+    /// open would be about a row the config no longer has. There the user pressed the delete
+    /// themselves; here the disappearance happened *under* the card, so it is said in a toast
+    /// rather than only shown. A card aimed past the removed row simply follows the rows down.
+    fn retarget_quick_launch_editor(&mut self, removed: usize) {
+        let mut orphaned = false;
+        if let Some(Dialog::QuickLaunchEditor(card)) = self.dialogs.active_mut() {
+            match card.at {
+                Some(at) if at == removed => orphaned = true,
+                Some(at) if at > removed => card.at = Some(at - 1),
+                // The edited row sits below the removed one (its index still names it), or
+                // the card has no row yet.
+                _ => {}
+            }
+        }
+        if orphaned {
+            self.dialogs.close();
+            self.notices.post(
+                toast::Level::Warning,
+                "quick launch: the row being edited was removed",
+            );
         }
     }
 

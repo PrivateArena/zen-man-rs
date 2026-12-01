@@ -22,7 +22,8 @@ use zenman_core::store::config::{LayoutMode, PaneSlot, ZenConfig};
 use zenman_ui::app::ZenApp;
 use zenman_ui::panels::action_log;
 use zenman_ui::panels::side_panel::{self, SidePanelCommand};
-use zenman_ui::state::{DrawerState, SidebarMode, panes_for};
+use zenman_ui::persist::{Persisted, ShellSettings};
+use zenman_ui::state::{DrawerSection, DrawerState, SectionFold, SidebarMode, panes_for};
 use zenman_ui::theme::Tokens;
 
 fn app(tag: &str, dir: &Path) -> ZenApp {
@@ -571,4 +572,344 @@ fn the_drawer_menu_opens_the_row_in_a_new_tab() {
         "and it lists the folder of the row, not the pane's own directory"
     );
     assert!(!is_open(&harness), "a chosen item closes the menu");
+}
+
+// --------------------------------------------------------------------------- the section fold
+//
+// A left-drawer section header is also its fold control (`docs/quick-launch-plan.md` §2–§3): the
+// panel's vertical estate is finite, so a long bookmark list must not cost the user the drives under
+// it. The fold is *shell view state* — `config.toml` beside the drawer modes, never the Go-parity
+// `config.json` — so what the tests below have to prove is that the header click folds, that one
+// section's fold is not another's, and that a restart comes back with the same sections open.
+
+/// The drawer's a11y nodes of one label, inside the drawer's own band — the same band [`row_at`]
+/// resolves a row in. `row_at` cannot answer "is this row gone?", it panics on anything but exactly
+/// one node; this is the count both halves of a fold test need.
+fn drawer_nodes(harness: &Harness<'static, ZenApp>, label: &str) -> usize {
+    let width = Tokens::dark().left_drawer_width;
+    harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .filter(|rect| rect.max.x <= width)
+        .count()
+}
+
+/// A section header's rect, addressed by the accessible name the section is known by.
+fn header_rect(harness: &Harness<'static, ZenApp>, at: DrawerSection) -> egui::Rect {
+    let label = at.title().to_uppercase();
+    let rect = harness.get_by_label(&label).rect();
+    assert!(
+        rect.max.x <= Tokens::dark().left_drawer_width,
+        "`{label}` is a header of the drawer, not a node of the panes behind it: {rect:?}",
+    );
+    rect
+}
+
+/// Favourite a folder that has a name of its own, so the bookmark row carries a label nothing else
+/// in the frame says (a `listing` bookmark shares its text with the tab title and the breadcrumb).
+fn favourite_named(app: &mut ZenApp, dir: &Path, name: &str) -> String {
+    let target = dir.join(name);
+    std::fs::create_dir_all(&target).expect("a folder to favourite");
+    app.session
+        .add_favourite(&target.display().to_string())
+        .unwrap_or_else(|e| panic!("add: {}", e.user_message()));
+    name.to_owned()
+}
+
+/// Park the pointer on a point, so a hover-revealed affordance (a tooltip) is in the tree to read
+/// — the tooltip is still how Go's words reach a user, even now that each section's `+` also
+/// carries its name in the a11y tree ([`add_button`]).
+fn hover_at(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2) {
+    for _ in 0..3 {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(at));
+        harness.run();
+    }
+}
+
+/// The centre of the `+` a section header carries, addressed by the accessible name the button
+/// now carries — the same words as its hover text. The drawer has two `+` buttons, both drawn as
+/// a bare `+`; `section()` gives each a `widget_info` name so a test or a screen reader can tell
+/// them apart without aiming (`sidebars.rs`'s rule), which retires the header-band y filter this
+/// helper used to need.
+fn add_button(harness: &Harness<'static, ZenApp>, at: DrawerSection) -> egui::Pos2 {
+    let name = match at {
+        DrawerSection::QuickLaunch => "Add a Quick Launch app",
+        DrawerSection::Bookmarks => "Add Current to Bookmarks",
+        other => panic!("{} carries no `+`", other.title()),
+    };
+    harness.get_by_label(name).rect().center()
+}
+
+/// One real click (press frame, release frame) at a point — the [`click_row`] gesture for targets a
+/// label cannot address.
+fn click_at(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2) {
+    for pressed in [true, false] {
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        harness.run();
+    }
+}
+
+/// The four headers draw, in the drawer's order, with Quick Launch between Places and Bookmarks.
+#[test]
+fn the_four_section_headers_draw_in_the_drawers_order() {
+    let tag = "fold-order";
+    let dir = common::listing_tree(tag);
+    let mut app = app(tag, &dir);
+    app.model.left_drawer.mode = SidebarMode::On;
+    let harness = drawer_harness(app);
+    let names: Vec<&str> = DrawerSection::ALL.iter().map(|s| s.title()).collect();
+    assert_eq!(
+        names,
+        vec!["Places", "Quick Launch", "Bookmarks", "Mounted Drives"],
+        "`DrawerSection::ALL` *is* the drawer's order, so the one assertion pins the whole list"
+    );
+    let mut drawn: Vec<(String, f32)> = Vec::new();
+    for at in DrawerSection::ALL {
+        let label = at.title().to_uppercase();
+        // The name a screen reader (and `header_rect`) calls the section by must resolve to
+        // exactly one node in the drawer's band — the title is *painted*, not `ui.label`ed, so
+        // a second node of the same name would make `get_by_label` refuse the header outright.
+        let width = Tokens::dark().left_drawer_width;
+        let nodes = harness
+            .query_all_by_label(&label)
+            .map(|node| node.rect())
+            .filter(|rect| rect.max.x <= width)
+            .count();
+        assert_eq!(
+            nodes, 1,
+            "`{label}` names exactly one node of the drawer's band"
+        );
+        drawn.push((label, header_rect(&harness, at).min.y));
+    }
+    for pair in drawn.windows(2) {
+        assert!(
+            pair[1].1 > pair[0].1,
+            "{} draws below {}, not above it: {} vs {}",
+            pair[1].0,
+            pair[0].0,
+            pair[1].1,
+            pair[0].1
+        );
+        // The gap is strictly positive **and** the pair comes from `DrawerSection::ALL` in
+        // order — the assertion only pins the drawer's order because the loop walks the
+        // sections in the order the list itself claims to be the drawing order.
+    }
+    // An empty section still draws its header — and says it is empty (`empty_note`), which is the
+    // only thing the Quick Launch band holds until the rows land.
+    assert_eq!(
+        drawer_nodes(&harness, "No quick launch"),
+        1,
+        "an expanded, empty Quick Launch says so in the same register as `No bookmarks`"
+    );
+}
+
+/// The whole header line is the toggle: click it and the section's rows leave the accessibility tree,
+/// click it again and they are back.
+#[test]
+fn clicking_a_section_header_folds_the_rows_and_clicking_again_restores_them() {
+    let tag = "fold-click";
+    let dir = common::listing_tree(tag);
+    let mut app = app(tag, &dir);
+    let bookmark = favourite_named(&mut app, &dir, "fold-click-mark");
+    app.model.left_drawer.mode = SidebarMode::On;
+    let mut harness = drawer_harness(app);
+    assert_eq!(drawer_nodes(&harness, "Home"), 1, "Places starts open");
+    assert_eq!(
+        drawer_nodes(&harness, &bookmark),
+        1,
+        "and so does Bookmarks"
+    );
+    for folded in [true, false] {
+        click_row(&mut harness, "PLACES");
+        assert_eq!(
+            harness.state().model.left_sections.places,
+            folded,
+            "the header click folded Places ({folded})"
+        );
+        assert_eq!(
+            drawer_nodes(&harness, "Home"),
+            usize::from(!folded),
+            "and the row is {}",
+            if folded { "gone" } else { "back" }
+        );
+        // The neighbour keeps its rows: the click was about one section.
+        assert_eq!(
+            drawer_nodes(&harness, &bookmark),
+            1,
+            "Bookmarks never moved"
+        );
+    }
+    // The bookmarks section, whose header also carries the `+`: folding it hides the rows, and the
+    // fold is still the header's, not the button's.
+    click_row(&mut harness, "BOOKMARKS");
+    assert!(
+        harness.state().model.left_sections.bookmarks,
+        "the bookmarks header folds too"
+    );
+    assert_eq!(drawer_nodes(&harness, &bookmark), 0, "its row is gone");
+    // …and its `+` is still there: the header, and the button inside it, draw folded or not.
+    let plus = add_button(&harness, DrawerSection::Bookmarks);
+    click_row(&mut harness, "BOOKMARKS");
+    assert_eq!(drawer_nodes(&harness, &bookmark), 1, "and unfolds");
+    // …and its `+` is still there, and now answers by **name**: the button carries the same
+    // words as its hover text, so it resolves without a pointer and without a band filter —
+    // counted *before* the hover, because while the pointer is on the button its tooltip is a
+    // second node of the same words.
+    assert_eq!(
+        harness
+            .query_all_by_label("Add Current to Bookmarks")
+            .count(),
+        1,
+        "the `+` says what it adds by name, not only under the pointer — Go's hover text is \
+         still there (`hover_at` below) and now doubles as the accessible name"
+    );
+    hover_at(&mut harness, plus);
+    // The `+` sits inside the header's rect but answers for itself: the later allocation is the one
+    // the pointer belongs to, so favouriteing the pane never folds the section it lives in.
+    click_at(&mut harness, plus);
+    assert!(
+        !harness.state().model.left_sections.bookmarks,
+        "clicking the `+` did not fold Bookmarks"
+    );
+    assert!(
+        harness
+            .state()
+            .session
+            .favourites()
+            .iter()
+            .any(|mark| mark.path == dir.display().to_string()),
+        "and it added the pane's own directory, which is what Go's button does"
+    );
+}
+
+/// One section's fold is its own: folding Places leaves Bookmarks and the drives on screen, and the
+/// stored state says exactly what was clicked.
+#[test]
+fn folding_one_section_leaves_its_neighbours_open() {
+    let tag = "fold-neighbours";
+    let dir = common::listing_tree(tag);
+    let mut app = app(tag, &dir);
+    let bookmark = favourite_named(&mut app, &dir, "fold-near-mark");
+    let disk = app
+        .session
+        .places()
+        .disks
+        .first()
+        .expect("there is a root filesystem")
+        .label
+        .clone();
+    app.model.left_drawer.mode = SidebarMode::On;
+    let mut harness = drawer_harness(app);
+
+    click_row(&mut harness, "PLACES");
+    assert_eq!(drawer_nodes(&harness, "Home"), 0, "Places folded");
+    assert_eq!(drawer_nodes(&harness, &bookmark), 1, "Bookmarks did not");
+    assert_eq!(
+        drawer_nodes(&harness, &disk),
+        1,
+        "neither did Mounted Drives"
+    );
+
+    click_row(&mut harness, "BOOKMARKS");
+    assert_eq!(drawer_nodes(&harness, &bookmark), 0, "Bookmarks folded");
+    assert_eq!(drawer_nodes(&harness, "Home"), 0, "Places stayed folded");
+    assert_eq!(
+        drawer_nodes(&harness, &disk),
+        1,
+        "and the drives are still out"
+    );
+    assert_eq!(
+        harness.state().model.left_sections,
+        SectionFold {
+            places: true,
+            quick_launch: false,
+            bookmarks: true,
+            drives: false,
+        },
+        "the fold says exactly the two sections that were clicked"
+    );
+    // A folded section draws no empty note either — header, and nothing else.
+    click_row(&mut harness, "QUICK LAUNCH");
+    assert_eq!(
+        drawer_nodes(&harness, "No quick launch"),
+        0,
+        "a folded Quick Launch draws neither its note nor anything else"
+    );
+}
+
+/// The fold is view state, so it takes the same road as the drawer modes: the frame's snapshot, the
+/// debounced autosave, `config.toml`, and `Persisted::restore` — with no new write call anywhere
+/// (`docs/quick-launch-plan.md` §2).
+#[test]
+fn a_fold_reaches_the_settings_file_and_comes_back_as_it_was_left() {
+    let tag = "fold-store";
+    let dir = common::listing_tree(tag);
+    let mut shell = app(tag, &dir);
+    // The very command the header reports, answered by the shell (`run_side_panel_command`).
+    shell.run_side_panel_command(SidePanelCommand::ToggleSection(DrawerSection::QuickLaunch));
+    assert!(
+        shell.model.left_sections.quick_launch,
+        "the shell owns the answer"
+    );
+    let snap = shell.snapshot();
+    assert_eq!(
+        snap.left_sections, shell.model.left_sections,
+        "and the frame's snapshot carries it"
+    );
+    // The existing autosave path, called exactly as the frame loop calls it.
+    let mut persisted = Persisted::memory();
+    persisted.autosave(&snap, Instant::now());
+    let text = {
+        let saved = persisted.settings.get();
+        serde_json::to_string(saved).expect("the shell state serialises")
+    };
+    assert!(
+        text.contains("\"quickLaunch\":true"),
+        "the fold is in the state the store holds: {text}"
+    );
+    let from_file: ShellSettings =
+        serde_json::from_str(&text).expect("what was written reads back");
+
+    // …and a shell that starts from that file comes back with the same section folded.
+    let mut reopened = Persisted::memory();
+    reopened.settings.update(|s| *s = from_file);
+    let mut next = app(tag, &dir);
+    reopened.restore(&mut next, &|_| true);
+    assert_eq!(
+        next.model.left_sections,
+        SectionFold {
+            places: false,
+            quick_launch: true,
+            bookmarks: false,
+            drives: false,
+        },
+        "the restore lands in the model the drawer reads"
+    );
+
+    // A file written before the field existed — the version that had no fold at all — folds nothing.
+    let older: ShellSettings = serde_json::from_str(r#"{"left_drawer": "on", "log_panel": false}"#)
+        .expect("a file from before the fold");
+    assert_eq!(
+        older.left_sections,
+        SectionFold::default(),
+        "no `leftSections` key, every section expanded"
+    );
+    let mut legacy = Persisted::memory();
+    legacy.settings.update(|s| *s = older);
+    let mut next = app(tag, &dir);
+    legacy.restore(&mut next, &|_| true);
+    for at in DrawerSection::ALL {
+        assert!(
+            !next.model.left_sections.is_folded(at),
+            "{at} is open after a restore from the old file"
+        );
+    }
 }
