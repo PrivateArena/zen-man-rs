@@ -217,6 +217,13 @@ pub struct ZenApp {
     pub persist_at: Option<Instant>,
     /// The last frame's start, for the step-8 `perf_frame` budget check.
     pub last_frame: Instant,
+    /// Whether the action list's user-icon names still need handing to [`crate::icons::prime`].
+    ///
+    /// The list can only change through [`Self::save_action`] / [`Self::delete_action`] (and a config
+    /// read at boot, which is why this starts `true`), so one pass per change replaces a per-frame
+    /// `Session::config()` clone: the engine hands back the whole config, not just its actions.
+    /// A missed invalidation costs a fallback glyph until the next change, never a crash.
+    icons_stale: bool,
     /// What the session's queue means for this frame: the rows a **cut** moves (the panes dim them)
     /// and what the status bar says about it. Refreshed at the top of [`Self::ui`]
     /// ([`Self::refresh_clip`]), so the four panes share one build and a cleared clipboard dims
@@ -300,6 +307,7 @@ impl ZenApp {
             sidebar_cfg: autohide,
             persist_at: None,
             last_frame: Instant::now(),
+            icons_stale: true,
             clip: ClipView::default(),
             reveal: None,
         }
@@ -341,6 +349,7 @@ impl ZenApp {
             sidebar_cfg: autohide,
             persist_at: None,
             last_frame: Instant::now(),
+            icons_stale: true,
             clip: ClipView::default(),
             reveal: None,
         };
@@ -1040,6 +1049,10 @@ impl ZenApp {
         // reason: after the event drain, so an answer never races the request that superseded it.
         crate::dialogs::search_manager::tick(self, ctx);
         self.reload_stale();
+        // The user-icon prime (`.scratch/PLAN_file-picker.md` step 2): the action list's stored
+        // icon names reach `icons::prime` from the frame's logic pass, before any painter can ask
+        // for a glyph — and only on the frames after the list itself changed.
+        self.prime_action_icons();
         // The reveal's second half: a row can only be selected and scrolled onto once its directory
         // is on screen, which is a frame later when the pane has never listed it.
         self.apply_reveal();
@@ -1241,6 +1254,36 @@ impl ZenApp {
                 },
             );
         }
+    }
+
+    /// Hand every distinct user-icon name the action list carries to [`crate::icons::prime`].
+    ///
+    /// Runs on the frame after the list changed ([`Self::icons_stale`]), not on every frame: reading
+    /// the names costs a config clone, and the engine has no cheaper accessor. Built-in registry names
+    /// never reach the engine: a stored name always carries its extension and a registry name never
+    /// does, so the two namespaces cannot collide and a built-in is skipped outright. The per-name
+    /// guard is `icons::prime`'s own cache — one read per name for the process, hit or miss — which is
+    /// also why a repeated name in the list needs no dedupe here.
+    fn prime_action_icons(&mut self) {
+        if !self.icons_stale {
+            return;
+        }
+        for action in self.session.custom_actions() {
+            let name = action.icon.trim();
+            if name.is_empty() || crate::icons::KNOWN_ICONS.contains(&name) {
+                continue;
+            }
+            crate::icons::prime(&self.session, name);
+        }
+        self.icons_stale = false;
+    }
+
+    /// The action list changed, so its user-icon names need priming again (see
+    /// [`Self::prime_action_icons`]). Called by the two verbs that can introduce or remove a stored
+    /// icon name; a name whose bytes were *just* installed needs none of this because the caller
+    /// hands them to [`crate::icons::remember`] directly and does not wait for a read.
+    pub fn mark_icons_stale(&mut self) {
+        self.icons_stale = true;
     }
 
     /// Re-list the tabs the engine's `DirChanged` events invalidated (plan §4.1/F2: coalesced by

@@ -200,7 +200,8 @@ fn rows(harness: &Harness<'static, ZenApp>) -> Vec<(String, bool, Option<String>
             (
                 spec.label.clone(),
                 spec.enabled(&ctx),
-                spec.hint(&keys).or_else(|| spec.icon.map(str::to_string)),
+                spec.hint(&keys)
+                    .or_else(|| spec.icon.as_ref().map(|glyph| glyph.label().to_string())),
             )
         })
         .collect()

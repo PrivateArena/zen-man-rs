@@ -79,7 +79,9 @@ pub enum SidePanelCommand {
 /// (`sidebar.js:114-117`), and the port's numbers — `369.8 GiB free of 915.8 GiB` — are twice the
 /// width of the longest name, so they become a bar plus the row's tooltip instead of a second line.
 struct RowSpec {
-    icon: &'static str,
+    /// The row's glyph: a built-in name, or — on a custom-action row — a stored user icon
+    /// (`.scratch/PLAN_file-picker.md` step 2).
+    icon: icons::Glyph,
     label: String,
     trailing: Option<String>,
     /// The used fraction of a volume, painted as a bar on the row's right.
@@ -96,9 +98,9 @@ struct RowSpec {
 }
 
 impl RowSpec {
-    fn new(icon: &'static str, label: impl Into<String>) -> Self {
+    fn new(icon: impl Into<icons::Glyph>, label: impl Into<String>) -> Self {
         Self {
-            icon,
+            icon: icon.into(),
             label: label.into(),
             trailing: None,
             meter: None,
@@ -179,7 +181,7 @@ pub fn show_right(app: &mut ZenApp, ui: &mut Ui) {
                 );
             }
             for action in &actions {
-                let mut spec = RowSpec::new(icons::icon_for_action(action), &action.name);
+                let mut spec = RowSpec::new(icons::glyph_for_action(action), &action.name);
                 // Go printed the raw `role` string here (`custom-actions.js`'s sidebar row), which is
                 // how `files|dirs` reached a user who never typed a pipe.
                 spec.trailing = Some(zenman_core::services::actions::describe_roles(&roles(
@@ -551,10 +553,10 @@ fn paint_row(ui: &mut Ui, c: &RowColumns, spec: &RowSpec, hovered: bool, tokens:
             tokens.bg_hover,
         );
     }
-    icons::paint(
+    icons::paint_glyph(
         ui,
         c.icon,
-        spec.icon,
+        &spec.icon,
         tokens.drawer_icon_size,
         if spec.muted {
             tokens.disabled_text
@@ -640,7 +642,7 @@ fn place_spec(place: &Place) -> RowSpec {
 
 fn favourite_spec(place: &Place) -> RowSpec {
     let mut spec = place_spec(place);
-    spec.icon = "star";
+    spec.icon = icons::Glyph::Builtin("star");
     spec.remove = Some(SidePanelCommand::RemoveFavourite(place.path.clone()));
     spec
 }

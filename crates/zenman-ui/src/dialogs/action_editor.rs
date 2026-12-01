@@ -652,9 +652,10 @@ fn name_and_icon(
     });
 }
 
-/// The icon box and its picker: the shell's own glyphs, because those are what the menu draws.
+/// The icon box and its picker: the shell's own glyphs — plus a stored user icon, which is what
+/// the preview paints when the draft names one (`.scratch/PLAN_file-picker.md` step 2).
 fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f32) {
-    let shown = icons::icon_for_action(draft);
+    let shown = icons::glyph_for_action(draft);
     let named = draft.icon.trim().to_string();
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, tokens.menu_item_height), Sense::click());
@@ -680,13 +681,13 @@ fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f3
             StrokeKind::Inside,
         );
         let side = tokens.row_icon_size;
-        icons::paint(
+        icons::paint_glyph(
             ui,
             Rect::from_center_size(
                 pos2(rect.min.x + ICON_INSET + side / 2.0, rect.center().y),
                 Vec2::splat(side),
             ),
-            shown,
+            &shown,
             side,
             tokens.text_main,
         );
@@ -709,7 +710,7 @@ fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f3
         .on_hover_text("The glyph the context menu draws beside this action's name.")
         .widget_info(|| {
             let mut info = egui::WidgetInfo::new(egui::Role::Button);
-            info.label = Some(shown.to_string());
+            info.label = Some(shown.label().to_string());
             info
         });
     let mut chosen: Option<Option<String>> = None;
@@ -718,7 +719,9 @@ fn icon_picker(ui: &mut Ui, tokens: &Tokens, draft: &mut CustomAction, width: f3
             for name in icons::ACTION_ICONS {
                 let (spot, hit) = ui.allocate_exact_size(Vec2::splat(PICKER_CELL), Sense::click());
                 let over = hit.hovered();
-                let on = *name == shown;
+                // A user glyph's label carries its extension and is never an `ACTION_ICONS` entry,
+                // so a stored pick lights up no cell — the grid offers registry names only.
+                let on = shown.label() == *name;
                 if ui.is_rect_visible(spot) {
                     let radius = CornerRadius::same(tokens.crumb_corner_radius);
                     if on {
@@ -1393,6 +1396,9 @@ impl ZenApp {
         };
         match result {
             Ok(list) => {
+                // A saved draft may carry a stored icon name that has never been read (a rename of a
+                // picked icon's file, a config edited elsewhere), so the prime pass runs again.
+                self.mark_icons_stale();
                 self.notices.post(
                     toast::Level::Success,
                     format!("action saved ({} total)", list.len()),
@@ -1417,6 +1423,7 @@ impl ZenApp {
     pub fn delete_action(&mut self, id: &str) -> bool {
         match self.session.action_remove(id) {
             Ok(list) => {
+                self.mark_icons_stale();
                 self.notices.post(
                     toast::Level::Success,
                     format!("action deleted ({} total)", list.len()),

@@ -5,10 +5,16 @@
 //! reach egui through [`craft_ui::icons::SvgIconSet`], which rewrites `currentColor`/`stroke-width`
 //! at load time; `apps/zenman` installs `egui_extras`' SVG loader before the first frame (it has
 //! since step 1).
+//!
+//! Alongside the compiled-in set lives the **user-icon cache**: bytes the engine installed from a
+//! user pick (`.scratch/PLAN_file-picker.md` step 2), keyed by the stored name `Session::install_icon`
+//! returns and painted through the same entry point, [`paint_glyph`]. This crate still opens no file:
+//! the bytes arrive via [`zenman_core::session::Session::read_icon`] in [`prime`].
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use egui::{Color32, Image, ImageSource, Rect, Ui, Vec2};
+use egui::{Color32, Image, ImageSource, Rect, Ui, Vec2, load::Bytes};
 
 use zenman_core::entry::FileEntry;
 use zenman_core::services::actions::{Role, roles};
@@ -202,9 +208,177 @@ pub fn image(name: &str, size: f32, tint: Color32) -> Image<'static> {
 /// so decoration over a row's interaction rect would steal its clicks). Interactivity comes from
 /// the caller's own `ui.interact`/button, never from this call.
 pub fn paint(ui: &mut Ui, rect: Rect, name: &str, size: f32, tint: Color32) {
+    paint_source(ui, rect, set().source(name), size, tint);
+}
+
+/// The centring and the `Image` build every painted glyph shares.
+fn paint_source(ui: &mut Ui, rect: Rect, source: ImageSource<'static>, size: f32, tint: Color32) {
     let side = size.min(rect.width()).min(rect.height());
     let centred = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    image(name, side, tint).paint_at(ui, centred);
+    Image::new(source)
+        .max_size(Vec2::splat(side))
+        .tint(tint)
+        .show_loading_spinner(false)
+        .paint_at(ui, centred);
+}
+
+// --------------------------------------------------------------------------------------- user icons
+
+/// The URI prefix of the user-icon cache. It **must** differ from the built-in set's
+/// `bytes://zenman-icons/`: egui caches a texture per URI, and [`craft_ui::icons::SvgIconSet`] asks
+/// for a prefix unique per set — a shared prefix would let a stored glyph collide with a built-in
+/// URI and paint the wrong bytes out of the wrong cache.
+const USER_URI_PREFIX: &str = "bytes://zenman-user-icons/";
+
+/// The `currentColor` stand-in written into user SVGs — the same white
+/// [`craft_ui::icons::SvgIconSet::new`] writes into the embedded set, because egui's tint
+/// *multiplies* the rendered pixels and a black glyph stays black under any theme colour.
+const USER_SVG_FILL: &str = "#ffffff";
+
+/// One cache slot: `Some` is a drawable source, `None` is the **miss marker** — “the engine was
+/// asked and had nothing” — which is what keeps a missing or deleted icon from costing a read
+/// every frame.
+type UserSlot = Option<ImageSource<'static>>;
+
+/// The process-wide user-icon cache, keyed by the **stored name**
+/// [`Session::install_icon`](zenman_core::session::Session::install_icon) returns. A stored name
+/// already carries its extension (`logo.svg`, collision-suffixed `logo-2.png`) and is never
+/// reused, so the key doubles as the URI's tail and as the extension the egui loaders pick by.
+static USER_ICONS: OnceLock<Mutex<HashMap<String, UserSlot>>> = OnceLock::new();
+
+/// Lock the cache; a poisoned map is adopted, because the worst it can hold is one half-written
+/// slot and the worst outcome of reading a poisoned map is one glyph missing — the same reasoning
+/// (and the same shape) as `zenman-core`'s private `lock`.
+fn user_lock() -> std::sync::MutexGuard<'static, HashMap<String, UserSlot>> {
+    USER_ICONS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The cache entry for one stored name: URI built once, bytes shared, and — for an SVG —
+/// `currentColor` rewritten to white so the caller's tint can do its multiplication. The
+/// substitution is a plain `replace` on at most
+/// [`ICON_MAX_BYTES`](zenman_core::services::icons::ICON_MAX_BYTES) bytes and it runs once per
+/// icon here, never per frame in [`paint_glyph`].
+fn prepare(name: &str, bytes: Arc<[u8]>) -> ImageSource<'static> {
+    let bytes = if name.ends_with(".svg") {
+        let svg = String::from_utf8_lossy(&bytes).replace("currentColor", USER_SVG_FILL);
+        Arc::from(svg.into_bytes().into_boxed_slice())
+    } else {
+        bytes
+    };
+    ImageSource::Bytes {
+        uri: format!("{USER_URI_PREFIX}{name}").into(),
+        bytes: Bytes::Shared(bytes),
+    }
+}
+
+/// Put one stored icon's bytes in the cache under its stored `name`.
+///
+/// Step 4 calls this the moment a `Browse…` pick has been installed, so the editor's preview
+/// paints the new glyph without waiting for a frame of [`prime`]; tests call it to stand a primed
+/// cache up without a session.
+pub fn remember(name: &str, bytes: Arc<[u8]>) {
+    let source = prepare(name, bytes);
+    user_lock().insert(name.to_owned(), Some(source));
+}
+
+/// Read one stored icon into the cache — **once per name, ever**. The cache is the guard: a name
+/// that has been asked for before, drawable or missed, returns without touching the engine, so a
+/// per-frame caller costs a lock and a hash lookup at worst and a disk read never.
+///
+/// The read is the engine's ([`Session::read_icon`](zenman_core::session::Session::read_icon)):
+/// this crate neither opens files nor builds paths, and a name the engine refuses — invalid, past
+/// the cap, not there — is remembered as a miss for the life of the process.
+pub fn prime(session: &zenman_core::session::Session, name: &str) {
+    if user_lock().contains_key(name) {
+        return;
+    }
+    let slot = session
+        .read_icon(name)
+        .ok()
+        .map(|bytes| prepare(name, bytes));
+    // `or_insert`, not `insert`: a racing priming of the same name (two panes' worth of painters
+    // is fictional today, cheap to keep fictional tomorrow) must not overwrite a drawable entry
+    // with a late-arriving miss.
+    user_lock().entry(name.to_owned()).or_insert(slot);
+}
+
+/// `true` when `name` is a **cached, drawable** user icon. A miss marker answers `false` — the
+/// question is “can this be painted”, not “was it ever asked about”.
+#[must_use]
+pub fn is_user_icon(name: &str) -> bool {
+    user_lock().get(name).is_some_and(Option::is_some)
+}
+
+/// The cached source for one stored name; `None` for a miss marker or a never-seen name.
+fn user_source(name: &str) -> Option<ImageSource<'static>> {
+    user_lock().get(name).cloned().flatten()
+}
+
+/// The icon one row will draw: a name in the compiled-in registry, or the stored name of a user
+/// icon whose bytes are in the cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    /// A name in [`KNOWN_ICONS`], drawn through [`set`].
+    Builtin(&'static str),
+    /// The stored name of a user icon, extension included (`logo.svg`). [`glyph_for_action`] only
+    /// ever hands one out for a name whose bytes are cached, so it can always be painted.
+    User(String),
+}
+
+impl Glyph {
+    /// The name to *say* — the a11y label, tooltip text, anywhere a plain `&str` is wanted where
+    /// the bytes themselves would be wrong. A user glyph reads as its stored name, extension and
+    /// all: it is the string the config holds and the user recognises.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Builtin(name) => name,
+            Self::User(name) => name,
+        }
+    }
+
+    /// `true` for [`Self::Builtin`]. The editor needs the answer to keep a user pick from
+    /// lighting up a built-in grid cell that merely shares the stem.
+    #[must_use]
+    pub fn is_builtin(&self) -> bool {
+        matches!(self, Self::Builtin(_))
+    }
+}
+
+impl From<&'static str> for Glyph {
+    fn from(name: &'static str) -> Self {
+        Self::Builtin(name)
+    }
+}
+
+/// [`icon_for_action`] as a [`Glyph`]: a stored user icon whose bytes are in the cache wins, then
+/// the registry name, then the role-derived stand-in.
+///
+/// A name that was never installed — or that priming could not read — cannot win, because there
+/// would be nothing to paint; that is what keeps a migrated Go emoji (and every other non-name)
+/// falling through to its role glyph instead of painting a hole.
+#[must_use]
+pub fn glyph_for_action(action: &CustomAction) -> Glyph {
+    let wanted = action.icon.trim();
+    if is_user_icon(wanted) {
+        return Glyph::User(wanted.to_owned());
+    }
+    Glyph::Builtin(icon_for_action(action))
+}
+
+/// Paint a [`Glyph`] centred in `rect` — [`paint`]'s contract for the whole icon world, built-in
+/// and user alike: **paint-only**, interaction belongs to the caller's own `ui.interact`/button.
+/// A [`Glyph::User`] whose bytes are not (or no longer) cached paints the `"file"` stand-in,
+/// which is the same answer [`icon_for_action`] would have given for a name with no bytes.
+pub fn paint_glyph(ui: &mut Ui, rect: Rect, glyph: &Glyph, size: f32, tint: Color32) {
+    let source = match glyph {
+        Glyph::Builtin(name) => set().source(name),
+        Glyph::User(name) => user_source(name).unwrap_or_else(|| set().source("file")),
+    };
+    paint_source(ui, rect, source, size, tint);
 }
 
 /// The glyph for one directory row (plan row: this **replaces the `📁/📄/🔗` emoji scheme**).

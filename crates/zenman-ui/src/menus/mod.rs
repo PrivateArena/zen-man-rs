@@ -325,9 +325,10 @@ pub struct MenuSpec {
     /// The text. Go's own wording (`context-menu.js`'s `<span>`s), not the plan's, except where D6
     /// splits one Go action into two (see [`file_menu`]).
     pub label: String,
-    /// An icon from [`crate::icons`]. **Go paints none** (`context-menu.js:47-107` is label + chord
-    /// only); the plan's `MenuSpec::icon` is the port's own column, sized by `Tokens::menu_icon_size`.
-    pub icon: Option<&'static str>,
+    /// An icon from [`crate::icons`] — a built-in name or a stored user icon. **Go paints none**
+    /// (`context-menu.js:47-107` is label + chord only); the plan's `MenuSpec::icon` is the port's
+    /// own column, sized by `Tokens::menu_icon_size` and painted by [`icons::paint_glyph`].
+    pub icon: Option<icons::Glyph>,
     /// Danger styling — Go's single `style="color: var(--danger-color)"` (`context-menu.js:99`).
     pub danger: bool,
     /// The enabled predicate. `false` greys the row and swallows its click; it never hides it.
@@ -485,7 +486,7 @@ pub fn file_menu(
                 spec(
                     MenuAction::Command(Command::Rename),
                     "Rename batch".to_string(),
-                    Some("edit"),
+                    Some(icons::Glyph::Builtin("edit")),
                     false,
                     selection_writable,
                 )
@@ -630,7 +631,7 @@ pub fn tab_menu(count: usize) -> Vec<Vec<MenuSpec>> {
             } else {
                 "New Tab Group".to_string()
             },
-            Some("plus"),
+            Some(icons::Glyph::Builtin("plus")),
             false,
             always,
         ),
@@ -709,7 +710,7 @@ pub fn group_menu(collapsed: bool) -> Vec<Vec<MenuSpec>> {
     out.push(vec![spec(
         MenuAction::Group(GroupVerb::Close),
         "Close Tabs in Group".to_string(),
-        Some("close"),
+        Some(icons::Glyph::Builtin("close")),
         true,
         always,
     )]);
@@ -752,7 +753,7 @@ fn result_item(verb: ResultVerb, icon: Option<&'static str>) -> MenuSpec {
     spec(
         MenuAction::Result(verb),
         verb.label().to_string(),
-        icon,
+        icon.map(icons::Glyph::Builtin),
         false,
         always,
     )
@@ -771,8 +772,9 @@ pub fn custom_specs(actions: &[CustomAction], sel: &ActionContext) -> Vec<MenuSp
                 action.name.clone(),
                 // The action's own icon, which is why the editor's Icon picker is worth clicking:
                 // Go drew `custom_actions.icon` in the menu item, and the port had dropped the field
-                // on the floor.
-                Some(crate::icons::icon_for_action(&action)),
+                // on the floor. A *stored* user icon wins over the registry here — this is the row
+                // the whole step-2 feature exists for (`.scratch/PLAN_file-picker.md`).
+                Some(crate::icons::glyph_for_action(&action)),
                 false,
                 always,
             )
@@ -785,7 +787,7 @@ fn item(command: Command, when: fn(&MenuContext) -> bool, icon: Option<&'static 
     spec(
         MenuAction::Command(command),
         command.label().to_string(),
-        icon,
+        icon.map(icons::Glyph::Builtin),
         false,
         when,
     )
@@ -796,7 +798,7 @@ fn danger(command: Command, when: fn(&MenuContext) -> bool) -> MenuSpec {
     spec(
         MenuAction::Command(command),
         command.label().to_string(),
-        Some("trash"),
+        Some(icons::Glyph::Builtin("trash")),
         true,
         when,
     )
@@ -805,7 +807,7 @@ fn danger(command: Command, when: fn(&MenuContext) -> bool) -> MenuSpec {
 fn spec(
     action: MenuAction,
     label: String,
-    icon: Option<&'static str>,
+    icon: Option<icons::Glyph>,
     danger: bool,
     when: fn(&MenuContext) -> bool,
 ) -> MenuSpec {
@@ -1204,9 +1206,9 @@ fn paint_row(
         tokens.text_main
     };
     let mut x = rect.min.x + tokens.menu_item_pad_x;
-    if let Some(icon) = spec.icon {
+    if let Some(icon) = &spec.icon {
         let side = tokens.row_icon_size;
-        icons::paint(
+        icons::paint_glyph(
             ui,
             // Centred *on* the row's mid-line: `Rect::from_min_size` at that y hangs the whole
             // glyph below it, which is what made the icon look like it had sunk out of the text.
@@ -2165,7 +2167,7 @@ mod tests {
         assert_eq!(paste.command(), Some(Command::Paste));
         assert_eq!(
             paste.icon,
-            Some("cut"),
+            Some(icons::Glyph::Builtin("cut")),
             "the row shows what a paste will do"
         );
     }
