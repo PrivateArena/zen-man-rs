@@ -39,7 +39,7 @@ pub mod quick_find;
 pub mod result_menu;
 pub mod search_manager;
 
-pub use action_editor::{ActionEditor, ActionOutcome};
+pub use action_editor::{ActionEditor, ActionOutcome, ActionRequest, RowProbe, Verdict};
 pub use batch_rename::{BatchOutcome, BatchRename};
 pub use confirm::{Choice, Confirm, ConfirmButton};
 pub use extract::ExtractProgress;

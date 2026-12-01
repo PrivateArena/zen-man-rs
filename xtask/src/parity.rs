@@ -537,10 +537,10 @@ mod tests {
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(report.matched, 13, "one baseline per frozen reference");
         assert_eq!(
-            report.port_only, 8,
+            report.port_only, 9,
             "the empty-shell frame, the open address field, the sidebar's folder menu, the \
-             navigation bar's parent menu, the two switcher panels and the two auto-hide frames \
-             are ours alone"
+             navigation bar's parent menu, the two switcher panels, the two auto-hide frames and \
+             the action editor card are ours alone"
         );
         assert_eq!(report.orphans, 0);
         assert_eq!(report.unmatched, 0);

@@ -1239,3 +1239,146 @@ fn the_log_page_carries_the_flags_the_panel_cannot_derive() {
     assert!(!empty.has_more);
     assert!(RESERVED.eq_ignore_ascii_case(workspaces::RESERVED));
 }
+
+// ------------------------------------------------------------------- the editor's vocabulary
+//
+// The dialog is allowed to say what a token means and what a context is called, but not to be the
+// second authority on any of it: every sentence it prints is looked up here, so these four tests are
+// the contract that keeps the two in step.
+
+#[test]
+fn every_token_has_a_sentence_and_every_sentence_names_a_real_token() {
+    let docs = actions::token_docs();
+    assert_eq!(
+        docs.len(),
+        actions::TOKENS.len(),
+        "a token arrived without documentation, or vanished from it"
+    );
+    for (token, doc) in actions::TOKENS.iter().zip(docs) {
+        assert_eq!(token, &doc.token, "the two lists are out of step");
+        assert!(
+            !doc.short.is_empty() && !doc.help.contains('\n'),
+            "`{}` needs one unwrapped sentence",
+            doc.token
+        );
+        assert_eq!(
+            actions::token_doc(doc.token),
+            Some(doc),
+            "a token's own lookup misses it"
+        );
+    }
+    assert!(actions::token_doc("{nope}").is_none());
+}
+
+#[test]
+fn a_tokens_live_value_is_the_expanders_own_answer() {
+    let file = ctx("/tree", &["/tree/a.txt"], false, false);
+    assert_eq!(
+        actions::token_expansion("{name}", &file).as_deref(),
+        Some("'a.txt'"),
+        "the tooltip must show the quoted form the shell will see"
+    );
+    assert_eq!(
+        actions::token_expansion("{files}", &file).as_deref(),
+        Some("'/tree/a.txt'"),
+        "`{{files}}` is every selected *path*, so the chip says so with the real one"
+    );
+    assert_eq!(
+        actions::token_expansion("{file}", &ctx("/tree", &[], false, true)),
+        None,
+        "a background click has no file, and must not be shown one"
+    );
+    // A directory row's `{target_dir}` is the row itself; a file's is its parent (`exec_ctx`'s rule).
+    let dir = ctx("/tree", &["/tree/photos"], true, false);
+    assert_eq!(
+        actions::token_expansion("{target_dir}", &dir).as_deref(),
+        Some("'/tree/photos'")
+    );
+    assert_eq!(
+        actions::token_expansion("{target_dir}", &file).as_deref(),
+        Some("'/tree'")
+    );
+    assert_eq!(
+        actions::token_expansion("{parent}", &file).as_deref(),
+        Some("'/tree'")
+    );
+}
+
+#[test]
+fn the_role_string_the_toggles_write_is_the_one_roles_reads() {
+    let all = [Role::Files, Role::Dirs, Role::Background];
+    for mask in 0..8u8 {
+        let picked: Vec<Role> = all
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| mask & (1 << ix) != 0)
+            .map(|(_, role)| *role)
+            .collect();
+        let written = actions::role_string(&picked);
+        if picked.is_empty() {
+            assert_eq!(
+                written,
+                actions::ROLE_NONE,
+                "nothing picked must not write the empty string, which Go reads as files|dirs"
+            );
+            assert!(
+                actions::roles(&act("x", &written, "")).is_empty(),
+                "the no-context marker must mean no context to the matcher too"
+            );
+            continue;
+        }
+        assert_eq!(
+            actions::roles(&act("x", &written, "")),
+            picked,
+            "`{written}` does not read back as the toggles set it"
+        );
+    }
+    // Go's own spellings still read, and in Go's order.
+    assert_eq!(actions::role_string(&all), "files|dirs|background");
+    assert_eq!(
+        actions::roles(&act("x", "dirs|files", "")).len(),
+        2,
+        "the stored order is not the editor's, and must not matter"
+    );
+    // A legacy `""` / `"both"` row keeps Go's meaning, and the dialog shows its toggles on.
+    for legacy in ["", "both", "  "] {
+        assert_eq!(
+            actions::roles(&act("x", legacy, "")),
+            vec![Role::Files, Role::Dirs],
+            "`{legacy}` is Go's default, not nothing"
+        );
+    }
+}
+
+#[test]
+fn contexts_and_globs_say_themselves_in_words() {
+    use Role::{Background, Dirs, Files};
+    assert_eq!(actions::describe_roles(&[Files]), "files");
+    assert_eq!(actions::describe_roles(&[Files, Dirs]), "files and folders");
+    assert_eq!(
+        actions::describe_roles(&[Files, Background]),
+        "files and background"
+    );
+    assert_eq!(
+        actions::describe_roles(&[Files, Dirs, Background]),
+        "everywhere",
+        "the three-bit case has to fit a drawer row beside a name"
+    );
+    assert!(actions::describe_roles(&[]).starts_with("nowhere"));
+    // The click that replaces typing: extensions become globs, deduped, sorted; a name with no
+    // extension (a folder, `Makefile`, a dotfile) is listed by name. Everything arrives lowercased,
+    // which is what [`actions::patterns_match`] compares — the storage has always been lowercase.
+    assert_eq!(
+        actions::suggest_patterns(&[
+            "Photo.JPG".into(),
+            "notes.txt".into(),
+            "Makefile".into(),
+            ".gitignore".into(),
+            "a.md".into(),
+            "b.md".into(),
+            "  ".into(),
+        ]),
+        vec!["*.jpg", "*.md", "*.txt", ".gitignore", "makefile"]
+    );
+    assert!(actions::suggest_patterns(&[]).is_empty());
+}

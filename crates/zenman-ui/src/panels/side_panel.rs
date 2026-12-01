@@ -34,6 +34,7 @@ use egui::{
 
 use zenman_core::metrics::ByteSize;
 use zenman_core::path::FsPath;
+use zenman_core::services::actions::roles;
 use zenman_core::services::places::{Disk, Place, PlaceKind, Places};
 use zenman_core::store::config::{CustomAction, PaneSlot};
 
@@ -178,18 +179,23 @@ pub fn show_right(app: &mut ZenApp, ui: &mut Ui) {
                 );
             }
             for action in &actions {
-                let mut spec = RowSpec::new(action_icon(action), &action.name);
-                spec.trailing = Some(
-                    match action.role.as_str() {
-                        "files" => "files",
-                        "dirs" => "folders",
-                        "background" => "background",
-                        "" => "any",
-                        other => other,
-                    }
-                    .to_string(),
-                );
+                let mut spec = RowSpec::new(icons::icon_for_action(action), &action.name);
+                // Go printed the raw `role` string here (`custom-actions.js`'s sidebar row), which is
+                // how `files|dirs` reached a user who never typed a pipe.
+                spec.trailing = Some(zenman_core::services::actions::describe_roles(&roles(
+                    action,
+                )));
                 spec.note = (!action.patterns.trim().is_empty()).then(|| action.patterns.clone());
+                spec.hover = Some(format!(
+                    "{}\n{}\nshown on: {}",
+                    action.name,
+                    action.command,
+                    if action.patterns.trim().is_empty() {
+                        "any name"
+                    } else {
+                        action.patterns.as_str()
+                    }
+                ));
                 spec.activate = Some(SidePanelCommand::EditAction(action.clone()));
                 show_row(ui, &tokens, &spec, &mut out);
             }
@@ -682,14 +688,6 @@ fn place_icon(kind: PlaceKind) -> &'static str {
         PlaceKind::UserDir => "folder",
         PlaceKind::Favourite => "star",
         PlaceKind::Mount => "drive",
-    }
-}
-
-fn action_icon(action: &CustomAction) -> &'static str {
-    match action.role.as_str() {
-        "background" => "terminal",
-        "dirs" => "folder",
-        _ => "file",
     }
 }
 

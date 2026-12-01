@@ -59,6 +59,83 @@ pub const TOKENS: [&str; 7] = [
     "{parent}",
 ];
 
+/// One token, said twice: once for a human (the editor's chips and tooltips) and once for the
+/// machine ([`TOKENS`], which [`substitute`] reads). [`token_docs`] is the pairing, and
+/// `contract_workspaces`' own test pins the two lists together, so a token can never arrive without
+/// a sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenDoc {
+    /// The literal, braces included: `"{file}"`.
+    pub token: &'static str,
+    /// Two or three words for a tooltip's first line: "the clicked file's full path".
+    pub short: &'static str,
+    /// The sentence a reader needs to decide whether to click it.
+    pub help: &'static str,
+}
+
+/// Every [`TOKEN`] in [`TOKENS`]' order, with the wording the editor shows.
+const TOKEN_DOCS: [TokenDoc; 7] = [
+    TokenDoc {
+        token: "{dir}",
+        short: "the pane's folder",
+        help: "The folder the listing is showing — also the working directory the command starts in. \
+               Identical for every row of the pane.",
+    },
+    TokenDoc {
+        token: "{target_dir}",
+        short: "the folder being acted on",
+        help: "The clicked folder itself, the folder holding a clicked file, or the pane's folder on \
+               a background click. This is the one to use for \"open a terminal here\".",
+    },
+    TokenDoc {
+        token: "{file}",
+        short: "the clicked row's full path",
+        help: "Absolute path of the first selected row. One argument, quoted whatever the name says.",
+    },
+    TokenDoc {
+        token: "{files}",
+        short: "every selected path",
+        help: "Absolute path of every selected row, in listing order, as separate quoted arguments.",
+    },
+    TokenDoc {
+        token: "{name}",
+        short: "the clicked row's name",
+        help: "Just the file name of the first selected row, without its path.",
+    },
+    TokenDoc {
+        token: "{names}",
+        short: "every selected name",
+        help: "File name of every selected row, in listing order, as separate quoted arguments.",
+    },
+    TokenDoc {
+        token: "{parent}",
+        short: "the folder holding the row",
+        help: "The clicked row's parent folder. For a clicked folder this is the folder it sits in, \
+               not the folder itself — that one is `{target_dir}`.",
+    },
+];
+
+/// The [`TOKEN_DOCS`] rows, in [`TOKENS`] order.
+#[must_use]
+pub fn token_docs() -> &'static [TokenDoc] {
+    &TOKEN_DOCS
+}
+
+/// The documentation row for one token (`"{file}"`, braces included), or `None` for a word the
+/// expander does not know.
+#[must_use]
+pub fn token_doc(token: &str) -> Option<&'static TokenDoc> {
+    TOKEN_DOCS.iter().find(|doc| doc.token == token)
+}
+
+/// What a token expands to **for one context**, already quoted the way [`substitute`] would write
+/// it — the editor's chip tooltip shows this so the sentence and the value cannot drift apart.
+/// `None` means the token expands to nothing at all in `ctx` (nothing selected, no pane directory).
+#[must_use]
+pub fn token_expansion(token: &str, ctx: &ActionContext) -> Option<String> {
+    token_value(token, ctx, Os::current())
+}
+
 /// What the action was asked about: the pane's directory and the selection (Go's
 /// `{dir}`/`{paths}` request body, `api/actions.go:141-151`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -173,6 +250,76 @@ pub enum Role {
     Background,
 }
 
+impl Role {
+    /// The word [`roles`] parses back, and the word the editor's toggle is labelled with.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Dirs => "dirs",
+            Self::Background => "background",
+        }
+    }
+
+    /// What a person calls it: `dirs` is the storage's word, "folder" is the user's.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Dirs => "folders",
+            Self::Background => "background",
+        }
+    }
+}
+
+/// The [`Role`] list a `role` field holds when the user has switched every context off.
+///
+/// A real word rather than the empty string, because the empty string *means* something in Go's
+/// format ([`roles`] reads it as `files|dirs`), and the field must not silently reopen the two
+/// contexts the user just closed. [`roles`] answers nothing for it, so such an action appears
+/// nowhere — and the editor refuses to save one.
+pub const ROLE_NONE: &str = "none";
+
+/// The inverse of [`roles`]: the `role` field a set of bits is stored as (`files|background`).
+/// Empty means the user picked nothing, which writes [`ROLE_NONE`].
+#[must_use]
+pub fn role_string(list: &[Role]) -> String {
+    if list.is_empty() {
+        return ROLE_NONE.to_string();
+    }
+    [Role::Files, Role::Dirs, Role::Background]
+        .iter()
+        .filter(|want| list.contains(want))
+        .map(|role| role.word())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The contexts an action appears in, in words: "files and folders", "everywhere".
+///
+/// The one thing this is for is a row or a summary line that has to say `files|dirs` without making
+/// the reader parse storage; every three-bit case is therefore the short word, not the sentence
+/// ("everywhere" also fits the 300 px drawer, where the list of names has to survive).
+#[must_use]
+pub fn describe_roles(list: &[Role]) -> String {
+    if list.is_empty() {
+        return "nowhere (no context picked)".to_string();
+    }
+    if list.len() == 3 {
+        return "everywhere".to_string();
+    }
+    let words: Vec<&str> = list.iter().map(|role| role.label()).collect();
+    match words.as_slice() {
+        [one] => (*one).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        rest => format!(
+            "{}, and {}",
+            rest[..rest.len() - 1].join(", "),
+            rest[rest.len() - 1]
+        ),
+    }
+}
+
 /// The role set of an action, with Go's `normalizeRole`: an empty role or the legacy `"both"` means
 /// `files|dirs`. Unrecognised words are dropped rather than being allowed to imply everything.
 #[must_use]
@@ -234,6 +381,35 @@ pub fn for_context(actions: &[CustomAction], ctx: &ActionContext) -> Vec<CustomA
         .filter(|action| matches(action, ctx))
         .cloned()
         .collect()
+}
+
+/// The patterns that would match exactly these names, so the editor can offer "these files" as one
+/// click instead of a typed glob: `*[a.txt, b.md]` → `["*.md", "*.txt"]`, sorted and deduped.
+///
+/// A name with no extension (a folder, `Makefile`, `.gitignore`) contributes itself verbatim, which
+/// is what [`glob_match`] needs to match it and the only pattern that will.
+#[must_use]
+pub fn suggest_patterns(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let glob = std::path::Path::new(trimmed)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty())
+            .map_or_else(
+                || trimmed.to_lowercase(),
+                |ext| format!("*.{}", ext.to_lowercase()),
+            );
+        if !out.contains(&glob) {
+            out.push(glob);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Go's `matchPattern` (`custom-actions.js:324-335`): an empty list matches everything; otherwise the

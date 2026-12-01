@@ -1355,6 +1355,9 @@ impl ZenApp {
         // …and the quick-find footer's (`Copy Found`, `Cut Found`, `Copy Path`, `Copy Name`), which
         // need `ctx` for the *text* clipboard and a dialog that must stay open.
         crate::dialogs::quick_find::drain(self, ui.ctx());
+        // …and the action editor's Save / Test run / Move / Delete, which must not cost the user the
+        // card they are typing in.
+        crate::dialogs::action_editor::drain(self, ui.ctx());
         // The drag ghost, on the foreground layer, paint-only: it must never claim a click from the row
         // under the pointer (`drag_drop::paint_ghost`).
         if let Some(payload) = self.drag.clone()
@@ -2781,19 +2784,10 @@ impl ZenApp {
             }
             return;
         }
-        if let Answer::Action { kind, outcome } = answer {
-            let slot = match kind {
-                DialogKind::ActionEditor { slot } => slot,
-                _ => self.model.active_pane,
-            };
+        if let Answer::Action { outcome, .. } = answer {
+            // The only thing the card answers by itself is its dismissal; Save / Test run / Move /
+            // Delete are requests, so the card survives them (`action_editor::drain`).
             match outcome {
-                crate::dialogs::ActionOutcome::Saved(draft) => self.save_action(draft),
-                crate::dialogs::ActionOutcome::TestRun(draft) => {
-                    // The dialog closes on any answer; a test run must not cost the user the draft,
-                    // so it comes straight back with the same one.
-                    self.run_action(slot, &draft);
-                    self.open_action_editor(slot, Some(draft));
-                }
                 crate::dialogs::ActionOutcome::Closed => {}
             }
             return;

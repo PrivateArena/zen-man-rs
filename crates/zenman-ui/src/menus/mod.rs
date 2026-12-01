@@ -769,7 +769,10 @@ pub fn custom_specs(actions: &[CustomAction], sel: &ActionContext) -> Vec<MenuSp
             spec(
                 MenuAction::Custom(action.clone()),
                 action.name.clone(),
-                None,
+                // The action's own icon, which is why the editor's Icon picker is worth clicking:
+                // Go drew `custom_actions.icon` in the menu item, and the port had dropped the field
+                // on the floor.
+                Some(crate::icons::icon_for_action(&action)),
                 false,
                 always,
             )

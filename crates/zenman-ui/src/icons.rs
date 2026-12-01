@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use egui::{Color32, Image, ImageSource, Rect, Ui, Vec2};
 
 use zenman_core::entry::FileEntry;
+use zenman_core::services::actions::{Role, roles};
+use zenman_core::store::config::CustomAction;
 
 /// Every shipped icon, name → bytes. The names are the plan row's registry; a test asserts every
 /// name used anywhere in code exists in the set (`set().contains`).
@@ -278,6 +280,71 @@ pub const KNOWN_ICONS: &[&str] = &[
     "workspace",
 ];
 
+/// The names the custom-action editor offers as an icon picker.
+///
+/// A curated subset of [`KNOWN_ICONS`], in the order a reader looks for a thing in: the whole set is
+/// chrome (`chevron-*`, `close`, `menu`, `quad`) and picking one of those for an action would draw a
+/// caret where a program was meant to be. Every name here is asserted to be a real asset — they are
+/// registry names, so `document` and not the `file-text.svg` file it is drawn from.
+pub const ACTION_ICONS: &[&str] = &[
+    "file",
+    "document",
+    "folder",
+    "folder-open",
+    "archive",
+    "terminal",
+    "code",
+    "edit",
+    "copy",
+    "paste",
+    "cut",
+    "trash",
+    "external-link",
+    "link",
+    "star",
+    "home",
+    "search",
+    "settings",
+    "history",
+    "image",
+    "video",
+    "audio",
+    "database",
+    "disk",
+    "drive",
+    "eject",
+    "tree",
+    "list",
+    "grid",
+    "select-all",
+    "arrow-up",
+    "info",
+    "font",
+];
+
+/// The row icon of one custom action: the user's own choice when it names a real asset, and a
+/// stand-in read from the contexts the action appears in otherwise.
+///
+/// Go stored an emoji here (`custom_actions.icon`) and drew it with the browser's font; this shell
+/// draws SVGs, so a stored name that is not an asset falls back rather than painting a hole. That is
+/// also why the fallback reads [`roles`] instead of the raw string: `"files|dirs"` is the common
+/// value and matching the whole string drew a `file` glyph on a folders-and-files action.
+#[must_use]
+pub fn icon_for_action(action: &CustomAction) -> &'static str {
+    let wanted = action.icon.trim();
+    if let Some(name) = KNOWN_ICONS.iter().copied().find(|known| *known == wanted) {
+        return name;
+    }
+    let bits = roles(action);
+    if bits == vec![Role::Background] {
+        "terminal"
+    } else if bits.contains(&Role::Dirs) && !bits.contains(&Role::Files) {
+        "folder"
+    } else {
+        "file"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +421,40 @@ mod tests {
                 "ICON_BY_EXT points at missing icon `{icon}`"
             );
         }
+    }
+
+    #[test]
+    fn the_action_picker_only_offers_real_assets() {
+        let mut seen: Vec<&str> = Vec::new();
+        for name in ACTION_ICONS {
+            assert!(
+                KNOWN_ICONS.contains(name) && set().contains(name),
+                "ACTION_ICONS offers `{name}`, which cannot be drawn"
+            );
+            assert!(!seen.contains(name), "ACTION_ICONS lists `{name}` twice");
+            seen.push(name);
+        }
+    }
+
+    #[test]
+    fn an_action_takes_its_icon_or_one_from_its_contexts() {
+        let mut action = CustomAction {
+            name: "Open".into(),
+            ..Default::default()
+        };
+        // Nothing chosen: the contexts say. Go's `""` and `"both"` mean files *and* folders, which the
+        // old whole-string match read as a file.
+        assert_eq!(icon_for_action(&action), "file");
+        action.role = "dirs".into();
+        assert_eq!(icon_for_action(&action), "folder");
+        action.role = "background".into();
+        assert_eq!(icon_for_action(&action), "terminal");
+        action.role = "files|dirs".into();
+        assert_eq!(icon_for_action(&action), "file");
+        // A chosen asset wins, and an emoji from a migrated Go config is ignored, not drawn.
+        action.icon = "terminal".into();
+        assert_eq!(icon_for_action(&action), "terminal");
+        action.icon = "⚡".into();
+        assert_eq!(icon_for_action(&action), "file");
     }
 }

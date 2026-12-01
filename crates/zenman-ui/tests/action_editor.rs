@@ -346,3 +346,299 @@ impl Env for Recorder {
         }))
     }
 }
+
+// ============================================================ the editor's own decisions
+//
+// The card's whole argument is that the user never types `files|dirs` or `{target_dir}`. Everything
+// below is the code behind that claim, and the first five tests need no window at all: the toggles
+// that write `role`, the chips that write the command, the per-row verdicts that explain the menu, and
+// the two clicks that fill the name filter. The last two are the drawing: kittest opens the real card
+// over a real pane, clicks a toggle, a chip and Save, and asserts what a click must not do — close the
+// card the user is still typing in.
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+use zenman_core::services::actions::Role;
+use zenman_ui::dialogs::Dialog;
+use zenman_ui::dialogs::action_editor::{RowProbe, Verdict};
+
+fn path(text: &str) -> AbsPath {
+    AbsPath::from_path(text).expect("a constant path")
+}
+
+fn rows(dir: &str, entries: &[(&str, bool)]) -> (ActionContext, Vec<RowProbe>) {
+    let mut probe = Vec::new();
+    for (name, is_dir) in entries {
+        probe.push(RowProbe {
+            path: path(&format!("{dir}/{name}")),
+            is_dir: *is_dir,
+        });
+    }
+    let targets: Vec<AbsPath> = probe.iter().map(|row| row.path.clone()).collect();
+    let all_dirs = !targets.is_empty() && probe.iter().all(|row| row.is_dir);
+    (
+        ActionContext::rows(Some(path(dir)), targets, all_dirs),
+        probe,
+    )
+}
+
+#[test]
+fn the_three_toggles_are_the_whole_of_the_role_field() {
+    let (ctx, _) = rows("/tree", &[("a.txt", false)]);
+    let mut editor = ActionEditor::new(PaneSlot::Left, draft("", "Txt", "", ""), ctx);
+    // Go's empty role means files+folders, and that is what the card shows on the first frame.
+    assert!(editor.role_on(Role::Files) && editor.role_on(Role::Dirs));
+    assert!(!editor.role_on(Role::Background));
+    editor.set_role(Role::Dirs, false);
+    assert_eq!(editor.draft.role, "files");
+    editor.set_role(Role::Background, true);
+    assert_eq!(
+        editor.draft.role, "files|background",
+        "the stored order is fixed"
+    );
+    editor.set_role(Role::Files, false);
+    assert_eq!(editor.draft.role, "background");
+    // Every context off is a real state the card must be able to say: the empty string is not it,
+    // because Go reads the empty string as `files|dirs`.
+    editor.set_role(Role::Background, false);
+    assert_eq!(editor.draft.role, "none");
+    assert!(!editor.role_on(Role::Files));
+    editor.validate();
+    assert!(
+        editor
+            .errors
+            .iter()
+            .any(|e| e.contains("pick at least one")),
+        "{:?}",
+        editor.errors
+    );
+    // …and one click puts it back.
+    editor.set_role(Role::Files, true);
+    editor.validate();
+    assert!(editor.errors.is_empty(), "{:?}", editor.errors);
+}
+
+#[test]
+fn a_token_lands_where_the_caret_is_and_a_selection_where_the_selection_was() {
+    let (ctx, _) = rows("/tree", &[("a.txt", false)]);
+    let mut editor = ActionEditor::new(PaneSlot::Left, draft("", "Echo", "files", ""), ctx);
+    // Nothing has touched the box, so a chip appends — Go's behaviour, and the only sane default.
+    editor.draft.command = "xdg-open ".to_string();
+    editor.insert_token("{file}");
+    assert_eq!(editor.draft.command, "xdg-open {file}");
+    editor.draft.command = "open --".to_string();
+    editor.set_command_caret(5, 5);
+    editor.insert_token("{name}");
+    assert_eq!(editor.draft.command, "open {name}--");
+    editor.set_command_caret(5, 11);
+    editor.insert_token("{file}");
+    assert_eq!(
+        editor.draft.command, "open {file}--",
+        "a selected token is replaced, not wrapped"
+    );
+    // The caret is a *character* index and the string is UTF-8: an off-by-`n` byte splice would
+    // panic here or split the `é`.
+    editor.draft.command = "echo café".to_string();
+    editor.set_command_caret(5, 5);
+    editor.insert_token("{name}");
+    assert_eq!(editor.draft.command, "echo {name}café");
+}
+
+#[test]
+fn the_verdict_column_knows_which_rows_are_which() {
+    let (ctx, probe) = rows("/tree", &[("a.txt", false), ("photos", true)]);
+    let seen: Vec<(String, Verdict)> = ActionEditor::new(
+        PaneSlot::Left,
+        draft("x", "Txt", "files", "*.txt"),
+        ctx.clone(),
+    )
+    .with_rows(probe.clone())
+    .verdicts();
+    assert_eq!(
+        seen,
+        vec![
+            ("a.txt".to_string(), Verdict::Shows),
+            ("photos".to_string(), Verdict::WrongKind),
+        ],
+        "a folder in a files-only action is refused for its kind"
+    );
+    // Without the listing's answer the card has only Go's aggregate bit, so the folder is blamed for
+    // its *name* — the difference is what the row is there to say.
+    let blind = ActionEditor::new(PaneSlot::Left, draft("x", "Txt", "files", "*.txt"), ctx);
+    assert_eq!(blind.verdicts()[1].1, Verdict::WrongName);
+    assert_eq!(blind.matching_rows(), 1);
+}
+
+#[test]
+fn a_pattern_is_two_clicks_and_never_a_typing_test() {
+    let (ctx, probe) = rows(
+        "/tree",
+        &[("Photo.JPG", false), ("notes.md", false), ("raws", true)],
+    );
+    let mut editor =
+        ActionEditor::new(PaneSlot::Left, draft("", "X", "files", ""), ctx).with_rows(probe);
+    let names = editor.selected_names();
+    assert_eq!(names, vec!["Photo.JPG", "notes.md", "raws"]);
+    editor.patterns_from(&names);
+    assert_eq!(editor.draft.patterns, "*.jpg,*.md,raws");
+    editor.patterns_from(&names);
+    assert_eq!(
+        editor.draft.patterns, "*.jpg,*.md,raws",
+        "a second click widens the filter; it never starts it over, and never lists a glob twice"
+    );
+    editor.add_pattern("*.jpg");
+    assert_eq!(
+        editor.draft.patterns, "*.jpg,*.md,raws",
+        "a glob already listed is not listed twice"
+    );
+    editor.add_pattern("  ");
+    editor.add_pattern("*.png");
+    assert_eq!(editor.draft.patterns, "*.jpg,*.md,raws,*.png");
+    editor.validate();
+    assert!(editor.errors.is_empty(), "{:?}", editor.errors);
+}
+
+#[test]
+fn the_card_knows_a_saved_row_from_a_draft() {
+    let (ctx, _) = rows("/tree", &[("a.txt", false)]);
+    let stored = draft("id-1", "Echo", "files", "");
+    let mut editor = ActionEditor::new(PaneSlot::Left, stored.clone(), ctx);
+    editor.order = vec!["other".to_string(), "id-1".to_string()];
+    assert!(
+        editor.saved,
+        "a draft that came from the store is the store's"
+    );
+    assert!(!editor.dirty());
+    editor.draft.name = "Echo 2".to_string();
+    assert!(editor.dirty());
+    editor.draft.name.clone_from(&stored.name);
+    assert!(!editor.dirty(), "back to the stored words is not a change");
+    assert_eq!(editor.position(), Some(1));
+}
+
+// ---------------------------------------------------------------------------- the drawing
+
+/// 12c's harness shape: the real frame loop, so the card is drawn by the same code the shell runs.
+fn card_harness(app: ZenApp) -> Harness<'static, ZenApp> {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        // A token chip's tooltip and the field hints are text, and the fork's `TextEdit` never
+        // surfaces an accessible name (see `tests/dialogs.rs`).
+        .with_accessibility_check(false)
+        .with_context_setup(|ctx| {
+            egui_extras::install_image_loaders(ctx);
+            zenman_ui::theme::fonts::install(ctx);
+            zenman_ui::theme::apply(ctx, zenman_core::store::config::ThemeMode::Dark);
+        })
+        .build_ui_state(
+            |ui, app| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    settle(&mut harness);
+    harness
+}
+
+fn settle(harness: &mut Harness<'static, ZenApp>) {
+    for _ in 0..6 {
+        harness.run();
+    }
+}
+
+fn click(harness: &mut Harness<'static, ZenApp>, label: &str) {
+    harness.get_by_label(label).click();
+    settle(harness);
+}
+
+/// The open card, mutably — the test's stand-in for the user's keystrokes.
+fn edit_card(harness: &mut Harness<'static, ZenApp>, name: &str, command: &str) {
+    match harness.state_mut().dialogs.active_mut() {
+        Some(Dialog::ActionEditor(card)) => {
+            card.draft.name = name.to_string();
+            card.draft.command = command.to_string();
+        }
+        other => panic!("no card is open, only {other:?}"),
+    }
+    harness.run();
+}
+
+fn card_draft(harness: &Harness<'static, ZenApp>) -> CustomAction {
+    match harness.state().dialogs.active() {
+        Some(Dialog::ActionEditor(card)) => card.draft.clone(),
+        other => panic!("no card is open, only {other:?}"),
+    }
+}
+
+#[test]
+fn the_context_toggles_answer_a_click_and_not_a_keystroke() {
+    let dir = clean("ae-card-toggles");
+    let (session, _env) = recorder_session("ae-card-toggles");
+    let mut app = app_over(&dir, session);
+    app.open_action_editor(PaneSlot::Left, None);
+    let mut harness = card_harness(app);
+    assert!(harness.state().dialogs.is_open());
+    // Both are on (Go's default), so the first click switches one off.
+    click(&mut harness, "a Folder");
+    assert_eq!(card_draft(&harness).role, "files");
+    click(&mut harness, "the Empty area");
+    assert_eq!(card_draft(&harness).role, "files|background");
+    click(&mut harness, "a File");
+    assert_eq!(card_draft(&harness).role, "background");
+    // What the card prints beside the toggles is the *word* — `role` itself is never shown, and
+    // never typed.
+    // What the card prints beside the toggles is the *word*: `role` itself is never shown, and never
+    // typed. A missing word here is a panic inside `get_by_label`.
+    let _ = harness.get_by_label("background");
+}
+
+#[test]
+fn the_card_survives_its_own_save() {
+    let dir = clean("ae-card-save");
+    let (session, _env) = recorder_session("ae-card-save");
+    let mut app = app_over(&dir, session);
+    app.open_action_editor(PaneSlot::Left, None);
+    let mut harness = card_harness(app);
+    // An empty draft cannot be saved: the button is there, and does nothing.
+    click(&mut harness, "Save");
+    assert!(harness.state().dialogs.is_open());
+    assert!(
+        harness.state().session.custom_actions().is_empty(),
+        "an empty draft was written to the config"
+    );
+    edit_card(&mut harness, "Echo", "xdg-open ");
+    click(&mut harness, "Save");
+    let saved = harness.state().session.custom_actions();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(saved[0].name, "Echo");
+    assert!(
+        harness.state().dialogs.is_open(),
+        "the card closed on its own save, taking the draft with it"
+    );
+    assert_eq!(
+        card_draft(&harness).id,
+        saved[0].id,
+        "the card lost the id its save created"
+    );
+    // A chip writes the command, and the card now says it holds work the config does not.
+    click(&mut harness, "{file}");
+    assert_eq!(card_draft(&harness).command, "xdg-open {file}");
+    let dirty = match harness.state().dialogs.active() {
+        Some(Dialog::ActionEditor(card)) => card.dirty(),
+        other => panic!("no card is open, only {other:?}"),
+    };
+    assert!(dirty, "an unsaved edit read as saved");
+    // The label changed to the honest one, and it really does discard: the config keeps the old line.
+    click(&mut harness, "Discard");
+    assert!(
+        !harness.state().dialogs.is_open(),
+        "Discard left the card up"
+    );
+    assert_eq!(
+        harness.state().session.custom_actions()[0].command,
+        "xdg-open ",
+        "Discard wrote the draft anyway"
+    );
+}

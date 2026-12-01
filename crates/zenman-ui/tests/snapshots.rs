@@ -132,6 +132,12 @@ enum Scene {
         /// Which list the panel shows; the chord and the rows follow from it.
         kind: SwitchKind,
     },
+    /// The custom-action editor card, open on a filled draft over a mixed selection — the rows
+    /// the verdict column judges.
+    ActionEditor {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
 }
 
 /// Which drawer [`Scene::Drawer`] opens.
@@ -184,6 +190,7 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("19-recent-groups.png", "", "the same panel over the pane's tab groups, held open by Alt+Z — ours alone: no reference screenshot shows the overlay at all, let alone over groups"),
     ("20-autohide-floating.png", "", "the places drawer floating over the listing it holds no room for — ours alone: Go's drawers could only dock or vanish, so the auto-hide state has no reference frame"),
     ("21-autohide-edge.png", "", "the amber marker a tucked-away custom-actions drawer leaves at the frame's edge — ours alone: the state did not exist in Go"),
+    ("22-action-editor.png", "", "the custom-action editor card, filled over a directory and two files with a token chip hovered — ours alone: Go's editor was a second modal in the page's own HTML, and no reference screenshot shows it"),
 ];
 
 /// The `REFERENCE_MAP` row of one baseline: its Go reference (empty when it has none) and the note.
@@ -238,6 +245,7 @@ impl Scene {
                 ..
             } => "18-recent-tabs.png",
             Self::Switcher { .. } => "19-recent-groups.png",
+            Self::ActionEditor { .. } => "22-action-editor.png",
         }
     }
 
@@ -257,6 +265,7 @@ impl Scene {
             | Self::AppMenu { tag }
             | Self::Switcher { tag, .. }
             | Self::AutoHide { tag, .. }
+            | Self::ActionEditor { tag }
             | Self::Index { tag, .. } => tag,
         }
     }
@@ -354,6 +363,7 @@ impl Scene {
             }
             Self::BatchRename { tag }
             | Self::QuickFind { tag }
+            | Self::ActionEditor { tag }
             | Self::Address { tag }
             | Self::AppMenu { tag }
             | Self::Drawer { tag, .. }
@@ -548,6 +558,7 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
         Scene::AppMenu { .. } => drive_app_menu(&mut harness),
         Scene::AutoHide { side, out, .. } => drive_auto_hide(&mut harness, *side, *out),
         Scene::Switcher { kind, .. } => drive_switcher(&mut harness, *kind),
+        Scene::ActionEditor { .. } => drive_action_editor(&mut harness),
         Scene::Index { running, .. } => drive_index(&mut harness, *running),
     }
 
@@ -1119,6 +1130,67 @@ fn drive_batch_rename(harness: &mut Harness<'static, ZenApp>, tag: &'static str)
         other => panic!("the batch-rename dialog is not open: {other:?}"),
     }
     assert_labels(harness, &["listing", "a.txt"]);
+}
+
+/// `22-action-editor`: a one-directory-and-one-file selection — ctrl-click, so the two rows are not a
+/// range — then the editor card on it, with the draft filled. The mixed selection is the point: the
+/// verdict column has to show its answer for both row kinds.
+fn drive_action_editor(harness: &mut Harness<'static, ZenApp>) {
+    settle(harness);
+    harness.get_by_label("docs").click();
+    settle(harness);
+    for name in ["a.txt", "c.md"] {
+        harness.get_by_label(name).click_modifiers(egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        });
+        settle(harness);
+    }
+    assert_eq!(
+        shown(harness.state()).sel.len(),
+        3,
+        "the ctrl-clicks added their rows beside `docs` instead of ranging over the rows between"
+    );
+    // The real entry point, and the reason the card has rows to judge: it reads the pane's
+    // selection when it opens.
+    harness.state_mut().open_action_editor(PaneSlot::Left, None);
+    settle(harness);
+    // Fill the draft the way the fields do, so the artefact shows a finished action — and the
+    // verdicts the *filled* draft earns — rather than an empty card.
+    match harness.state_mut().dialogs.active_mut() {
+        Some(Dialog::ActionEditor(card)) => {
+            // Files named `*.txt` only: the three selected rows then answer all three ways the
+            // verdict column can — shows, wrong kind, wrong name.
+            card.draft.name = "Open in VS Code".to_string();
+            card.draft.command = "code {files}".to_string();
+            card.draft.role = "files".to_string();
+            card.draft.patterns = "*.txt".to_string();
+            card.draft.icon = "code".to_string();
+            card.draft.show_output = false;
+        }
+        other => panic!("the action editor is not open: {other:?}"),
+    }
+    // The pointer rests on one token chip: this is where the card answers "what does `{files}` even
+    // do" without the user having to remember it.
+    harness.get_by_label("{files}").hover();
+    settle(harness);
+    match harness.state().dialogs.active() {
+        Some(Dialog::ActionEditor(card)) => {
+            assert_eq!(card.rows.len(), 3, "the card carries the mixed selection");
+            assert!(
+                card.rows.iter().any(|row| row.is_dir) && card.rows.iter().any(|row| !row.is_dir),
+                "one directory and one file, so the verdict column shows both kinds: {:?}",
+                card.rows
+            );
+            assert!(
+                card.errors.is_empty(),
+                "the filled draft validates: {:?}",
+                card.errors
+            );
+        }
+        other => panic!("the action editor closed itself: {other:?}"),
+    }
+    assert_labels(harness, &["listing", "docs"]);
 }
 
 /// `14-quick-find`: <kbd>Ctrl</kbd>+<kbd>F</kbd> and a typed query — real keystrokes — then the walk's
@@ -1743,6 +1815,13 @@ fn batch_rename_snapshot_renders_or_skips_with_a_reason() {
     let scene = Scene::BatchRename { tag: "snap-batch" };
     let Some(image) = render(&scene) else { return };
     assert_covers(&image, 0.2, "the batch-rename dialog");
+}
+
+#[test]
+fn action_editor_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::ActionEditor { tag: "snap-action" };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(&image, 0.2, "the custom-action editor card");
 }
 
 #[test]
