@@ -25,7 +25,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -159,6 +159,20 @@ enum Scene {
         /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
         tag: &'static str,
     },
+    /// The left drawer **mid-drag**: a Quick Launch row carried by its grip, the pointer held down
+    /// over the gap below its neighbour, so the dragged row is muted and the drop bar is painted
+    /// (`docs/quick-launch-plan.md` §12).
+    RowDrag {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
+    /// The left drawer mid-drag **over the other list**: a bookmark carried by its grip and parked
+    /// inside the Quick Launch section, so the band that would take it is outlined and no gap bar is
+    /// painted (`docs/quick-launch-plan.md` §13 — the drop would turn the bookmark into a launcher).
+    RowConvert {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
 }
 
 /// Which drawer [`Scene::Drawer`] opens.
@@ -215,6 +229,8 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("23-file-picker.png", "", "the file/folder picker card over the listing it was opened from, aimed at the Icon `Browse…` target — ours alone: Go handed every pick to the browser's native dialog, so no reference frame shows one"),
     ("24-icon-browse.png", "", "the action editor's Icon popup, open: the glyph grid, then `Browse…`, then the row that clears the pick — ours alone: Go's icon field was plain text in the page's own HTML"),
     ("25-quick-launch.png", "", "the left drawer with one Quick Launch row hovered, so the hover-revealed `edit` glyph and `×` both show — ours alone: Quick Launch is a port-only section with no Go counterpart, and no reference frame shows it (empty Go reference)"),
+    ("26-row-drag.png", "", "the left drawer mid-drag: a Quick Launch row carried by its grip, the pointer held over the gap under its neighbour, the drop bar painted — ours alone: neither the grip nor the reorder exists in Go, so no reference frame can show one (empty Go reference)"),
+    ("27-row-convert.png", "", "the left drawer mid-drag over the *other* list: a bookmark carried by its grip and parked inside the Quick Launch section, whose band is outlined as the drop target — ours alone: the two user lists and the conversion between them are both port-only, so no reference frame has either to point at (empty Go reference)"),
 ];
 
 /// The `REFERENCE_MAP` row of one baseline: its Go reference (empty when it has none) and the note.
@@ -273,6 +289,8 @@ impl Scene {
             Self::FilePicker { .. } => "23-file-picker.png",
             Self::IconBrowse { .. } => "24-icon-browse.png",
             Self::QuickLaunch { .. } => "25-quick-launch.png",
+            Self::RowDrag { .. } => "26-row-drag.png",
+            Self::RowConvert { .. } => "27-row-convert.png",
         }
     }
 
@@ -296,6 +314,8 @@ impl Scene {
             | Self::FilePicker { tag }
             | Self::IconBrowse { tag }
             | Self::QuickLaunch { tag }
+            | Self::RowDrag { tag }
+            | Self::RowConvert { tag }
             | Self::Index { tag, .. } => tag,
         }
     }
@@ -308,7 +328,11 @@ impl Scene {
         // session directory would seed it twice.
         matches!(
             self,
-            Self::ActionLog { .. } | Self::Index { .. } | Self::QuickLaunch { .. }
+            Self::ActionLog { .. }
+                | Self::Index { .. }
+                | Self::QuickLaunch { .. }
+                | Self::RowDrag { .. }
+                | Self::RowConvert { .. }
         )
     }
 
@@ -414,13 +438,26 @@ impl Scene {
                 // One stored row, seeded through the engine's own writer so the drawer reads it
                 // exactly the way a user's Save would have left it. The session directory is
                 // fresh (`needs_fresh_session`), so one build draws exactly one row.
-                app.session
-                    .add_quick_launch(zenman_core::store::config::QuickLaunch {
-                        name: "Quick Xterm".to_string(),
-                        path: "/usr/bin/xterm".to_string(),
-                        icon: String::new(),
-                    })
-                    .expect("the seed row is valid");
+                seed_quick_launch(&mut app, "Quick Xterm");
+            }
+            Self::RowDrag { tag } => {
+                app.set_layout(panes_for(LayoutMode::Single));
+                app.open_tab(PaneSlot::Left, fixture_path(&common::listing_tree(tag)));
+                // Two rows, because the artefact is the *gap between them*: one is carried, the
+                // other is the neighbour the drop bar is drawn against.
+                seed_quick_launch(&mut app, "Quick A");
+                seed_quick_launch(&mut app, "Quick B");
+            }
+            Self::RowConvert { tag } => {
+                let tree = common::listing_tree(tag);
+                app.set_layout(panes_for(LayoutMode::Single));
+                app.open_tab(PaneSlot::Left, fixture_path(&tree));
+                // One list apiece, so the artefact shows the row leaving one band and the band it is
+                // aimed at holding something: an outline around an empty section would read as a
+                // highlight of the words rather than of the list.
+                seed_quick_launch(&mut app, "Quick A");
+                seed_bookmark(&mut app, &tree.join("docs"));
+                seed_bookmark(&mut app, &tree.join("reports"));
             }
             Self::FilePicker { tag } => {
                 // The picker shows the folder the `Browse…` row opens it on, and that row only ever
@@ -627,6 +664,8 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
         Scene::FilePicker { tag } => drive_file_picker(&mut harness, tag),
         Scene::IconBrowse { .. } => drive_icon_browse(&mut harness),
         Scene::QuickLaunch { .. } => drive_quick_launch(&mut harness),
+        Scene::RowDrag { .. } => drive_row_drag(&mut harness),
+        Scene::RowConvert { .. } => drive_row_convert(&mut harness),
         Scene::Index { running, .. } => drive_index(&mut harness, *running),
     }
 
@@ -893,6 +932,28 @@ fn drive_icon_browse(harness: &mut Harness<'static, ZenApp>) {
     assert_labels(harness, &["Browse…", "none — follow the context"]);
 }
 
+/// One stored Quick Launch row, written through the engine so the drawer reads it exactly the way a
+/// user's Save would have left it (id and all — `Session::add_quick_launch` mints it).
+fn seed_quick_launch(app: &mut ZenApp, name: &str) {
+    app.session
+        .add_quick_launch(zenman_core::store::config::QuickLaunch {
+            id: String::new(),
+            name: name.to_string(),
+            path: "/usr/bin/xterm".to_string(),
+            icon: String::new(),
+        })
+        .unwrap_or_else(|e| panic!("seed {name}: {}", e.user_message()));
+}
+
+/// …and one **bookmark**, through the engine's writer so the row is the normalised path the drawer
+/// will read back. The scene that needs them is §13's, and the fixture's own subdirectories are the
+/// paths a reader of the artefact recognises.
+fn seed_bookmark(app: &mut ZenApp, path: &Path) {
+    app.session
+        .add_favourite(&path.display().to_string())
+        .unwrap_or_else(|e| panic!("bookmark {}: {}", path.display(), e.user_message()));
+}
+
 /// `25-quick-launch`: the left drawer with one seeded Quick Launch row, the pointer resting on it
 /// so both hover-revealed glyphs — the `edit` icon and the `×` — are painted (`edit <name>` and
 /// `remove <name>` are then in the tree too, which is what the driver asserts).
@@ -928,6 +989,103 @@ fn drive_quick_launch(harness: &mut Harness<'static, ZenApp>) {
             "remove Quick Xterm",
         ],
     );
+}
+
+/// `26-row-drag`: the left drawer with the pointer *held* on a row's grip and the drop bar painted.
+///
+/// The harness can hold a button down across a render — `Harness::render()` paints the pass the last
+/// frame produced and runs no frame of its own — so this is a genuine mid-gesture frame: press,
+/// move, and stop. The assertion that follows is the one that makes the artefact mean what it says:
+/// the shell is still carrying the row, so the pixels are a drag, not a drawer with a line in it.
+fn drive_row_drag(harness: &mut Harness<'static, ZenApp>) {
+    settle(harness);
+    dispatch(harness, Command::ToggleLeftDrawer);
+    settle(harness);
+    let width = harness.state().tokens.left_drawer_width;
+    let grip = harness
+        .query_all_by_label("move Quick A")
+        .map(|node| node.rect())
+        .find(|rect| rect.max.x <= width)
+        .expect("the carried row has a grip")
+        .center();
+    let row = harness
+        .query_all_by_label("Quick B")
+        .map(|node| node.rect())
+        .find(|rect| rect.max.x <= width)
+        .expect("the neighbour row is drawn")
+        .center();
+    // Press, walk, and *do not release*: the frame that gets rendered is the frame with the row in
+    // the air (`common::drag` would let go, and the artefact would be an ordinary drawer).
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: grip,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run();
+    let to = egui::pos2(row.x, row.y + 6.0);
+    for t in [0.25_f32, 0.5, 0.75, 1.0] {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(grip.lerp(to, t)));
+        harness.run();
+    }
+    assert!(
+        harness.state().row_drag.is_some(),
+        "the frame that is about to be painted is not carrying a row"
+    );
+    assert_labels(harness, &["move Quick A", "Quick A", "Quick B"]);
+}
+
+/// `27-row-convert`: the left drawer with a bookmark *held* over the other user list, the section
+/// that would take it outlined.
+///
+/// The §12 artefact above it is the same trick — press, walk, and never release, because
+/// `Harness::render()` paints the pass the last frame produced and runs no frame of its own — pointed
+/// at the one frame §13 adds: the pointer is parked on the other list's **row**, which is inside
+/// that section's *hit* band, so the artefact can only show the *target outline* if the band is what
+/// the hit-test answered. Not on the section's header: the header is the fold's line, and the strip
+/// above it is where the list the row came from drops its `End` (`section_band`) — the outline is
+/// *painted* from the header either way, which is what this artefact measures. The two decorations
+/// are deliberately not shown together: a gap bar and a target box in one frame would leave a
+/// reviewer guessing which one the drop answers.
+fn drive_row_convert(harness: &mut Harness<'static, ZenApp>) {
+    settle(harness);
+    dispatch(harness, Command::ToggleLeftDrawer);
+    settle(harness);
+    let width = harness.state().tokens.left_drawer_width;
+    let grip = harness
+        .query_all_by_label("move reports")
+        .map(|node| node.rect())
+        .find(|rect| rect.max.x <= width)
+        .expect("the carried bookmark has a grip")
+        .center();
+    let band = harness
+        .query_all_by_label("Quick A")
+        .map(|node| node.rect())
+        .find(|rect| rect.max.x <= width)
+        .expect("the target section has a row to park the pointer on")
+        .center();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: grip,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run();
+    for t in [0.25_f32, 0.5, 0.75, 1.0] {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(grip.lerp(band, t)));
+        harness.run();
+    }
+    assert!(
+        harness.state().row_drag.is_some(),
+        "the frame that is about to be painted is not carrying a row"
+    );
+    assert_labels(harness, &["move reports", "QUICK LAUNCH", "Quick A"]);
 }
 
 /// The frame is not blank *because of the widget tree*: these labels are in it.
@@ -2031,6 +2189,32 @@ fn quick_launch_snapshot_renders_or_skips_with_a_reason() {
         &image,
         0.2,
         "the left drawer with a hovered Quick Launch row",
+    );
+}
+
+#[test]
+fn row_drag_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::RowDrag {
+        tag: "snap-row-drag",
+    };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(
+        &image,
+        0.2,
+        "the left drawer with a row held mid-drag and the drop bar painted",
+    );
+}
+
+#[test]
+fn row_convert_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::RowConvert {
+        tag: "snap-row-convert",
+    };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(
+        &image,
+        0.2,
+        "the left drawer with a bookmark held over the Quick Launch section and its band outlined",
     );
 }
 

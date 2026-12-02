@@ -17,10 +17,16 @@
 //! [`QuickLaunch`] draft, hands it to [`drain`], and the shell does the
 //! [`Session::add_quick_launch`](zenman_core::session::Session::add_quick_launch) /
 //! [`Session::update_quick_launch`](zenman_core::session::Session::update_quick_launch) after the
-//! draw. That is the crate's one rule for dialogs (plan §4.1), and it is what lets the row index the
-//! card edits — [`QuickLaunchEditor::at`] — be the shell's answer rather than a guess: the engine
-//! mints the index on the first Save and the card adopts it, so a second Save updates the row it
+//! draw. That is the crate's one rule for dialogs (plan §4.1), and it is what lets the row *id* the
+//! card edits — [`QuickLaunchEditor::id`] — be the shell's answer rather than a guess: the engine
+//! mints the id on the first Save and the card adopts it, so a second Save updates the row it
 //! just created instead of appending a copy of it.
+//!
+//! The card addresses its row by id and never by position (plan §9, part 2). A position is a
+//! promise the list cannot keep — a row removed above an open card, or (plan §12) dragged, moves
+//! out from under it — while the id names the same row wherever the list puts it. So a card can
+//! only ever write the row it was opened on: a row that has gone is a `NotFound` the engine refuses
+//! with no byte changed, and there is no stale index to re-aim.
 //!
 //! # Validation
 //!
@@ -28,7 +34,10 @@
 //! [`ZenApp::save_quick_launch`](crate::app::ZenApp::save_quick_launch) trims before handing the
 //! draft to the engine — [`ZenConfig::validate`](zenman_core::store::config::ZenConfig::validate)
 //! refuses a *blank* one too, so even a hand-edited `config.json` cannot seed the drawer with a
-//! row that has no visible text. A refusal the card can see is shown inline and disables Save;
+//! row that has no visible text. A path is also checked for **shape** (plan §11): an absolute path,
+//! a `~`-prefixed one, or a bare word with no separator in it — the three the engine will answer
+//! for — because `bin/x` otherwise saves here and refuses itself on the click two minutes later.
+//! A refusal the card can see is shown inline and disables Save;
 //! one it cannot (a row the engine still would not keep) comes back as a toast and the card
 //! stays open with its draft.
 
@@ -78,7 +87,7 @@ const ICON_ID: &str = "zenman-quick-launch-icon";
 pub enum QuickLaunchRequest {
     /// [`Session::add_quick_launch`](zenman_core::session::Session::add_quick_launch) when the card
     /// has no row yet, [`Session::update_quick_launch`](zenman_core::session::Session::update_quick_launch)
-    /// when it has one — which is [`QuickLaunchEditor::at`]'s only job.
+    /// when it has one — which is [`QuickLaunchEditor::id`]'s only job.
     Save(QuickLaunch),
     /// The Path `Browse…`: open the shell's picker over **any** file, because any file is a
     /// legitimate program (plan §6). The answer does not come back through this request — the pick
@@ -117,8 +126,8 @@ pub struct QuickLaunchEditor {
     /// travels with the dialog, never with whatever pane is focused when a button is clicked).
     pub slot: PaneSlot,
     /// The stored row this card writes, or `None` while it is still a new one. [`drain`] fills it in
-    /// from the index the engine assigned on the first Save.
-    pub at: Option<usize>,
+    /// from the id the engine minted on the first Save.
+    pub id: Option<String>,
     /// The draft being written.
     pub draft: QuickLaunch,
     /// The stored copy this draft came from, for [`Self::dirty`].
@@ -133,12 +142,12 @@ pub struct QuickLaunchEditor {
 }
 
 impl QuickLaunchEditor {
-    /// Edit the stored row at `at`, or draft a new one when `at` is `None`. The index is the
+    /// Edit the stored row with this `id`, or draft a new one when `id` is `None`. The id is the
     /// shell's to give and the engine's to mint on the first Save — which is what makes Save-then-
     /// Save update one row instead of appending a second copy of it.
     #[must_use]
-    pub fn new(slot: PaneSlot, at: Option<usize>, draft: QuickLaunch) -> Self {
-        let saved = at.is_some();
+    pub fn new(slot: PaneSlot, id: Option<String>, draft: QuickLaunch) -> Self {
+        let saved = id.is_some();
         let origin = if saved {
             draft.clone()
         } else {
@@ -150,7 +159,7 @@ impl QuickLaunchEditor {
         };
         Self {
             slot,
-            at,
+            id,
             draft,
             origin,
             saved,
@@ -160,8 +169,10 @@ impl QuickLaunchEditor {
     }
 
     /// The draft's own words, read the way the drawer will read them: a row needs a name to draw
-    /// and a path to run, and a field of spaces has neither. The blank test is the one
-    /// [`Self::stored_form`] makes, so the card cannot say a draft is good and the engine refuse it.
+    /// and a path to run, a field of spaces has neither, and a path of the wrong *shape* cannot be
+    /// run either. The blank test is the one [`Self::stored_form`] makes, so the card cannot say a
+    /// draft is good and the engine refuse it; the shape test is [`program_shape_is_legal`], which is
+    /// plan §11's rule told before the click rather than after it.
     #[must_use]
     pub fn validate(&self) -> Vec<&'static str> {
         let stored = self.stored_form();
@@ -171,6 +182,8 @@ impl QuickLaunchEditor {
         }
         if stored.path.is_empty() {
             out.push("the program to run is required");
+        } else if !program_shape_is_legal(&stored.path) {
+            out.push("the program is an absolute path, a ~ path, or a name on PATH");
         }
         out
     }
@@ -191,10 +204,23 @@ impl QuickLaunchEditor {
     }
 
     /// The draft as a successful Save would leave it in the config: the two fields the engine
-    /// refuses to keep blank, trimmed of the padding nobody meant to store.
+    /// refuses to keep blank, trimmed of the padding nobody meant to store, and the row's id —
+    /// read from [`id`](Self::id), the card's address, not from the draft. The id is not a field
+    /// the user types: a card opened on a stored row carries it in from the drawer, a card on a new
+    /// row has none until the engine mints one and [`ZenApp::save_quick_launch`] hands the stored
+    /// row back. Taking it from the draft would make every saved row read as unsaved work the
+    /// moment it gained its id.
+    ///
+    /// [`ZenApp::save_quick_launch`]: crate::app::ZenApp::save_quick_launch
     #[must_use]
     pub fn stored_form(&self) -> QuickLaunch {
         QuickLaunch {
+            // The card's address, or the empty string for a row the engine has not made yet. That
+            // empty string is a *value* this function exists to compare, never an address: the
+            // write is aimed by [`id`](Self::id) itself, and the id the create ends up with comes
+            // back from [`ZenApp::save_quick_launch`] — which answers with the id `add_quick_launch`
+            // stored, so there is nothing here to recover, and nothing to default an id to.
+            id: self.id.clone().unwrap_or_default(),
             name: self.draft.name.trim().to_string(),
             path: self.draft.path.trim().to_string(),
             icon: self.draft.icon.clone(),
@@ -465,6 +491,24 @@ fn glyph_preview(ui: &mut Ui, tokens: &Tokens, draft: &QuickLaunch) {
         });
 }
 
+/// The shapes of a program the engine will accept (plan §11): an **absolute** path, a
+/// **`~`-prefixed** one, or a **bare word** with no separator in it. `bin/x` and `../x` are none of
+/// the three, and `Session::resolve_program` refuses them on the click — which is the toast the card
+/// is trying to save somebody from.
+///
+/// Why this is a shape test and not a call into the engine: `resolve_program` is the right authority
+/// at click time and the wrong layer at keystroke time. It answers an `AbsPath` for a value the user
+/// may still be typing, its bare-name arm walks `PATH` (one `stat` per entry, on every frame the card
+/// is open — the draw-path rule plan §11 closes with "the row shows the stored text"), and a card
+/// that asked it would call `firefox` a mistake on a machine that has it two directories away. The
+/// three shapes are decidable from the text alone, and the text is all the card has.
+#[must_use]
+fn program_shape_is_legal(path: &str) -> bool {
+    path.starts_with('~')
+        || std::path::Path::new(path).has_root()
+        || !path.contains(std::path::is_separator)
+}
+
 /// The errors and the two verbs.
 fn footer(
     ui: &mut Ui,
@@ -516,11 +560,10 @@ pub fn drain(app: &mut ZenApp, ctx: &egui::Context) {
     let Some(mut dialog) = app.dialogs.take() else {
         return;
     };
-    let (mut at, path, origin, requests) = match &mut dialog {
+    let (mut id, path, requests) = match &mut dialog {
         Dialog::QuickLaunchEditor(card) => (
-            card.at,
+            card.id.clone(),
             card.draft.path.clone(),
-            card.origin.clone(),
             std::mem::take(&mut card.requests),
         ),
         _ => {
@@ -533,18 +576,18 @@ pub fn drain(app: &mut ZenApp, ctx: &egui::Context) {
     for request in requests {
         match request {
             QuickLaunchRequest::Save(draft) => {
-                // `origin` is the row the card was opened with, as it was last stored: the shell
-                // refuses the write when the row at `at` is no longer that one, because the
-                // drawer answers clicks under this card and its `×` can move the rows out from
-                // under the card's index (`ZenApp::save_quick_launch`'s doc names the defect).
-                if let Some((written, stored)) = app.save_quick_launch(at, draft, &origin) {
-                    // The engine answered with the index it wrote — the row it appended for a
-                    // create, the card's own for an update. Re-deriving it from the list's length
-                    // would be a guess about a writer that has not happened yet; adopting the
-                    // answer means the next Save updates this row instead of appending a copy.
-                    at = Some(written);
+                // The write is addressed by id, so the card needs no guard of its own: the row it
+                // was opened on is the row `id` names, wherever the drawer has moved it, and a row
+                // that is no longer there is a `NotFound` the engine refuses with no byte changed
+                // (`ZenApp::save_quick_launch`'s doc says why the index guard went away).
+                if let Some((written, stored)) = app.save_quick_launch(id.as_deref(), draft) {
+                    // The engine answered with the id it wrote — the one it minted for a create,
+                    // the card's own for an update. Re-deriving an address from the list's length
+                    // would be a guess about a writer that has not happened yet; adopting the answer
+                    // means the next Save updates this row instead of appending a copy.
+                    id = Some(written);
                     if let Some(Dialog::QuickLaunchEditor(card)) = app.dialogs.active_mut() {
-                        card.at = at;
+                        card.id = id.clone();
                         card.origin = stored;
                         card.saved = true;
                     }

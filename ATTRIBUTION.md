@@ -12,7 +12,7 @@ is the gate that house rule 3 (an asset and its attribution land in the same com
 
 ## `assets/icons/` — the zen-man icon set
 
-45 line icons, authored **originally for this project** (2026) by the zen-man-rs contributors, drawn
+46 line icons, authored **originally for this project** (2026) by the zen-man-rs contributors, drawn
 from scratch as simple geometric `viewBox="0 0 24 24"` stroke glyphs (`stroke="currentColor"`,
 `stroke-width="2"`, the conventions `craft_ui::icons::SvgStyle` rewrites at load time). They are not
 derived from any third-party icon set: no path data was copied from Feather/Lucide/Material or any
@@ -46,6 +46,7 @@ required beyond this file.
 | `assets/icons/folder.svg` | MIT OR Apache-2.0 | closed folder | directory rows, pane headers, bookmarks |
 | `assets/icons/font.svg` | MIT OR Apache-2.0 | letter A | font file rows |
 | `assets/icons/grid.svg` | MIT OR Apache-2.0 | four tiles | grid view mode |
+| `assets/icons/grip.svg` | MIT OR Apache-2.0 | six dots in a 2×3 grid | the drawer row's drag handle |
 | `assets/icons/history.svg` | MIT OR Apache-2.0 | clock with returning arrow | action-history toggle |
 | `assets/icons/home.svg` | MIT OR Apache-2.0 | house | home breadcrumb |
 | `assets/icons/image.svg` | MIT OR Apache-2.0 | picture | image rows |

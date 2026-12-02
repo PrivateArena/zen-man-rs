@@ -151,3 +151,17 @@ pub fn paint_drop_target(ui: &Ui, tokens: &Tokens, rect: egui::Rect) {
         egui::StrokeKind::Inside,
     );
 }
+
+/// The gap a dragged row lands in: `bar` filled in [`Tokens::accent`].
+///
+/// The other half of the decoration this module owns — [`paint_drop_target`] outlines the *box* a
+/// file drop would take, and a reorder has no box: it has a line **between** two rows. The caller
+/// works out which rect its own layout means — the drawer's [`gap_bar`](crate::panels::side_panel)
+/// does — and the tab strip's own helper fills the same way by hand; a third caller should come here
+/// rather than decide the accent colour a second time. The thickness belongs to the caller, and the
+/// drawer's is [`Tokens::group_drop_bar`].
+///
+/// [`Tokens::group_drop_bar`]: crate::theme::Tokens::group_drop_bar
+pub fn paint_drop_bar(ui: &Ui, tokens: &Tokens, bar: egui::Rect) {
+    ui.painter().rect_filled(bar, 0.0, tokens.accent);
+}

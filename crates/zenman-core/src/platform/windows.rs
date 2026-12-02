@@ -494,8 +494,30 @@ pub fn has_program(name: &str) -> Result<bool, CoreError> {
 /// [`has_program`] with its two environment inputs injected, so the rule is testable on any host.
 #[must_use]
 pub fn has_program_in(name: &str, pathext: &str, path: &str) -> bool {
-    if name.is_empty() || name.contains('\0') {
+    let Some(candidates) = candidates(name, pathext) else {
         return false;
+    };
+    let looks_like_path = name.contains('\\') || name.contains('/');
+    if looks_like_path {
+        return candidates
+            .iter()
+            .any(|c| Path::new(c).is_file() || Path::new(c).exists());
+    }
+    path.split(';')
+        .filter(|dir| !dir.is_empty())
+        .any(|dir| candidates.iter().any(|c| Path::new(dir).join(c).is_file()))
+}
+
+/// The file names Windows would try for `name`, in the order `cmd` tries them: the name as given when
+/// it already carries an extension, otherwise one per `PATHEXT` entry (the seven system defaults when
+/// the variable is empty, which is what a fresh install carries).
+///
+/// `None` for a name that can never be a program — empty, or carrying a NUL. Shared by
+/// [`has_program_in`] and [`which_in`] so the two can never disagree about what a name *means*, only
+/// about whether to answer with a boolean or with the file.
+fn candidates(name: &str, pathext: &str) -> Option<Vec<String>> {
+    if name.is_empty() || name.contains('\0') {
+        return None;
     }
     let exts: Vec<String> = if pathext.trim().is_empty() {
         [".EXE", ".COM", ".BAT", ".CMD", ".VBS", ".JS", ".MSC"]
@@ -509,20 +531,46 @@ pub fn has_program_in(name: &str, pathext: &str, path: &str) -> bool {
             .map(|e| e.to_uppercase())
             .collect()
     };
-    let looks_like_path = name.contains('\\') || name.contains('/');
-    let candidates: Vec<String> = if has_extension(name) {
+    Some(if has_extension(name) {
         vec![name.to_string()]
     } else {
         exts.iter().map(|e| format!("{name}{e}")).collect()
-    };
-    if looks_like_path {
-        return candidates
-            .iter()
-            .any(|c| Path::new(c).is_file() || Path::new(c).exists());
+    })
+}
+
+/// [`has_program_in`]'s `PATHEXT` walk, answering *where*: the first `dir\<name><ext>` that is a file
+/// **and can be named absolutely**, returned with the extension that matched
+/// (`C:\Windows\system32\ping.exe`, not `ping`).
+///
+/// The walk is directory-major, in `PATH` order, exactly like `cmd`'s own search — a candidate-major
+/// walk would prefer `.EXE` over a `.CMD` that sits in an *earlier* directory, which is not the program
+/// the user has.
+///
+/// A `name` containing a separator answers `None`: that is a path the caller already holds, not a PATH
+/// lookup (`docs/quick-launch-plan.md` §11 puts that rule in `Session::resolve_program`, and both
+/// places must give the same answer). Two kinds of entry are stepped over, and the walk **continues**
+/// past both rather than giving up on the lookup — the same skip the unix `which_in` makes, which is
+/// why it lives in the walk and not in the caller:
+///
+/// * an entry that is empty (the `;;` a trailing separator leaves) names no directory at all;
+/// * an entry spelled **relative** (`.`, or `build\bin`) has no honest `AbsPath`: the answer would
+///   depend on a working directory this function cannot see, and `Env::which` has to return a path
+///   that means the same file to whoever reads it. A match there is therefore not *the* answer — the
+///   next entry may hold one that is. Giving up instead would let a `.` early in `PATH` hide
+///   `C:\Windows\System32\ping.exe` from a lookup that can name that file perfectly well.
+#[must_use]
+pub fn which_in(name: &str, pathext: &str, path: &str) -> Option<PathBuf> {
+    let candidates = candidates(name, pathext)?;
+    if name.contains('\\') || name.contains('/') {
+        return None;
     }
     path.split(';')
         .filter(|dir| !dir.is_empty())
-        .any(|dir| candidates.iter().any(|c| Path::new(dir).join(c).is_file()))
+        .flat_map(|dir| candidates.iter().map(move |c| Path::new(dir).join(c)))
+        // The absolute-only decision, per candidate, inside the walk: `find_map` steps on to the next
+        // entry when this one cannot be named, exactly like the unix side's
+        // `.find_map(|cand| AbsPath::from_path(cand).ok())`.
+        .find_map(|cand| (cand.is_absolute() && cand.is_file()).then_some(cand))
 }
 
 /// Does `name` already carry an extension? (Dotfiles have no precedent on Windows, so a leading dot is
@@ -690,6 +738,19 @@ impl Env for Windows {
 
     fn has_program(&self, name: &str) -> Result<bool, CoreError> {
         self::has_program(name)
+    }
+
+    fn which(&self, name: &str) -> Result<Option<AbsPath>, CoreError> {
+        Ok(self::which_in(
+            name,
+            &std::env::var("PATHEXT").unwrap_or_default(),
+            &path_var(),
+        )
+        // `which_in` has already stepped over any candidate it could not name absolutely (the same
+        // skip the unix walk makes, and made *inside* the walk), so this is a change of type rather
+        // than a second decision — but it stays a `ok()` because `AbsPath`'s rules, not this file's,
+        // are the authority on what an absolute path is.
+        .and_then(|found| AbsPath::from_path(found).ok()))
     }
 
     fn is_writable(&self, path: &AbsPath) -> Result<bool, CoreError> {
@@ -1038,6 +1099,127 @@ mod tests {
         // An explicit extension is taken as given; a bare name gets the `PATHEXT` list appended.
         assert!(!has_program_in("x.exe", ".BAD", path));
         assert!(!has_program_in("x", ".BAD", path));
+    }
+
+    #[test]
+    fn which_in_returns_the_match_with_the_extension_that_matched() {
+        // The injectable half of `Env::which` (plan §11): an injected `PATH` and `PATHEXT` over real
+        // files in a scratch tree. The walk splits the `PATH` on `;` and lets the host join the rest,
+        // so the same assertions hold from a linux checkout.
+        let root = crate::scratch::Scratch::new("win-which");
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).expect("the first bin dir");
+        std::fs::create_dir_all(&b).expect("the second bin dir");
+        // The files carry the *upper-case* extension the candidate list is built in: a Windows
+        // volume would match them either way, a linux one only exactly as written.
+        std::fs::write(a.join("notepad.EXE"), b"x").expect("write");
+        std::fs::write(b.join("cmd.CMD"), b"x").expect("write");
+        std::fs::write(a.join("plain.txt"), b"x").expect("write");
+        // Empty entries at both ends and in the middle — what a stray `;;` leaves — never match.
+        let path = format!(";;{};;{};", a.display(), b.display());
+
+        assert_eq!(
+            which_in("notepad", ".EXE;.CMD", &path).as_deref(),
+            Some(a.join("notepad.EXE").as_path()),
+            "the answer is the file, extension and all — not the name that was asked for"
+        );
+        assert_eq!(
+            which_in("cmd", ".EXE;.CMD", &path).as_deref(),
+            Some(b.join("cmd.CMD").as_path()),
+            "a program in the second directory is still found, past the empty entries"
+        );
+        // Directory-major, like `cmd` itself: `a` has no `tool.CMD`, so its `tool.EXE` beats the
+        // `.CMD` in the *later* directory. A candidate-major walk would answer the other one, and
+        // that is not the program the user has.
+        std::fs::write(a.join("tool.EXE"), b"x").expect("write");
+        std::fs::write(b.join("tool.CMD"), b"x").expect("write");
+        assert_eq!(
+            which_in("tool", ".CMD;.EXE", &path).as_deref(),
+            Some(a.join("tool.EXE").as_path()),
+            "the earlier directory wins over the earlier extension"
+        );
+        // A name that already carries an extension is tried as given, and only as given.
+        assert_eq!(
+            which_in("plain.txt", ".EXE", &path).as_deref(),
+            Some(a.join("plain.txt").as_path())
+        );
+        assert!(
+            which_in("plain", ".EXE", &path).is_none(),
+            "and `plain.EXE` is not there just because `plain.txt` is"
+        );
+        // An empty `PATHEXT` is the seven system defaults, which include `.EXE`.
+        assert_eq!(
+            which_in("notepad", "", &path).as_deref(),
+            Some(a.join("notepad.EXE").as_path())
+        );
+        // A name with a separator is a path the caller holds, never a PATH lookup; and the two
+        // answers a lookup can honestly give that are not a file are both `None`, not an error.
+        assert!(
+            which_in("a\\notepad.EXE", ".EXE", &path).is_none(),
+            "a separator means the caller already knows where"
+        );
+        assert!(which_in("nope", ".EXE", &path).is_none());
+        assert!(which_in("", ".EXE", &path).is_none());
+        assert!(which_in("a\0b", ".EXE", &path).is_none());
+    }
+
+    /// `target` spelled from `base` — the shape a user who typed `.` or `build\bin` into `PATH`
+    /// produces, and the one `AbsPath` has no honest answer for.
+    #[must_use]
+    fn relative_from(base: &Path, target: &Path) -> PathBuf {
+        let from: Vec<_> = base.components().collect();
+        let to: Vec<_> = target.components().collect();
+        let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut out = PathBuf::new();
+        for _ in shared..from.len() {
+            out.push("..");
+        }
+        for part in &to[shared..] {
+            out.push(part.as_os_str());
+        }
+        out
+    }
+
+    #[test]
+    fn which_in_steps_over_a_relative_entry_and_keeps_walking() {
+        // The parity rule with the unix walk (plan §11): a `PATH` entry spelled **relative** — `.`,
+        // or `build\bin` — is stepped over and the search moves on to the next entry. The shape this
+        // replaces decided it after the walk had already chosen, so a `.` earlier than `System32`
+        // answered `None` for the whole lookup: the file the user has was hidden by the spelling of
+        // an entry that cannot be named.
+        let root = crate::scratch::Scratch::new("win-which-relative");
+        let shadow = root.join("shadow");
+        let real = root.join("real");
+        std::fs::create_dir_all(&shadow).expect("the relative dir");
+        std::fs::create_dir_all(&real).expect("the absolute dir");
+        std::fs::write(shadow.join("tool.EXE"), b"x").expect("write");
+        std::fs::write(real.join("tool.EXE"), b"x").expect("write");
+        // The same folder the shadow is in, spelled from the process's working directory — which is
+        // exactly what a relative `PATH` entry is resolved against, and what makes it unsayable.
+        let cwd = std::env::current_dir().expect("a current directory to spell from");
+        let rel = relative_from(&cwd, &shadow);
+        let path = format!("{};{}", rel.display(), real.display());
+        assert_eq!(
+            which_in("tool", ".EXE", &path).as_deref(),
+            Some(real.join("tool.EXE").as_path()),
+            "the entry that can be named answers, whatever the earlier one holds"
+        );
+        // …and the bite: where the relative spelling really does reach the shadow (any unix, and any
+        // Windows whose temp dir shares the checkout's drive), the skipped entry *has* the file — so
+        // the answer above is a skip-and-continue, not a miss. A cross-drive temp has no relative
+        // spelling at all, and says so instead of pretending to have measured the rule.
+        if Path::new(&rel).join("tool.EXE").is_file() {
+            assert!(
+                which_in("tool", ".EXE", &rel.display().to_string()).is_none(),
+                "the relative entry holds `tool.EXE` and is still not an answer: {rel:?}"
+            );
+        } else {
+            eprintln!(
+                "which_in_steps_over_a_relative_entry: {rel:?} does not resolve from {cwd:?}; \n\
+                 only the continue-walking half of the rule was measurable here"
+            );
+        }
     }
 
     #[test]

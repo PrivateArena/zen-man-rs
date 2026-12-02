@@ -12,17 +12,17 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
+use egui::{Modifiers, Pos2, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+
+use common::{drag, move_to, push_button, settle};
 
 use zenman_core::path::FsPath;
 use zenman_core::store::config::{LayoutMode, PaneSlot};
 use zenman_ui::app::ZenApp;
 use zenman_ui::drag_drop::DragMode;
 use zenman_ui::state::panes_for;
-
-const SETTLE: usize = 6;
 
 // --------------------------------------------------------------------- fixture + harness
 
@@ -60,54 +60,11 @@ fn build_harness(app: ZenApp, size: Vec2) -> Harness<'static, ZenApp> {
     harness
 }
 
-fn settle(harness: &mut Harness<'static, ZenApp>) {
-    for _ in 0..SETTLE {
-        harness.run();
-    }
-}
-
 // --------------------------------------------------------------------- the drag itself
-
-/// Press on `from`, walk to `to`, release there — the event sequence a real drag produces, including
-/// the movement past egui's drag threshold before the grab registers.
-fn drag(harness: &mut Harness<'static, ZenApp>, from: Pos2, to: Pos2, modifiers: Modifiers) {
-    // The modifier state is *held*, not per-event: egui's `InputState::modifiers` is what the drop
-    // target reads, and it comes from `RawInput::modifiers` plus `ModifiersChanged` events, so a
-    // release that merely carries `ctrl` on its own event would not be enough.
-    harness
-        .input_mut()
-        .events
-        .push(Event::ModifiersChanged(modifiers));
-    push_button(harness, from, true, modifiers);
-    move_to(harness, from);
-    // Eight steps, written as fractions so no integer has to become a float.
-    for t in [0.125_f32, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
-        move_to(harness, from.lerp(to, t));
-    }
-    push_button(harness, to, false, modifiers);
-    settle(harness);
-}
-
-fn push_button(
-    harness: &mut Harness<'static, ZenApp>,
-    at: Pos2,
-    pressed: bool,
-    modifiers: Modifiers,
-) {
-    harness.input_mut().events.push(Event::PointerButton {
-        pos: at,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers,
-    });
-    harness.run();
-}
-
-fn move_to(harness: &mut Harness<'static, ZenApp>, at: Pos2) {
-    harness.input_mut().events.push(Event::PointerMoved(at));
-    harness.run();
-}
-
+//
+// The event sequence lives in `tests/common/mod.rs` (`drag`, `push_button`, `move_to`), shared with
+// the drawer's grip drags in `tests/row_drag.rs`: one definition of "what a real drag does", so the
+// two suites cannot drift apart on the threshold, the modifier rule, or the frame count.
 fn centre(harness: &Harness<'static, ZenApp>, label: &str) -> Pos2 {
     harness.get_by_label(label).rect().center()
 }

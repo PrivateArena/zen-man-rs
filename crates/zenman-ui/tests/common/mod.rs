@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use zenman_core::session::{Session, SessionPaths};
 use zenman_core::store::config::ZenConfig;
@@ -59,6 +60,35 @@ pub fn session(tag: &str) -> Session {
 /// …and the launcher recorder it is wrapped in, for the tests that want to assert what the shell
 /// asked the desktop to open.
 pub fn session_with_launcher(tag: &str) -> (Session, std::sync::Arc<NoDesktopEnv>) {
+    open_session(tag, &ZenConfig::default())
+}
+
+/// …and one opened over a config the *test* wrote, which is the only way to seed the shapes the
+/// engine has no writer for. The one that matters here is a **labelled** bookmark: `add_favourite`
+/// keeps Go's label-less row (`services/places.rs`), and a hand-edited `config.json` is exactly how
+/// a user's label arrives in the real program — the read door is the seam, not a test-only back
+/// door. The ids of a config so seeded are minted by `ZenConfig::load`'s rule only when the file
+/// is read; a config *handed to* `Session::open` is the loaded one, so a test that wants ids has to
+/// seed rows without them and let the writers mint, as every other fixture does.
+pub fn session_with_config(tag: &str, config: &ZenConfig) -> Session {
+    open_session(tag, config).0
+}
+
+/// …and one opened over a config file the *test wrote*, read back through `ZenConfig::load` — which
+/// is the door a user's hand-edited `config.json` really comes through, and the only place a row's
+/// id is minted (plan §9). [`session_with_config`] hands `Session::open` a config *object* and so
+/// walks past that door: a test about the ids a file arrives with has to write the file.
+#[must_use]
+pub fn session_from_config_file(tag: &str, json: &str) -> (Session, std::sync::Arc<NoDesktopEnv>) {
+    let dir = fixture_base().join(format!("zenman-ui-test-{tag}"));
+    std::fs::create_dir_all(&dir).expect("the fixture directory is creatable");
+    let config = dir.join("config.json");
+    std::fs::write(&config, json).expect("the config the test wrote is writable");
+    let loaded = ZenConfig::load(&config).expect("the config the test wrote reads back");
+    open_session(tag, &loaded)
+}
+
+fn open_session(tag: &str, config: &ZenConfig) -> (Session, std::sync::Arc<NoDesktopEnv>) {
     let dir = fixture_base().join(format!("zenman-ui-test-{tag}"));
     std::fs::create_dir_all(&dir).expect("the fixture directory is creatable");
     let paths = SessionPaths::new(
@@ -71,9 +101,9 @@ pub fn session_with_launcher(tag: &str) -> (Session, std::sync::Arc<NoDesktopEnv
     let env = std::sync::Arc::new(NoDesktopEnv::new());
     let (session, _notes) = Session::open(
         paths,
-        ZenConfig::default(),
+        config.clone(),
         std::sync::Arc::clone(&env) as std::sync::Arc<dyn zenman_core::platform::Env>,
-        ZenConfig::default().limits(),
+        config.limits(),
     )
     .expect("a session opens over a fresh directory");
     (session, env)
@@ -527,4 +557,142 @@ fn set_mtime(path: &Path, unix_secs: u64) {
 /// shared helper does the unlogged removal instead of pretending to be one.
 pub fn remove_tree(path: &Path) {
     let _ = scratch::remove_tree(path);
+}
+
+// --------------------------------------------------------------------------- the pointer itself
+//
+// The real-pointer drag every drag test drives, promoted out of `tests/drag_drop.rs` (where the
+// file drags invented it) so the drawer's grip drags (`tests/row_drag.rs`) run the *same* event
+// sequence rather than a second approximation of one: two hand-rolled drags in one suite is how
+// a threshold, a modifier or a frame count stops meaning anything.
+
+/// How many frames a harness settles after an interaction before a test reads the answer.
+pub const SETTLE: usize = 6;
+
+/// Run a few frames, so a command's effect (a repaint, a toast, a saved config) has landed.
+pub fn settle(harness: &mut Harness<'static, ZenApp>) {
+    for _ in 0..SETTLE {
+        harness.run();
+    }
+}
+
+/// Press on `from`, walk to `to`, release there — the event sequence a real drag produces, including
+/// the movement past egui's drag threshold before the grab registers.
+pub fn drag(harness: &mut Harness<'static, ZenApp>, from: Pos2, to: Pos2, modifiers: Modifiers) {
+    // The modifier state is *held*, not per-event: egui's `InputState::modifiers` is what the drop
+    // target reads, and it comes from `RawInput::modifiers` plus `ModifiersChanged` events, so a
+    // release that merely carries `ctrl` on its own event would not be enough.
+    harness
+        .input_mut()
+        .events
+        .push(Event::ModifiersChanged(modifiers));
+    push_button(harness, from, true, modifiers);
+    move_to(harness, from);
+    // Eight steps, written as fractions so no integer has to become a float.
+    for t in [0.125_f32, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
+        move_to(harness, from.lerp(to, t));
+    }
+    push_button(harness, to, false, modifiers);
+    settle(harness);
+}
+
+/// Press (`pressed == true`) or release (`false`) the primary button at `at`, and run the frame.
+pub fn push_button(
+    harness: &mut Harness<'static, ZenApp>,
+    at: Pos2,
+    pressed: bool,
+    modifiers: Modifiers,
+) {
+    harness.input_mut().events.push(Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    });
+    harness.run();
+}
+
+/// One pointer move, then a frame — the step a drag threshold is measured against.
+pub fn move_to(harness: &mut Harness<'static, ZenApp>, at: Pos2) {
+    harness.input_mut().events.push(Event::PointerMoved(at));
+    harness.run();
+}
+
+/// Park the pointer, so a hover-revealed affordance is in the tree — and on the pixels — to read.
+pub fn hover_at(harness: &mut Harness<'static, ZenApp>, at: Pos2) {
+    for _ in 0..3 {
+        harness.input_mut().events.push(Event::PointerMoved(at));
+        harness.run();
+    }
+}
+
+// --------------------------------------------------------------------------- the pixels themselves
+//
+// The "is a glyph *painted* there" probe, promoted out of `tests/quick_launch.rs` for the same
+// reason the drag was: the accessibility node of a hover-revealed affordance exists in every frame
+// (its interaction rect is always allocated), so the tree cannot tell *revealed* from *reserved*.
+// Only the pixels can, and the rule belongs in one place.
+
+/// A glyph is *revealed* when the pixels say so: two inked pixels are a hairline and an error,
+/// the glyph's strokes are a crowd. The two numbers the probes compare against.
+pub const GLYPH_INK_MIN: usize = 8;
+/// The most ink a slot with **nothing painted in it** may hold: a stray pixel is antialiasing or a
+/// hairline, and the probes would be worthless if 1 counted as a glyph.
+pub const GLYPH_INK_ABSENT_MAX: usize = 1;
+
+/// Render the frame, or `None` with a printed skip when no wgpu adapter exists (the
+/// `snapshots.rs` rule: no adapter is a machine's limit, not the feature's failure).
+pub fn render_or_skip(
+    harness: &mut Harness<'static, ZenApp>,
+    what: &str,
+) -> Option<image::RgbaImage> {
+    let instance = std::sync::Arc::new(wgpu::Instance::default());
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    if adapters.is_empty() {
+        println!("SKIP {what} pixels — wgpu sees no adapter on this machine");
+        return None;
+    }
+    match harness.render() {
+        Ok(image) => Some(image),
+        Err(e) => panic!("an adapter exists, but rendering failed: {e}"),
+    }
+}
+
+/// One pixel of a rendered frame.
+pub fn pixel(image: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
+    image.get_pixel(x as u32, y as u32).0
+}
+
+/// Pixels inside `rect` that differ from the rect's own ground — its top-left corner. A slot with
+/// nothing painted in it has no ground of its own (the row's hover fill *is* its ground, and with
+/// no pointer there is no fill at all), so the count answers exactly one question: is a glyph there
+/// or not.
+///
+/// A slot whose corner the hover fill does *not* reach — a drawer row's corners are rounded, so the
+/// first and last few pixels of the band are still the panel's colour — needs [`ink_in_at`] with a
+/// ground point inside the fill, or the count measures the fill instead of the glyph.
+pub fn ink_in(image: &image::RgbaImage, rect: egui::Rect) -> usize {
+    ink_in_at(image, rect, rect.min)
+}
+
+/// [`ink_in`]'s probe with the ground sampled where the caller says the slot's own background is.
+pub fn ink_in_at(image: &image::RgbaImage, rect: egui::Rect, ground_at: egui::Pos2) -> usize {
+    let ground = pixel(image, ground_at.x + 0.5, ground_at.y + 0.5);
+    let mut ink = 0usize;
+    for y in 0..rect.height() as u32 {
+        for x in 0..rect.width() as u32 {
+            let p = pixel(
+                image,
+                rect.min.x + x as f32 + 0.5,
+                rect.min.y + y as f32 + 0.5,
+            );
+            if (p[0] as i32 - ground[0] as i32).abs() > 12
+                || (p[1] as i32 - ground[1] as i32).abs() > 12
+                || (p[2] as i32 - ground[2] as i32).abs() > 12
+            {
+                ink += 1;
+            }
+        }
+    }
+    ink
 }

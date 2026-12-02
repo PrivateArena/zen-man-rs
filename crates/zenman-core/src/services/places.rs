@@ -363,11 +363,13 @@ mod tests {
         let env = crate::platform::stub::Unsupported::new();
         let quick = vec![
             QuickLaunch {
+                id: "e6f7c823c3f57bb9".into(),
                 name: "Terminal".into(),
                 path: "/usr/bin/xterm".into(),
                 icon: "terminal.svg".into(),
             },
             QuickLaunch {
+                id: "0a1b2c3d4e5f6071".into(),
                 name: "Files".into(),
                 path: "/usr/share/applications/nautilus.desktop".into(),
                 icon: String::new(),

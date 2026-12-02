@@ -198,9 +198,14 @@ fn refusing_session(tag: &str) -> Session {
 }
 
 /// Seed one stored row — the state the drawer draws from, written through the engine's writer.
-fn seed(app: &mut ZenApp, name: &str, path: &str) -> usize {
+///
+/// The row arrives with **no id**, exactly as the card hands a draft over, and
+/// `Session::add_quick_launch` mints it (plan §9); the answer is the id the engine stored, which is
+/// what a later write has to be addressed with.
+fn seed(app: &mut ZenApp, name: &str, path: &str) -> String {
     app.session
         .add_quick_launch(QuickLaunch {
+            id: String::new(),
             name: name.to_string(),
             path: path.to_string(),
             icon: String::new(),
@@ -209,13 +214,27 @@ fn seed(app: &mut ZenApp, name: &str, path: &str) -> usize {
 }
 
 /// A [`QuickLaunch`] entry, the way the config stores one — for asserting on the stored list
-/// and for handing the shell's seam the row (or draft) a card would have carried.
+/// and for handing the shell's seam the row (or draft) a card would have carried. Its id is
+/// empty, so compare through [`without_ids`]: the engine mints a fresh one per row, and no
+/// assertion here may depend on which.
 fn ql(name: &str, path: &str) -> QuickLaunch {
     QuickLaunch {
+        id: String::new(),
         name: name.to_string(),
         path: path.to_string(),
         icon: String::new(),
     }
+}
+
+/// The stored rows with their ids blanked, for the assertions that are about the *content* the
+/// card wrote and not about the number `Session::add_quick_launch` gave it.
+fn without_ids(rows: &[QuickLaunch]) -> Vec<QuickLaunch> {
+    rows.iter()
+        .map(|row| QuickLaunch {
+            id: String::new(),
+            ..row.clone()
+        })
+        .collect()
 }
 
 /// The recording launcher's twin for the *after-spawn* failure lane: it forwards to
@@ -428,22 +447,11 @@ fn right_click(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2) {
     harness.run();
 }
 
-/// Park the pointer, so a hover-revealed affordance is in the tree to read.
-fn hover_at(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2) {
-    for _ in 0..3 {
-        harness
-            .input_mut()
-            .events
-            .push(egui::Event::PointerMoved(at));
-        harness.run();
-    }
-}
-
 /// Hover the row's body and return the two hover-revealed nodes' centres — `edit <name>` first,
 /// `remove <name>` second. Their *presence* is half of what the row half owes.
 fn hover_row(harness: &mut Harness<'static, ZenApp>, name: &str) -> (egui::Pos2, egui::Pos2) {
     let at = row_rect(harness, name).center();
-    hover_at(harness, at);
+    common::hover_at(harness, at);
     let edit = harness
         .get_by_label(&format!("edit {name}"))
         .rect()
@@ -502,36 +510,6 @@ fn error_toasts(harness: &Harness<'static, ZenApp>) -> Vec<String> {
 
 // ------------------------------------------------------------------------------- the row itself
 
-/// Pixels inside `rect` that differ from the rect's own ground — the corner sample the icon-box
-/// probe below already uses. A slot with nothing painted in it has no ground of its own (the
-/// row's hover fill *is* its ground, and with no pointer there is no fill at all), so the count
-/// answers exactly one question: is a glyph there or not.
-fn ink_in(image: &image::RgbaImage, rect: egui::Rect) -> usize {
-    let ground = pixel(image, rect.min.x + 0.5, rect.min.y + 0.5);
-    let mut ink = 0usize;
-    for y in 0..rect.height() as u32 {
-        for x in 0..rect.width() as u32 {
-            let p = pixel(
-                image,
-                rect.min.x + x as f32 + 0.5,
-                rect.min.y + y as f32 + 0.5,
-            );
-            if (p[0] as i32 - ground[0] as i32).abs() > 12
-                || (p[1] as i32 - ground[1] as i32).abs() > 12
-                || (p[2] as i32 - ground[2] as i32).abs() > 12
-            {
-                ink += 1;
-            }
-        }
-    }
-    ink
-}
-
-/// A glyph is *revealed* when the pixels say so: two inked pixels are a hairline and an error,
-/// the glyph's strokes are a crowd. The two numbers the probes below compare against.
-const GLYPH_INK_MIN: usize = 8;
-const GLYPH_INK_ABSENT_MAX: usize = 1;
-
 /// A seeded entry draws its row and its default glyph, and the hover reveals **both** glyph
 /// slots — proven the only way that means anything: the a11y nodes for `edit <name>` and
 /// `remove <name>` exist every frame (their interaction rects are always there, like the
@@ -571,11 +549,11 @@ fn a_seeded_row_draws_and_reveals_edit_and_remove_on_hover() {
     );
 
     // No pointer yet: the two slots are hit targets, but they paint nothing.
-    if let Some(image) = render_or_skip(&mut harness) {
-        let edit_ink = ink_in(&image, edit_rect);
-        let remove_ink = ink_in(&image, remove_rect);
+    if let Some(image) = common::render_or_skip(&mut harness, "quick launch row") {
+        let edit_ink = common::ink_in(&image, edit_rect);
+        let remove_ink = common::ink_in(&image, remove_rect);
         assert!(
-            edit_ink <= GLYPH_INK_ABSENT_MAX && remove_ink <= GLYPH_INK_ABSENT_MAX,
+            edit_ink <= common::GLYPH_INK_ABSENT_MAX && remove_ink <= common::GLYPH_INK_ABSENT_MAX,
             "a glyph was painted before the pointer arrived — `edit` held {edit_ink} inked \
              pixel(s), `remove` {remove_ink}"
         );
@@ -593,17 +571,17 @@ fn a_seeded_row_draws_and_reveals_edit_and_remove_on_hover() {
         "…`remove <name>`"
     );
 
-    if let Some(image) = render_or_skip(&mut harness) {
+    if let Some(image) = common::render_or_skip(&mut harness, "quick launch row") {
         // The hover-revealed glyphs, sampled in their own slots this time — the pixel proof the
         // a11y nodes above cannot give: that both are *drawn* only now.
-        let edit_ink = ink_in(&image, edit_rect);
-        let remove_ink = ink_in(&image, remove_rect);
+        let edit_ink = common::ink_in(&image, edit_rect);
+        let remove_ink = common::ink_in(&image, remove_rect);
         assert!(
-            edit_ink >= GLYPH_INK_MIN,
+            edit_ink >= common::GLYPH_INK_MIN,
             "the `edit` glyph was not painted on hover: {edit_ink} pixel(s) at {edit_rect:?}"
         );
         assert!(
-            remove_ink >= GLYPH_INK_MIN,
+            remove_ink >= common::GLYPH_INK_MIN,
             "the `×` was not painted on hover: {remove_ink} pixel(s) at {remove_rect:?}"
         );
 
@@ -615,11 +593,11 @@ fn a_seeded_row_draws_and_reveals_edit_and_remove_on_hover() {
         let centre = row.center().y;
         let side = tokens.drawer_icon_size;
         // The corner of the icon box (the panel's own ground) versus the glyph's pixels.
-        let ground = pixel(&image, box_min + 0.5, centre - side / 2.0 - 0.5);
+        let ground = common::pixel(&image, box_min + 0.5, centre - side / 2.0 - 0.5);
         let mut ink = 0usize;
         for dy in 0..side as u32 {
             for dx in 0..side as u32 {
-                let p = pixel(
+                let p = common::pixel(
                     &image,
                     box_min + dx as f32 + 1.0,
                     centre - side / 2.0 + dy as f32 + 1.0,
@@ -810,7 +788,7 @@ fn a_relative_path_is_refused_and_nothing_runs() {
     assert!(
         toasts
             .iter()
-            .any(|t| t == "quick launch: bin/ql-xterm.sh is not an absolute path"),
+            .any(|t| t == "quick launch: Invalid path: bin/ql-xterm.sh"),
         "the refusal was silent or in other words: {toasts:?}"
     );
     assert!(
@@ -821,6 +799,48 @@ fn a_relative_path_is_refused_and_nothing_runs() {
     assert!(
         env.opened().is_empty(),
         "a refused row still opened: {:?}",
+        env.opened()
+    );
+}
+
+/// The other refusal a row can meet is a *name* this `PATH` does not carry, and that answer is not
+/// about a path: `CoreError::NotFound`'s Display is Go's "Path not found: firefox", which invites
+/// the user to go and look at a file the row never named. The bare-name case is said in program
+/// words; the absolute case above keeps the engine's.
+///
+/// The answer is host-independent because the test env does not override `Env::which` — the trait's
+/// own default answers `Ok(None)` (`platform::Env::which`'s doc says why a `which` miss and a
+/// "this platform cannot say" are one actionable answer here), so this is not a test that passes or
+/// fails depending on what the developer has installed.
+#[test]
+fn a_program_name_that_is_not_on_path_is_said_as_a_program() {
+    let dir = tree("ql-row-bare-name");
+    let (mut app, env) = app("ql-row-bare-name", &dir);
+    seed(&mut app, "Quick Firefox", "firefox");
+    let mut harness = drawer_harness(app);
+
+    let at = row_rect(&mut harness, "Quick Firefox").center();
+    click_at(&mut harness, at);
+
+    let toasts = error_toasts(&harness);
+    assert!(
+        toasts
+            .iter()
+            .any(|t| t == "quick launch: no program named firefox on PATH"),
+        "the missing program was reported as a missing path: {toasts:?}"
+    );
+    assert!(
+        !toasts.iter().any(|t| t.contains("Path not found")),
+        "the generic words are still on the screen for a row that named no path: {toasts:?}"
+    );
+    assert!(
+        env.execs().is_empty(),
+        "a name nothing resolved still spawned: {:?}",
+        env.execs()
+    );
+    assert!(
+        env.opened().is_empty(),
+        "a name nothing resolved still reached the desktop: {:?}",
         env.opened()
     );
 }
@@ -860,13 +880,14 @@ fn a_path_both_verbs_refuse_toasts_and_does_not_panic() {
     );
 }
 
-/// An index the drawer never drew is a caller bug: said as an error toast, never a panic
-/// (`Session::remove_quick_launch`'s out-of-range rule, the UI side).
+/// An id the drawer never drew is a caller bug — or, honestly, a row that left the list between
+/// the frame that drew it and the click that answered it: said as an error toast, never a panic
+/// (`Session::remove_quick_launch`'s unknown-id rule, the UI side).
 #[test]
-fn an_out_of_range_index_is_said_not_panicked() {
+fn an_unknown_id_is_said_not_panicked() {
     let dir = tree("ql-row-range");
     let (mut app, _env) = app("ql-row-range", &dir);
-    app.run_quick_launch(0);
+    app.run_quick_launch("e6f7c823c3f57bb9");
     let toasts: Vec<String> = app
         .notices
         .queued()
@@ -875,7 +896,9 @@ fn an_out_of_range_index_is_said_not_panicked() {
         .map(|n| n.text.clone())
         .collect();
     assert!(
-        toasts.iter().any(|t| t == "quick launch: no row #0"),
+        toasts
+            .iter()
+            .any(|t| t == "quick launch: no row e6f7c823c3f57bb9"),
         "the refusal was silent or in other words: {toasts:?}"
     );
 }
@@ -937,9 +960,14 @@ fn edit_reopens_the_card_seeded_and_saving_replaces_the_row_in_place() {
 
     let (edit, _remove) = hover_row(&mut harness, "Quick Xterm");
     click_at(&mut harness, edit);
+    let row_id = stored(&harness)[0].id.clone();
     match harness.state().dialogs.active() {
         Some(Dialog::QuickLaunchEditor(card)) => {
-            assert_eq!(card.at, Some(0), "the card lost the row's index");
+            assert_eq!(
+                card.id.as_deref(),
+                Some(row_id.as_str()),
+                "the card lost the row's id"
+            );
             assert_eq!(card.draft.name, "Quick Xterm", "the card was not seeded");
             assert_eq!(card.draft.path, path);
         }
@@ -966,20 +994,98 @@ fn edit_reopens_the_card_seeded_and_saving_replaces_the_row_in_place() {
     );
 }
 
-/// The row index the open card carries, read straight from the shell's dialog slot.
-fn editor_at(harness: &Harness<'static, ZenApp>) -> Option<Option<usize>> {
+/// The row id the open card carries, read straight from the shell's dialog slot — `None` inside
+/// `None` for a card on a new row, which is what the engine has not given an id to yet.
+fn editor_id(harness: &Harness<'static, ZenApp>) -> Option<Option<String>> {
     match harness.state().dialogs.active() {
-        Some(Dialog::QuickLaunchEditor(card)) => Some(card.at),
+        Some(Dialog::QuickLaunchEditor(card)) => Some(card.id.clone()),
         other => panic!("no Quick Launch card is open, only {other:?}"),
     }
 }
 
-/// The BLOCKER's exact repro, against the card's *stale index*: rows `[A, B]`, the card opens on
-/// A, and — while it is open, because the backdrop takes no clicks and the drawer answers them
-/// anyway — A's `×` is pressed. The row the card was editing no longer exists, so the card
-/// closes and says so, and the list is `[B]` with B untouched. Then the write the stale card
-/// would have made is attempted through the shell's seam directly: refused, in its own words,
-/// with no byte changed — no overwrite of the row that slid into index 0, no duplicate of A.
+/// The id of the stored row with this name, which is what a card opened on it must carry.
+fn id_of(harness: &Harness<'static, ZenApp>, name: &str) -> String {
+    stored(harness)
+        .iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("no stored row is called {name:?}: {:?}", stored(harness)))
+        .id
+        .clone()
+}
+
+/// The duplicate-id hole, told from the drawer. A row copied in a text editor brings its id along
+/// with its name and path, and while two rows share one id they are *one* row to every `find` in the
+/// engine — the second row's click ran the first row's program, its `×` deleted the first row, and
+/// its `edit` overwrote it. The config arrives here through the file, because the file is what
+/// `ZenConfig::load` reads and the load is what mints (plan §9); seeding a session with a config
+/// object would skip the very door under test.
+#[test]
+fn two_rows_copied_with_one_id_run_their_own_programs() {
+    let tag = "ql-dup-id";
+    let dir = tree(tag);
+    let first = dir.join("bin").join("ql-xterm.sh");
+    let second = dir.join("bin").join("ql-second.sh");
+    std::fs::write(&second, "#!/bin/sh\necho second\n").expect("fixture program");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o755))
+            .expect("an exec bit");
+    }
+    let copied = "e6f7c823c3f57bb9";
+    let json = format!(
+        r#"{{"schemaVersion":1,"quickLaunch":[
+             {{"id":"{copied}","name":"First","path":"{}","icon":""}},
+             {{"id":"{copied}","name":"Second","path":"{}","icon":""}}]}}"#,
+        first.display(),
+        second.display()
+    );
+    let (session, env) = common::session_from_config_file(tag, &json);
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, FsPath::from_abs(abs(&dir)));
+    app.model.left_drawer.mode = SidebarMode::On;
+    let mut harness = drawer_harness(app);
+    let rows = harness.state().session.quick_launch();
+    assert_eq!(
+        rows.len(),
+        2,
+        "both rows of the copied pair are in the config"
+    );
+    assert_ne!(
+        rows[0].id,
+        rows[1].id,
+        "the read door left the copy sharing the first row's id: {:?}",
+        rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+
+    let at = row_rect(&mut harness, "Second").center();
+    click_at(&mut harness, at);
+
+    let execs = env.execs();
+    assert_eq!(
+        execs.len(),
+        1,
+        "the click launched nothing, or twice: {execs:?}"
+    );
+    // The same reading `a_click_on_the_row_runs_it_detached` uses: a detached launch is a `setsid`
+    // wrapper with the program inside its arguments, and the program is the fact under test.
+    let want = second.display().to_string();
+    assert!(
+        execs[0].args.contains(&want) || execs[0].program == want,
+        "the second row ran something else: {:?}",
+        execs[0]
+    );
+}
+
+/// The BLOCKER's exact repro, against an id-addressed card: rows `[A, B]`, the card opens on A,
+/// and — while it is open, because the backdrop takes no clicks and the drawer answers them
+/// anyway — A's `×` is pressed. The row the card was editing no longer exists, so the card closes
+/// and says so, and the list is `[B]` with B untouched. Then the write the stale card would have
+/// made is attempted through the shell's seam directly, with A's id: the engine refuses it —
+/// `update_quick_launch` has no row to write — with no byte changed. There is no "row that slid
+/// into index 0" any more, and that is the point of the id: the only row this card can ever reach
+/// is the one it was opened on.
 #[test]
 fn removing_the_edited_row_closes_the_card_and_the_stale_write_is_refused() {
     let dir = tree("ql-row-stale-remove");
@@ -988,21 +1094,20 @@ fn removing_the_edited_row_closes_the_card_and_the_stale_write_is_refused() {
     let (mut app, _env) = app("ql-row-stale-remove", &dir);
     let a = seed(&mut app, "Quick A", &path);
     let b = seed(&mut app, "Quick B", &path);
-    assert_eq!(
-        (a, b),
-        (0, 1),
-        "the engine appends, so the seeds are the rows"
+    assert!(
+        !a.is_empty() && !b.is_empty() && a != b,
+        "the engine minted one id per seeded row, and the two answer to different rows: {a:?} / {b:?}"
     );
     let mut harness = drawer_harness(app);
 
     let (edit, _remove) = hover_row(&mut harness, "Quick A");
     click_at(&mut harness, edit);
+    let id_a = id_of(&harness, "Quick A");
     assert_eq!(
-        editor_at(&harness),
-        Some(Some(0)),
+        editor_id(&harness),
+        Some(Some(id_a.clone())),
         "the card opened on A, the row the `edit` was drawn on"
     );
-    let origin_a = stored(&harness)[0].clone();
 
     // The drawer's `×` on A — live under the open card, which is the whole point.
     let remove_a = harness.get_by_label("remove Quick A").rect().center();
@@ -1032,38 +1137,39 @@ fn removing_the_edited_row_closes_the_card_and_the_stale_write_is_refused() {
     );
     let rows = stored(&harness);
     assert_eq!(
-        rows,
+        without_ids(&rows),
         vec![ql("Quick B", &path)],
         "removing A left something other than an untouched B"
     );
 
     // And the door the close did not have to shut: the write the stale card would have made,
-    // attempted through the shell's seam with its old index. It must refuse — the row at 0 is
-    // B, not the A the card was opened with — and change no byte.
+    // attempted through the shell's seam with the id it was holding. It must refuse — there is no
+    // row with that id — and change no byte: in particular it must not create "Renamed A" again
+    // and it must not touch B.
     let draft = ql("Renamed A", &path);
-    let refused = harness
-        .state_mut()
-        .save_quick_launch(Some(0), draft.clone(), &origin_a);
-    assert!(refused.is_none(), "the stale-index write went through");
+    let refused = harness.state_mut().save_quick_launch(Some(&id_a), draft);
+    assert!(refused.is_none(), "the write of a removed id went through");
     assert_eq!(
-        stored(&harness),
+        without_ids(&stored(&harness)),
         vec![ql("Quick B", &path)],
         "the refused write still touched the list"
     );
+    let toasts = error_toasts(&harness);
     assert!(
-        error_toasts(&harness)
+        toasts
             .iter()
-            .any(|t| t == "quick launch: the row moved — re-open it"),
-        "the refusal was silent or in other words: {:?}",
-        error_toasts(&harness)
+            .any(|t| t.starts_with("quick launch: ") && t.contains(&id_a)),
+        "the refusal was silent, in the wrong voice, or did not name the id: {toasts:?}"
     );
 }
 
-/// `edit B`, then `×` on **A** — a row above the edited one. The card's row is still there, one
-/// place up, so the card keeps its subject (decremented, not closed) and its Save updates **B**
-/// at its new index: the list stays one row long, and it is B's new name.
+/// `edit B`, then `×` on **A** — a row above the edited one, and the case the index-retarget
+/// scaffolding existed for. The card keeps its subject with nothing to re-aim: B is still B, one
+/// place up, and its id did not move. So the card stays open, its `id` is unchanged, and the Save
+/// writes **the same row** the card was opened on — the list stays one row long, and it is B's
+/// new name.
 #[test]
-fn removing_a_row_above_the_edited_one_shifts_the_card_onto_its_new_index() {
+fn removing_another_row_leaves_the_card_alone_and_its_save_writes_the_same_id() {
     let dir = tree("ql-row-shift");
     let program = dir.join("bin").join("ql-xterm.sh");
     let path = program.to_string_lossy().into_owned();
@@ -1074,34 +1180,39 @@ fn removing_a_row_above_the_edited_one_shifts_the_card_onto_its_new_index() {
 
     let (edit, _remove) = hover_row(&mut harness, "Quick B");
     click_at(&mut harness, edit);
+    let id_b = id_of(&harness, "Quick B");
     assert_eq!(
-        editor_at(&harness),
-        Some(Some(1)),
-        "the card opened on B, index 1"
+        editor_id(&harness),
+        Some(Some(id_b.clone())),
+        "the card opened on B, the row the `edit` was drawn on"
     );
 
     let remove_a = harness.get_by_label("remove Quick A").rect().center();
     click_at(&mut harness, remove_a);
     assert_eq!(
-        editor_at(&harness),
-        Some(Some(0)),
-        "the card did not follow B down to its new index"
+        editor_id(&harness),
+        Some(Some(id_b.clone())),
+        "the card followed B's id, which is the one thing that did not change"
     );
-    assert_eq!(stored(&harness), vec![ql("Quick B", &path)]);
+    assert_eq!(without_ids(&stored(&harness)), vec![ql("Quick B", &path)]);
 
     save_card(&mut harness, "Renamed B", &path);
     let rows = stored(&harness);
     assert_eq!(
-        rows,
+        without_ids(&rows),
         vec![ql("Renamed B", &path)],
-        "the shifted card wrote something other than B at its new index"
+        "the card wrote something other than the row it was opened on"
+    );
+    assert_eq!(
+        rows[0].id, id_b,
+        "the write cost the row the id the card is holding"
     );
     assert!(
         matches!(
             harness.state().dialogs.active(),
             Some(Dialog::QuickLaunchEditor(_))
         ),
-        "the card closed even though its row survived the shift"
+        "the card closed even though its row survived"
     );
 }
 
@@ -1256,21 +1367,6 @@ fn shown_dir_of(harness: &Harness<'static, ZenApp>) -> Option<FsPath> {
 
 // ------------------------------------------------------------------------------- pixel plumbing
 
-/// Render the frame, or `None` with a printed skip when no wgpu adapter exists (the
-/// `snapshots.rs` rule: no adapter is a machine's limit, not the feature's failure).
-fn render_or_skip(harness: &mut Harness<'static, ZenApp>) -> Option<image::RgbaImage> {
-    let instance = Arc::new(wgpu::Instance::default());
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    if adapters.is_empty() {
-        println!("SKIP quick_launch glyph pixels — wgpu sees no adapter on this machine");
-        return None;
-    }
-    match harness.render() {
-        Ok(image) => Some(image),
-        Err(e) => panic!("an adapter exists, but rendering failed: {e}"),
-    }
-}
-
-fn pixel(image: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
-    image.get_pixel(x as u32, y as u32).0
-}
+// The pointer-drag and the pixel probes (`common::drag`, `common::ink_in`, `common::render_or_skip`)
+// are shared with `tests/row_drag.rs` and `tests/drag_drop.rs`, so the "is the glyph painted" rule
+// means the same thing in every suite.

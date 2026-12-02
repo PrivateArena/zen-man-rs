@@ -703,6 +703,34 @@ impl Session {
         self.write_bookmarks(candidate)
     }
 
+    /// Put the favourites in the order `paths` gives, keyed by
+    /// [`Bookmark::path`](crate::store::config::Bookmark::path).
+    ///
+    /// The fold is `crate::services::actions::reorder_by_key`'s — the given keys first in order, then anything the list
+    /// forgot, in the order it was already in (`api/actions.go:96-119`, the rule the custom-action
+    /// list has used since step 14). A drag that ends without naming every row therefore cannot lose
+    /// one, and an id (here: a path) that is not in the list is not an error: it simply lands in
+    /// that tail. The keys are the *stored* paths, so a caller passes what [`Self::favourites`]
+    /// handed it, not something it re-normalised.
+    ///
+    /// Bookmarks have no id and must not gain one: `bookmarks` is a Go-parity key of `config.json`
+    /// (plan §9), and the path is what made a bookmark a bookmark there.
+    ///
+    /// # Errors
+    /// The write's own failures — a reorder cannot make an invalid config out of a valid one, since
+    /// it only permutes rows.
+    pub fn reorder_bookmarks(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<crate::store::config::Bookmark>, CoreError> {
+        let mut candidate = self.config();
+        let next = crate::services::actions::reorder_by_key(&candidate.bookmarks, paths, |book| {
+            &book.path
+        });
+        candidate.bookmarks = next;
+        self.write_bookmarks(candidate)
+    }
+
     /// The single write path of the two above: validate, save atomically, adopt.
     fn write_bookmarks(
         &self,
@@ -724,11 +752,32 @@ impl Session {
         self.config().quick_launch
     }
 
-    /// Append one Quick Launch row. Like [`Self::add_favourite`] — a row is not deduplicated (two
-    /// rows may run the same program under different names) — but unlike a favourite it has no
-    /// normalisation step: the path is a program, not a place.
+    /// One Quick Launch row by its id, or `None`.
     ///
-    /// Returns the index of the new row, which is what the drawer addresses every later edit by.
+    /// The lookup the id-addressed commands need: the drawer carries an id (a row it drew), the card
+    /// carries one (the row it is editing), and the two have to be joined somewhere. A linear scan
+    /// of a list the size of a drawer, on a click — not a frame.
+    #[must_use]
+    pub fn quick_launch_by_id(&self, id: &str) -> Option<crate::store::config::QuickLaunch> {
+        self.config()
+            .quick_launch
+            .into_iter()
+            .find(|row| row.id == id)
+    }
+
+    /// Append one Quick Launch row, minting its id when the caller left it empty
+    /// ([`generate_id`](crate::store::ids::generate_id)); a supplied id is never overwritten, so a
+    /// row that arrived from a cross-list conversion already carries its own.
+    ///
+    /// Like [`Self::add_favourite`] — a row is not deduplicated (two rows may run the same program
+    /// under different names) — but unlike a favourite it has no normalisation step: the path is a
+    /// program, not a place.
+    ///
+    /// Returns **the id the row was stored under** — the id this call minted, or the one the caller
+    /// brought. The answer is the row's address and not its position (plan §9): an index says where
+    /// the row landed, which is a fact about the list, while the id says which row it is, which is
+    /// the fact every later `update`/`remove`/`run` needs. A caller that wanted the position can read
+    /// it out of [`Self::quick_launch`] — a caller that wanted the id must not have to guess it.
     ///
     /// # Errors
     /// [`CoreError::Config`] when the row has an empty name or path ([`ZenConfig::validate`] refuses
@@ -736,66 +785,171 @@ impl Session {
     pub fn add_quick_launch(
         &self,
         entry: crate::store::config::QuickLaunch,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<String, CoreError> {
         let mut candidate = self.config();
+        let mut entry = entry;
+        if entry.id.is_empty() {
+            entry.id = crate::store::ids::generate_id();
+        }
+        let id = entry.id.clone();
         candidate.quick_launch.push(entry);
-        let at = candidate.quick_launch.len() - 1;
         self.write_quick_launch(candidate)?;
-        Ok(at)
+        Ok(id)
     }
 
-    /// Replace the row at `at` in place — the drawer's `edit` command.
+    /// Replace the row addressed by `id` in place — the drawer's `edit` command.
+    ///
+    /// The **address wins over the draft's id**: the written row keeps `id`, whatever the draft
+    /// carried. A card's draft is the *content* the user typed; the id is the row's, and letting a
+    /// draft rename it would orphan every other handle on the row (the open card, the drag payload,
+    /// the next frame's row).
     ///
     /// # Errors
-    /// [`CoreError::NotFound`] for an index outside the list (a caller bug, not user input: the
-    /// drawer only ever passes an index it just drew), plus [`Self::add_quick_launch`]'s set.
+    /// [`CoreError::NotFound`] naming `id` — the same answer `action_update` gives for an id that is
+    /// not in the list (plan §9). It changes no bytes. Plus [`Self::add_quick_launch`]'s set.
     pub fn update_quick_launch(
         &self,
-        at: usize,
+        id: &str,
         entry: crate::store::config::QuickLaunch,
     ) -> Result<(), CoreError> {
         let mut candidate = self.config();
         let row = candidate
             .quick_launch
-            .get_mut(at)
+            .iter_mut()
+            .find(|row| row.id == id)
             .ok_or_else(|| CoreError::NotFound {
-                path: format!("quick launch row {at}"),
+                path: format!("quick launch row {id}"),
                 source_path: None,
             })?;
-        *row = entry;
+        *row = crate::store::config::QuickLaunch {
+            id: id.to_string(),
+            name: entry.name,
+            path: entry.path,
+            icon: entry.icon,
+        };
         self.write_quick_launch(candidate)
     }
 
-    /// Remove the row at `at`, returning it — the drawer's `×`, and the row a "restore" would
-    /// re-insert. An out-of-range index is refused (see [`Self::update_quick_launch`]), so the
+    /// Remove the row addressed by `id`, returning it — the drawer's `×`, and the row a "restore"
+    /// would re-insert. An unknown id is refused (see [`Self::update_quick_launch`]), so the
     /// `Ok(None)` arm means "nothing was there to take", which today cannot happen; the option
     /// keeps the signature honest for a caller that removes speculatively.
     ///
     /// # Errors
-    /// [`CoreError::NotFound`] for an index outside the list, plus the config write.
+    /// [`CoreError::NotFound`] naming `id`, plus the config write.
     pub fn remove_quick_launch(
         &self,
-        at: usize,
+        id: &str,
     ) -> Result<Option<crate::store::config::QuickLaunch>, CoreError> {
         let mut candidate = self.config();
-        if at >= candidate.quick_launch.len() {
+        let Some(at) = candidate.quick_launch.iter().position(|row| row.id == id) else {
             return Err(CoreError::NotFound {
-                path: format!("quick launch row {at}"),
+                path: format!("quick launch row {id}"),
                 source_path: None,
             });
-        }
+        };
         let removed = Some(candidate.quick_launch.remove(at));
         self.write_quick_launch(candidate)?;
         Ok(removed)
     }
 
-    /// The single write path of the three above: validate, save atomically, adopt — the exact shape
-    /// of [`Self::write_bookmarks`] for the port-only `quickLaunch` key.
+    /// Put the Quick Launch rows in the order `ids` gives.
+    ///
+    /// The same fold as [`Self::reorder_bookmarks`] and the custom actions'
+    /// [`Self::action_reorder`]: the listed ids first in order, then every row the list forgot in
+    /// its existing relative order — so a drag that releases over nothing, or a command list built
+    /// from a *folded* section the user cannot see, rewrites the visible part and keeps the rest.
+    /// An unknown id is not an error for the same reason: it is simply not one of the rows.
+    ///
+    /// Returns the list as it is now stored, which is what the caller redraws from.
+    ///
+    /// # Errors
+    /// The write's own failures (a permutation cannot invalidate a config).
+    pub fn reorder_quick_launch(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<crate::store::config::QuickLaunch>, CoreError> {
+        let mut candidate = self.config();
+        let next =
+            crate::services::actions::reorder_by_key(&candidate.quick_launch, ids, |row| &row.id);
+        candidate.quick_launch = next;
+        let out = candidate.quick_launch.clone();
+        self.write_quick_launch(candidate)?;
+        Ok(out)
+    }
+
+    /// The single write path of the Quick Launch writers: validate, save atomically, adopt — the
+    /// exact shape of [`Self::write_bookmarks`] for the port-only `quickLaunch` key.
     fn write_quick_launch(&self, candidate: ZenConfig) -> Result<(), CoreError> {
         candidate.validate()?;
         candidate.save(&self.inner.paths.config)?;
         *lock(&self.inner.config) = candidate;
         Ok(())
+    }
+
+    /// The program a Quick Launch row means: an absolute path, a `~`-relative path, or a bare name
+    /// looked up on `PATH` (plan `docs/quick-launch-plan.md` §11).
+    ///
+    /// This is the one place that decision is made, so the drawer, the card and the click handler
+    /// cannot each re-derive it differently. The order is the plan's, and each step is the whole
+    /// answer when it succeeds:
+    ///
+    /// 1. trim — the card trims too, and a hand-edited `config.json` gets the same tolerance here;
+    /// 2. a leading `~` expands through [`AbsPath::resolve`], Go's `ResolvePath` row 2
+    ///    (`api/dir.go:48-52`), which is why `~/bin/zen` is legal in a row and `bin/zen` is not;
+    /// 3. an already-absolute value is taken as given — no `stat`, so a row may name a program that
+    ///    is not installed *yet*, and the click is where that surfaces;
+    /// 4. a value with **no separator** is a program *name*: [`Env::which`] answers where it lives,
+    ///    and `None` is [`CoreError::NotFound`] naming that name, which is what the shell toasts;
+    /// 5. a value with a separator that is neither absolute nor `~`-rooted (`../x`, `bin/x`) is
+    ///    refused as [`CoreError::InvalidPath`] — it has no honest answer, and silently trying it
+    ///    relative to some directory would be a lie about which program the row runs.
+    ///
+    /// The `~` expansion is handed the user's home as its `cwd`, not a pane's directory: the two
+    /// `AbsPath::resolve` rows that would read a `cwd` (empty, relative) are exactly the rows this
+    /// function refuses, so the argument is never consulted — and naming the *active pane* would
+    /// invite a later edit to resolve a stored row against whatever folder the user happened to be
+    /// looking at, which is step 5's forbidden guess wearing a different hat.
+    ///
+    /// # Errors
+    /// [`CoreError::InvalidPath`] for an empty value or a relative one with a separator in it; the
+    /// `~` expansion's own [`CoreError::InvalidPath`] when `HOME` is unset; [`CoreError::NotFound`]
+    /// for a bare name this `PATH` does not carry; whatever [`Env::which`] reports.
+    ///
+    /// [`Env::which`]: crate::platform::Env::which
+    pub fn resolve_program(&self, raw: &str) -> Result<AbsPath, CoreError> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(CoreError::InvalidPath {
+                raw: raw.to_string(),
+                reason: crate::error::PathReject::Empty,
+            });
+        }
+        if raw.starts_with('~') {
+            let home = crate::platform::home_dir();
+            // The `cwd` argument: see the doc above — the tilde row never reads it.
+            let base = home.clone().unwrap_or_default();
+            return AbsPath::resolve(raw, &base, home.as_deref());
+        }
+        if let Ok(abs) = AbsPath::from_path(raw) {
+            return Ok(abs);
+        }
+        if raw.contains(std::path::is_separator) {
+            // Step 5: a *relative* path. `AbsPath::from_path` has already refused it once; saying so
+            // here names the row's own text rather than the parser's, which is the difference
+            // between a toast the user can act on and a stack of internals.
+            return Err(CoreError::InvalidPath {
+                raw: raw.to_string(),
+                reason: crate::error::PathReject::Relative,
+            });
+        }
+        match self.inner.env.which(raw)? {
+            Some(found) => Ok(found),
+            None => Err(CoreError::NotFound {
+                path: raw.to_string(),
+                source_path: None,
+            }),
+        }
     }
 
     /// Copy a user-picked icon into [`SessionPaths::icons_dir`] and return the stored name — the
@@ -3380,9 +3534,10 @@ mod tests {
     }
 
     #[test]
-    fn quick_launch_rows_round_trip_and_an_out_of_range_row_is_refused() {
+    fn quick_launch_rows_round_trip_and_an_unknown_id_is_refused() {
         // Same write path as the favourites' and the zoom's — validate, save, adopt — exercised on
-        // the port-only `quickLaunch` key (`docs/quick-launch-plan.md` §1).
+        // the port-only `quickLaunch` key (`docs/quick-launch-plan.md` §1), and addressed by the id
+        // §9 gave every row.
         let dir = temp_dir("quick-launch");
         let paths = paths(&dir);
         let (session, _notes) = Session::open(
@@ -3397,46 +3552,68 @@ mod tests {
             "a fresh config has no rows"
         );
         let terminal = QuickLaunch {
+            id: String::new(),
             name: "Terminal".into(),
             path: "/usr/bin/xterm".into(),
             icon: "terminal.svg".into(),
         };
         let files = QuickLaunch {
+            id: "0a1b2c3d4e5f6071".into(),
             name: "Files".into(),
             path: "/usr/share/applications/nautilus.desktop".into(),
             icon: String::new(),
         };
+        // The answer is the id the engine stored, not the slot it landed in: the caller's next verb
+        // is addressed by the one thing a position cannot be (plan §9).
+        let minted = session
+            .add_quick_launch(terminal.clone())
+            .expect("appended");
         assert_eq!(
-            session
-                .add_quick_launch(terminal.clone())
-                .expect("appended"),
-            0,
-            "the first row reports its index"
+            minted.len(),
+            16,
+            "the id `add` hands back is the one it minted, in Go's shape: {minted:?}"
+        );
+        assert!(
+            !minted.is_empty(),
+            "an empty id would be an address to no row"
         );
         assert_eq!(
             session.add_quick_launch(files.clone()).expect("appended"),
-            1,
-            "and so does the second"
+            files.id,
+            "a row that brought an id is stored under the id it brought"
+        );
+        let rows = session.quick_launch();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].id.len(),
+            16,
+            "`add` minted the id the caller left empty: {:?}",
+            rows[0].id
         );
         assert_eq!(
-            session.quick_launch(),
-            vec![terminal.clone(), files.clone()]
+            rows[1].id, files.id,
+            "and never overwrote the one it brought"
+        );
+        let terminal_id = minted;
+        assert_eq!(
+            rows[0].id, terminal_id,
+            "the id `add` answered with is the id the row carries"
         );
         assert_eq!(
             ZenConfig::load(&paths.config)
                 .expect("the written file parses")
                 .quick_launch,
-            session.quick_launch(),
-            "the settings file carries the rows, not just the mutex"
+            rows,
+            "the settings file carries the rows *with their ids*, not just the mutex"
         );
         // `edit` replaces in place, it does not append.
         let renamed = QuickLaunch {
             name: "XTerm".into(),
-            ..terminal.clone()
+            ..rows[0].clone()
         };
         session
-            .update_quick_launch(0, renamed.clone())
-            .expect("row 0 is there");
+            .update_quick_launch(&terminal_id, renamed.clone())
+            .expect("that id is in the list");
         assert_eq!(
             session.quick_launch(),
             vec![renamed.clone(), files.clone()],
@@ -3444,6 +3621,7 @@ mod tests {
         );
         // A row the drawer cannot draw or run is refused before anything is written.
         let nameless = QuickLaunch {
+            id: String::new(),
             name: String::new(),
             path: "/usr/bin/true".into(),
             icon: String::new(),
@@ -3456,18 +3634,19 @@ mod tests {
             "an empty name is a config error, not a stored row"
         );
         assert_eq!(session.quick_launch().len(), 2, "and the list did not grow");
-        // An out-of-range index is a typed refusal (a caller bug) that changes no bytes.
+        // An id that is not in the list is the typed refusal `action_update` gives (plan §9), and
+        // it changes no bytes.
         let before = fs::read(&paths.config).expect("the file is there");
         assert!(
             matches!(
-                session.update_quick_launch(9, files.clone()),
+                session.update_quick_launch("no-such-id", files.clone()),
                 Err(CoreError::NotFound { .. })
             ),
-            "update past the end says which row it looked for"
+            "update says which id it looked for"
         );
         assert!(
             matches!(
-                session.remove_quick_launch(9),
+                session.remove_quick_launch("no-such-id"),
                 Err(CoreError::NotFound { .. })
             ),
             "and so does remove"
@@ -3479,7 +3658,9 @@ mod tests {
         );
         // `×` returns the row it took out.
         assert_eq!(
-            session.remove_quick_launch(0).expect("row 0 is there"),
+            session
+                .remove_quick_launch(&terminal_id)
+                .expect("that id is in the list"),
             Some(renamed),
             "the removed row comes back for an undo to re-insert"
         );
@@ -3495,7 +3676,7 @@ mod tests {
         assert_eq!(
             again.quick_launch(),
             vec![files.clone()],
-            "the rows survive a restart"
+            "the rows, and the id they are addressed by, survive a restart"
         );
         assert_eq!(
             again.places().quick,
@@ -3503,6 +3684,518 @@ mod tests {
             "and `places()` hands the drawer the same list"
         );
         drop(again);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn two_rows_that_arrived_sharing_an_id_are_addressed_apart_after_the_read_door() {
+        // The duplicate half of plan §9's minting, end to end. A row copied in a text editor brings
+        // the id along with the name and the path, and while two rows share one id the three
+        // id-addressed operations all land on the *first* of the pair: the click runs the wrong
+        // program, the `×` deletes the wrong row, and `edit` overwrites it. The file is written by
+        // hand and read through [`ZenConfig::load`] — the door `config_boot` opens — so the session
+        // holds exactly what a hand-edited `config.json` boots into.
+        let dir = temp_dir("quick-launch-dup-id");
+        let paths = paths(&dir);
+        fs::write(
+            &paths.config,
+            br#"{"schemaVersion":1,"quickLaunch":[
+                {"id":"e6f7c823c3f57bb9","name":"First","path":"/usr/bin/first","icon":""},
+                {"id":"e6f7c823c3f57bb9","name":"Second","path":"/usr/bin/second","icon":""}
+            ]}"#,
+        )
+        .expect("a hand-edited config");
+        let loaded = ZenConfig::load(&paths.config).expect("the read door mints");
+        let (session, _notes) = Session::open(
+            paths,
+            loaded,
+            Arc::new(Unsupported::new()),
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over the read config");
+        let rows = session.quick_launch();
+        assert_eq!(rows.len(), 2, "both rows are live");
+        assert_ne!(
+            rows[0].id, rows[1].id,
+            "two rows, two ids, or the operations below cannot be told apart: {:?}",
+            rows
+        );
+        // 1. the lookup the row click goes through — the second row's id answers with the second
+        // row's program, which is the difference between running what the user pointed at and not.
+        assert_eq!(
+            session.quick_launch_by_id(&rows[1].id).map(|r| r.path),
+            Some("/usr/bin/second".to_string()),
+            "the second row's id answered for the first row"
+        );
+        // 2. the edit the card writes through.
+        let renamed = QuickLaunch {
+            name: "Renamed".into(),
+            ..rows[1].clone()
+        };
+        session
+            .update_quick_launch(&rows[1].id, renamed)
+            .expect("the second row is addressed by its own id");
+        assert_eq!(
+            session.quick_launch()[1].name,
+            "Renamed",
+            "the edit did not land on the row the card was opened on"
+        );
+        assert_eq!(
+            session.quick_launch()[0].name,
+            "First",
+            "the edit went to the other row anyway"
+        );
+        // 3. the removal the `×` writes through.
+        session
+            .remove_quick_launch(&rows[1].id)
+            .expect("the second row is removed by its own id");
+        assert_eq!(
+            session
+                .quick_launch()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["First"],
+            "the `×` took the wrong row, or took both"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn an_id_survives_a_reorder_because_it_is_what_the_reorder_is_addressed_by() {
+        // The defect §9 exists to close: a card holding a *position* writes into whichever row has
+        // slid into that slot. A row that keeps its id across a reorder can be found again after
+        // any number of drags, which is what this proves through the two writers.
+        let dir = temp_dir("quick-launch-id-order");
+        let paths = paths(&dir);
+        let (session, _notes) = Session::open(
+            paths.clone(),
+            ZenConfig::default(),
+            Arc::new(Unsupported::new()),
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+        let row = |name: &str| QuickLaunch {
+            id: String::new(),
+            name: name.into(),
+            path: format!("/usr/bin/{name}"),
+            icon: String::new(),
+        };
+        for name in ["a", "b", "c"] {
+            session.add_quick_launch(row(name)).expect("appended");
+        }
+        let ids: Vec<String> = session
+            .quick_launch()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 3, "three rows, three ids");
+        assert!(ids.iter().all(|id| id.len() == 16), "each minted: {ids:?}");
+        let by_name = |session: &Session, name: &str| {
+            session
+                .quick_launch()
+                .into_iter()
+                .find(|r| r.name == name)
+                .map(|r| r.id)
+        };
+        // Reverse the list through the reorder, then edit a row by the id it had *before* the
+        // reorder: the write lands on the row, not on the position.
+        let reversed: Vec<String> = vec![ids[2].clone(), ids[1].clone(), ids[0].clone()];
+        let after = session.reorder_quick_launch(&reversed).expect("reordered");
+        assert_eq!(
+            after.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["c", "b", "a"]
+        );
+        assert_eq!(
+            by_name(&session, "b").as_deref(),
+            Some(ids[1].as_str()),
+            "the row kept its id across the move"
+        );
+        let renamed = QuickLaunch {
+            name: "B".into(),
+            ..row("b")
+        };
+        session
+            .update_quick_launch(&ids[1], renamed)
+            .expect("the id outlived the reorder");
+        assert_eq!(
+            session
+                .quick_launch()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c", "B", "a"],
+            "and the edit landed on the row, in its new place"
+        );
+        drop(session);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn reorder_quick_launch_names_the_front_and_the_forgotten_rows_follow() {
+        // Go's rule (`api/actions.go:96-119`), reused: a drag that releases over nothing, or a list
+        // built from a folded section, rewrites the part it can see and keeps the rest — losing a
+        // row is the one thing a reorder may not do.
+        let dir = temp_dir("quick-launch-reorder");
+        let paths = paths(&dir);
+        let (session, _notes) = Session::open(
+            paths.clone(),
+            ZenConfig::default(),
+            Arc::new(Unsupported::new()),
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+        let row = |name: &str| QuickLaunch {
+            id: String::new(),
+            name: name.into(),
+            path: format!("/usr/bin/{name}"),
+            icon: String::new(),
+        };
+        for name in ["a", "b", "c", "d"] {
+            session.add_quick_launch(row(name)).expect("appended");
+        }
+        let rows = session.quick_launch();
+        let id = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .expect("the row is there")
+                .id
+                .clone()
+        };
+        // Ask for `c` then `a` at the front, say nothing of `b`/`d`, and name one id that does not
+        // exist: the unknown id is ignored, the forgotten rows keep their relative order.
+        let ids = vec![id("c"), id("a"), "deadbeefdeadbeef".into()];
+        let after = session
+            .reorder_quick_launch(&ids)
+            .expect("an unknown id is not an error, a missing row is a lost row");
+        assert_eq!(
+            after.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["c", "a", "b", "d"],
+            "the listed rows lead, the forgotten ones follow in their old order"
+        );
+        assert_eq!(after.len(), 4, "nothing was lost and nothing doubled");
+        assert_eq!(
+            session.quick_launch(),
+            after,
+            "and the session adopted what the call returned"
+        );
+        // An empty list is the identity: it names no front, so every row is a forgotten row.
+        let same = session.reorder_quick_launch(&[]).expect("the empty order");
+        assert_eq!(same, after, "and the order is unchanged");
+        // A duplicate in the list cannot double a row either.
+        let dup = vec![id("a"), id("a"), id("c")];
+        let deduped = session.reorder_quick_launch(&dup).expect("a doubled id");
+        assert_eq!(
+            deduped.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "b", "d"],
+            "the row appears once, and the list is still four long"
+        );
+        // The order is on disk, not only in the mutex.
+        assert_eq!(
+            ZenConfig::load(&paths.config).expect("reads").quick_launch,
+            deduped
+        );
+        drop(session);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn reorder_bookmarks_orders_by_path_and_appends_the_forgotten_rows() {
+        // The same fold, keyed by the Go-parity `path` (plan §10): the bookmarks gain no id, so the
+        // path is what the drag hands back.
+        let dir = temp_dir("bookmark-reorder");
+        let paths = paths(&dir);
+        let (session, _notes) = Session::open(
+            paths.clone(),
+            ZenConfig::default(),
+            Arc::new(Unsupported::new()),
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+        for p in ["/one", "/two", "/three"] {
+            session.add_favourite(p).expect("added");
+        }
+        assert_eq!(
+            session
+                .favourites()
+                .iter()
+                .map(|b| b.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/one", "/two", "/three"],
+            "in the order they were added"
+        );
+        let order = vec!["/three".to_string(), "/missing".to_string()];
+        let after = session
+            .reorder_bookmarks(&order)
+            .expect("an unknown path is not an error");
+        assert_eq!(
+            after.iter().map(|b| b.path.as_str()).collect::<Vec<_>>(),
+            vec!["/three", "/one", "/two"],
+            "the named path leads, the forgotten ones follow, the unknown one is simply gone"
+        );
+        assert_eq!(session.favourites(), after, "adopted");
+        assert_eq!(
+            ZenConfig::load(&paths.config).expect("reads").bookmarks,
+            after,
+            "and written through `write_bookmarks`, the favourites' only write path"
+        );
+        // An empty order loses nothing: every bookmark is a forgotten row.
+        let same = session.reorder_bookmarks(&[]).expect("the empty order");
+        assert_eq!(same, after);
+        drop(session);
+        cleanup(&dir);
+    }
+
+    /// An `Env` that answers [`Env::which`] from a table and refuses everything else, the way
+    /// [`Unsupported`] does: `resolve_program`'s PATH arm needs an answer it can trust, and the
+    /// process's own `PATH` is not something a test may fabricate (`std::env::set_var` is `unsafe`
+    /// in edition 2024, and `unsafe_code` is forbidden workspace-wide — the same reason
+    /// `platform::linux::which_in` and `platform::windows::which_in` take their `PATH` as an
+    /// argument).
+    #[derive(Debug)]
+    struct LookEnv {
+        inner: Unsupported,
+        /// The names this platform "has", and where they live.
+        on_path: Vec<(String, AbsPath)>,
+        /// Every name the platform was asked for, in order — so a test can prove the PATH was
+        /// consulted for a bare name and *not* for one that already says where it lives.
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl LookEnv {
+        fn new(on_path: &[(&str, &str)]) -> Self {
+            Self {
+                inner: Unsupported::new(),
+                on_path: on_path
+                    .iter()
+                    .map(|(n, p)| {
+                        (
+                            (*n).to_string(),
+                            AbsPath::from_path(p).expect("the fixture path is absolute"),
+                        )
+                    })
+                    .collect(),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            lock(&self.asked).clone()
+        }
+    }
+
+    impl Env for LookEnv {
+        fn os(&self) -> crate::platform::Os {
+            self.inner.os()
+        }
+        fn caps(&self) -> crate::platform::PlatformCaps {
+            self.inner.caps()
+        }
+        fn open_with(
+            &self,
+            path: &AbsPath,
+        ) -> crate::platform::PlatformFuture<'_, Result<(), CoreError>> {
+            self.inner.open_with(path)
+        }
+        fn copy_paths(
+            &self,
+            items: &[crate::platform::CopyItem],
+        ) -> crate::platform::PlatformFuture<'_, Result<crate::platform::CopyReport, CoreError>>
+        {
+            self.inner.copy_paths(items)
+        }
+        fn paste_link(
+            &self,
+            items: &[crate::platform::LinkItem],
+        ) -> crate::platform::PlatformFuture<'_, Result<(), CoreError>> {
+            self.inner.paste_link(items)
+        }
+        fn supports_symlink(&self) -> Result<bool, CoreError> {
+            self.inner.supports_symlink()
+        }
+        fn chmod(
+            &self,
+            targets: &[AbsPath],
+            mode: crate::mode::ModeBits,
+        ) -> crate::platform::PlatformFuture<'_, Result<(), CoreError>> {
+            self.inner.chmod(targets, mode)
+        }
+        fn can_trash(&self, path: &AbsPath) -> bool {
+            self.inner.can_trash(path)
+        }
+        fn trash(&self, path: &AbsPath) -> Result<bool, CoreError> {
+            self.inner.trash(path)
+        }
+        fn create_shortcut(&self, shortcut: &crate::platform::Shortcut) -> Result<(), CoreError> {
+            self.inner.create_shortcut(shortcut)
+        }
+        fn disk_space(&self, path: &AbsPath) -> Result<crate::platform::DiskSpace, CoreError> {
+            self.inner.disk_space(path)
+        }
+        fn mount_entries(&self) -> Result<crate::platform::MountTable, CoreError> {
+            self.inner.mount_entries()
+        }
+        fn exec_program(
+            &self,
+            req: crate::platform::ExecRequest,
+        ) -> crate::platform::PlatformFuture<'_, Result<crate::platform::ExecOutput, CoreError>>
+        {
+            self.inner.exec_program(req)
+        }
+        fn which(&self, name: &str) -> Result<Option<AbsPath>, CoreError> {
+            lock(&self.asked).push(name.to_string());
+            Ok(self
+                .on_path
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, p)| p.clone()))
+        }
+    }
+
+    /// A session over `env`, for the resolvers that only ever ask the platform.
+    fn session_over(dir: &Path, env: Unsupported) -> Session {
+        let (session, _notes) = Session::open(
+            paths(dir),
+            ZenConfig::default(),
+            Arc::new(env),
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+        session
+    }
+
+    #[test]
+    fn resolve_program_answers_for_the_five_shapes_a_row_can_carry() {
+        // Plan §11's order, one assertion per arm.
+        let dir = temp_dir("resolve-program");
+        let env = Arc::new(LookEnv::new(&[("xterm", "/usr/bin/xterm")]));
+        let (session, _notes) = Session::open(
+            paths(&dir),
+            ZenConfig::default(),
+            Arc::clone(&env) as Arc<dyn Env>,
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+
+        // 1. an absolute path, taken as given (no `stat`, so a row may name a program that is not
+        //    installed *yet*), and trimmed on the way in.
+        assert_eq!(
+            session
+                .resolve_program("  /usr/bin/xterm  ")
+                .expect("absolute is an answer"),
+            AbsPath::from_path("/usr/bin/xterm").expect("the fixture is absolute"),
+            "an absolute row is the row"
+        );
+        // 2. a bare name the PATH carries — and the *only* arm that asks the PATH at all.
+        assert_eq!(
+            session
+                .resolve_program("xterm")
+                .expect("the platform said where it lives"),
+            AbsPath::from_path("/usr/bin/xterm").expect("fixture"),
+            "a bare name is looked up, not refused"
+        );
+        // 3. a bare name the PATH does not carry: `NotFound`, naming it, which is what the shell
+        //    toasts (plan §11: a row the user can click must be able to say why it did nothing).
+        let missing = session
+            .resolve_program("kitty")
+            .expect_err("nothing on this PATH is called kitty");
+        assert!(
+            matches!(&missing, CoreError::NotFound { path, .. } if path == "kitty"),
+            "the refusal names the program: {missing}"
+        );
+        // 4/5. a value with a separator that is neither absolute nor `~`-rooted: refused, because
+        //      the alternative is resolving it against a directory the row never mentioned.
+        for raw in ["bin/x", "./x", "../x", "x/"] {
+            let err = session
+                .resolve_program(raw)
+                .expect_err("a relative path has no honest answer");
+            assert!(
+                matches!(&err, CoreError::InvalidPath { raw: r, reason: crate::error::PathReject::Relative } if r == raw),
+                "{raw} is refused as a relative path, not tried against some directory: {err}"
+            );
+        }
+        // The empty row is refused too, before the PATH is asked anything.
+        assert!(matches!(
+            session.resolve_program("   "),
+            Err(CoreError::InvalidPath {
+                reason: crate::error::PathReject::Empty,
+                ..
+            })
+        ));
+        assert_eq!(
+            env.asked().len(),
+            2,
+            "only the two bare names reached the platform: {:?}",
+            env.asked()
+        );
+        drop(session);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn resolve_program_expands_a_home_prefixed_row_and_refuses_one_without_a_home() {
+        // Row 2 of Go's `ResolvePath` (`api/dir.go:48-52`) is the one form of relative row the plan
+        // allows, and `home_dir()` is the value it expands against.
+        let dir = temp_dir("resolve-home");
+        let env = Arc::new(LookEnv::new(&[]));
+        let (session, _notes) = Session::open(
+            paths(&dir),
+            ZenConfig::default(),
+            Arc::clone(&env) as Arc<dyn Env>,
+            crate::limits::Limits::default(),
+        )
+        .expect("a session opens over a fresh directory");
+        match crate::platform::home_dir() {
+            Some(home) => {
+                assert_eq!(
+                    session
+                        .resolve_program("~/bin/zen")
+                        .expect("a `~` row resolves against the home dir"),
+                    AbsPath::from_path(home.join("bin/zen")).expect("absolute"),
+                    "`~/bin/zen` is the home's `bin/zen`, not the cwd's"
+                );
+                assert_eq!(
+                    session
+                        .resolve_program("~")
+                        .expect("a bare `~` is the home itself"),
+                    AbsPath::from_path(&home).expect("absolute")
+                );
+                assert!(
+                    env.asked().is_empty(),
+                    "and the PATH was never asked: {:?}",
+                    env.asked()
+                );
+            }
+            None => {
+                // Go's own answer here is an error (`os.UserHomeDir()` fails, `api/dir.go:49-51`),
+                // which is what `PathReject::NoHome` exists to say.
+                assert!(matches!(
+                    session.resolve_program("~/bin/zen"),
+                    Err(CoreError::InvalidPath { .. })
+                ));
+            }
+        }
+        drop(session);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn resolve_program_of_an_env_with_no_path_answer_reports_the_miss() {
+        // The default `Env::which` body is `Ok(None)`, so on a platform that cannot say (the stub,
+        // or anything that has not implemented the walk) a bare name is a *miss*, not a crash and
+        // not a guess: the row toasts and nothing runs.
+        let dir = temp_dir("resolve-stub");
+        let session = session_over(&dir, Unsupported::new());
+        assert!(
+            matches!(
+                session.resolve_program("xterm"),
+                Err(CoreError::NotFound { .. })
+            ),
+            "a platform with no PATH answer cannot find one"
+        );
+        // …but an absolute row still needs no platform at all.
+        assert!(session.resolve_program("/usr/bin/xterm").is_ok());
+        drop(session);
         cleanup(&dir);
     }
 

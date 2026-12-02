@@ -76,6 +76,7 @@ static ICONS: &[(&str, &[u8])] = &[
     ),
     ("font", include_bytes!("../../../assets/icons/font.svg")),
     ("grid", include_bytes!("../../../assets/icons/grid.svg")),
+    ("grip", include_bytes!("../../../assets/icons/grip.svg")),
     (
         "history",
         include_bytes!("../../../assets/icons/history.svg"),
@@ -446,6 +447,7 @@ pub const KNOWN_ICONS: &[&str] = &[
     "folder-open",
     "font",
     "grid",
+    "grip",
     "history",
     "home",
     "image",

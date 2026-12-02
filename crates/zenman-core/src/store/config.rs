@@ -28,6 +28,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::ids::generate_id;
 use crate::error::CoreError;
 use crate::limits::{
     ARCHIVE_CACHE_ENTRIES, CONCURRENT_EXTRACTS, CONCURRENT_JOBS, EXEC_OUTPUT_CAP, INDEX_MAX_DEPTH,
@@ -472,6 +473,17 @@ pub struct Bookmark {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct QuickLaunch {
+    /// The row's identity: 16 hex characters, minted by [`crate::store::ids::generate_id`] for a
+    /// row that arrived without one (see [`ZenConfig::load`], which fills it at the read door).
+    ///
+    /// It exists because a *position* is not an identity: part 1 of the plan addressed rows by index,
+    /// and a card holding a stale index then wrote its draft into whichever row had slid into that
+    /// slot. Every writer, the drawer's `edit`/`×`/click and (plan §12) the drag all address a row by
+    /// this id, which a reorder cannot invalidate.
+    ///
+    /// It is never a secret and never an authority — a wrong id is a `NotFound` and nothing else
+    /// (the same rule [`crate::store::ids`] states for the custom actions it came from).
+    pub id: String,
     /// Menu label; [`ZenConfig::validate`] refuses an empty one because the drawer would draw a
     /// row with nothing on it.
     pub name: String,
@@ -717,9 +729,46 @@ impl ZenConfig {
     /// failure; [`CoreError::Config`] when the JSON is malformed or a value is out of range.
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let text = read_to_string(path)?;
-        serde_json::from_str::<Self>(&text).map_err(|e| CoreError::Config {
+        let mut cfg: Self = serde_json::from_str(&text).map_err(|e| CoreError::Config {
             msg: format!("{}: {e}", path.display()),
-        })
+        })?;
+        cfg.mint_quick_launch_ids();
+        Ok(cfg)
+    }
+
+    /// Give every Quick Launch row an id it owns alone: mint one for a row that arrived without one,
+    /// and re-mint for a row whose id an **earlier row already answers to** ([`generate_id`]).
+    ///
+    /// The read door is the only place a row enters the process, so minting here means every row the
+    /// UI can see is addressable — no `""` keys in a `HashMap`, no second identity scheme for the rows
+    /// a hand-edited file still carries. It is deliberately *not* [`validate`]'s job: `save` validates,
+    /// and a config written before the field existed has to stay writable from the moment it is read.
+    ///
+    /// The duplicate half is the same hole with a different shape. A row copied in a text editor
+    /// brings its id along with its name and path, and two rows under one id are not two rows: the
+    /// first `find`/`position` wins, so clicking the second row runs the first row's program, its `×`
+    /// deletes the first row, and its `edit` overwrites it — all silently, and all in the one file
+    /// this module declares it supports by hand. Re-minting the *later* row is the only asymmetry
+    /// worth making: the first row is the one every existing handle points at.
+    ///
+    /// The consequence worth stating out loud: a row that predates the field only gains its id when
+    /// this runs, and this runs on a *read*. An unmigrated file's ids are therefore not stable across
+    /// runs until the first `save` writes them down — until then, every start mints new ones for the
+    /// same rows. Nothing observable depends on that (the id keys nothing outside the process, and no
+    /// shell association or bookmark stores it), but a caller must not cache an id across a
+    /// load-and-discard cycle.
+    fn mint_quick_launch_ids(&mut self) {
+        let mut taken = std::collections::HashSet::new();
+        for row in &mut self.quick_launch {
+            // A row keeps the id it brought unless this very loop has already handed that id to an
+            // earlier row. The empty string is never inserted into `taken`, so a file of id-less
+            // rows is not read as "every row after the first repeats the first".
+            if !row.id.is_empty() && taken.insert(row.id.clone()) {
+                continue;
+            }
+            row.id = generate_id();
+            taken.insert(row.id.clone());
+        }
     }
 
     /// Write `path` atomically: serialise, write `path.tmp`, `rename` over `path`.
@@ -787,6 +836,11 @@ impl ZenConfig {
             // trims, and a row called `   ` draws no text a screen reader could name while its
             // path still runs a program on click. The engine is the last door for a file typed by
             // hand, so the last door tests what the drawer will actually see.
+            //
+            // An empty `id` is deliberately *not* a refusal. `save` calls this, so requiring an id
+            // would make a legacy config — every file written before the field existed — unreadable
+            // by the very app meant to upgrade it; [`ZenConfig::load`] mints the ids instead, at the
+            // read door where a row actually enters the process.
             if row.name.trim().is_empty() || row.path.trim().is_empty() {
                 return Err(CoreError::Config {
                     msg: format!(
@@ -1197,25 +1251,160 @@ mod tests {
     fn quick_launch_rows_survive_save_and_reload() {
         // The port-only half of the file: rows go through the same atomic `save` as the bookmarks
         // and come back byte-for-byte, which is what the drawer's per-frame `Session::places()`
-        // clone reads out of.
+        // clone reads out of — **including their ids**, which is the whole point of addressing a
+        // row by one (plan §9): an id that changed on reload would be a row the open card can no
+        // longer find.
         let dir = tmp_dir("quick-launch");
         let path = dir.join("config.json");
         let mut cfg = ZenConfig::default();
         cfg.quick_launch.push(QuickLaunch {
+            id: "e6f7c823c3f57bb9".into(),
             name: "Terminal".into(),
             path: "/usr/bin/xterm".into(),
             icon: "terminal.svg".into(),
         });
         cfg.quick_launch.push(QuickLaunch {
+            id: "0a1b2c3d4e5f6071".into(),
             name: "Files".into(),
             path: "/usr/share/applications/nautilus.desktop".into(),
             icon: String::new(),
         });
         cfg.save(&path).expect("saved");
-        assert_eq!(ZenConfig::load(&path).expect("loads"), cfg);
+        let again = ZenConfig::load(&path).expect("loads");
+        assert_eq!(again, cfg, "a stored id is read back, never re-minted");
         let json = serde_json::to_value(&cfg).expect("value");
         assert!(json.get("quickLaunch").is_some(), "camelCase: {json}");
         assert!(json["quickLaunch"][0].get("icon").is_some());
+        assert!(
+            json["quickLaunch"][0].get("id").is_some(),
+            "the id is on the wire too: {json}"
+        );
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn a_row_without_an_id_gets_one_at_the_read_door_and_keeps_it_through_a_save() {
+        // The minting rule of plan §9: `load` is the only place a row enters the process, so every
+        // row the UI can address has an id — and the *next* save writes that id down, which is the
+        // moment it becomes stable across runs.
+        let dir = tmp_dir("quick-launch-id");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"schemaVersion":1,"quickLaunch":[{"name":"true","path":"/usr/bin/true","icon":""}]}"#,
+        )
+        .expect("written");
+        let cfg = ZenConfig::load(&path).expect("an id-less row still reads");
+        assert_eq!(cfg.quick_launch.len(), 1, "the row is there");
+        let id = cfg.quick_launch[0].id.clone();
+        assert_eq!(
+            id.len(),
+            16,
+            "and it was minted in Go's shape, not left empty: {id:?}"
+        );
+        assert!(
+            id.chars().all(|c| c.is_ascii_hexdigit()),
+            "16 hex characters: {id}"
+        );
+        cfg.save(&path).expect("an id-less file is still writable");
+        assert_eq!(
+            ZenConfig::load(&path).expect("loads").quick_launch,
+            cfg.quick_launch,
+            "the minted id is now on disk, so the second read agrees with the first"
+        );
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn a_row_that_copied_an_earlier_rows_id_gets_one_of_its_own_at_the_read_door() {
+        // The duplicate half of the same hole (plan §9): a row copied in a text editor brings its id
+        // along with it, and two rows under one id are one row to every `find`/`position` in the
+        // engine — the second row's click, `×` and `edit` would all land on the first. The read door
+        // is where a hand-edited file is read, so it is where the copy loses the id.
+        let dir = tmp_dir("quick-launch-dup-id");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"schemaVersion":1,"quickLaunch":[
+                {"id":"e6f7c823c3f57bb9","name":"First","path":"/usr/bin/first","icon":""},
+                {"id":"e6f7c823c3f57bb9","name":"Second","path":"/usr/bin/second","icon":""}
+            ]}"#,
+        )
+        .expect("written");
+        let cfg = ZenConfig::load(&path).expect("a duplicated id still reads");
+        assert_eq!(cfg.quick_launch.len(), 2, "both rows are there");
+        let first = &cfg.quick_launch[0];
+        let second = &cfg.quick_launch[1];
+        assert_eq!(
+            first.id, "e6f7c823c3f57bb9",
+            "the row an earlier row already answers to keeps its id — the first one is the one \
+             every handle in a live session points at"
+        );
+        assert_eq!(second.name, "Second", "the copy is not touched but its id");
+        assert_eq!(second.path, "/usr/bin/second");
+        assert!(
+            second.id != first.id && second.id.len() == 16 && !second.id.is_empty(),
+            "the copy left the door with an id of its own: {:?}",
+            second.id
+        );
+        // Re-read after the save the shell would do: the minted id is on disk now, so the second
+        // read agrees with the first and no row is re-named under a live card.
+        cfg.save(&path).expect("the read config saves");
+        assert_eq!(
+            ZenConfig::load(&path).expect("loads").quick_launch,
+            cfg.quick_launch,
+            "the ids are stable from the first save on"
+        );
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn three_rows_sharing_one_id_would_be_three_rows_that_are_one() {
+        // The same file through the *longer* door: a row copied twice leaves three rows sharing one
+        // id, and every one of them has to end up addressable on its own.
+        let dir = tmp_dir("quick-launch-tripled-id");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"schemaVersion":1,"quickLaunch":[
+                {"id":"0a1b2c3d4e5f6071","name":"A","path":"/usr/bin/a","icon":""},
+                {"id":"0a1b2c3d4e5f6071","name":"B","path":"/usr/bin/b","icon":""},
+                {"id":"0a1b2c3d4e5f6071","name":"C","path":"/usr/bin/c","icon":""}
+            ]}"#,
+        )
+        .expect("written");
+        let cfg = ZenConfig::load(&path).expect("a tripled id still reads");
+        let ids: std::collections::HashSet<&str> =
+            cfg.quick_launch.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            3,
+            "three rows, three ids: {:?}",
+            cfg.quick_launch
+                .iter()
+                .map(|row| (row.name.as_str(), row.id.as_str()))
+                .collect::<Vec<_>>()
+        );
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn validate_does_not_require_an_id_so_a_legacy_config_stays_writable() {
+        // The rule that keeps the read-door minting from being a migration: a row with no id is a
+        // row `save` must accept, or every config written before the field existed would become
+        // unsaveable the moment the field was added.
+        let mut cfg = ZenConfig::default();
+        cfg.quick_launch.push(QuickLaunch {
+            id: String::new(),
+            name: "true".into(),
+            path: "/usr/bin/true".into(),
+            icon: String::new(),
+        });
+        cfg.validate().expect("an id is not a validity condition");
+        let dir = tmp_dir("quick-launch-no-id");
+        let path = dir.join("config.json");
+        cfg.save(&path)
+            .expect("and a legacy-shaped row still saves");
         std::fs::remove_dir(&dir).ok();
     }
 
@@ -1235,6 +1424,7 @@ mod tests {
     #[test]
     fn validate_refuses_a_quick_launch_row_without_a_name_or_path() {
         let row = |name: &str, path: &str| QuickLaunch {
+            id: String::new(),
             name: name.into(),
             path: path.into(),
             icon: String::new(),

@@ -237,6 +237,10 @@ impl Env for Linux {
         self::has_program(name)
     }
 
+    fn which(&self, name: &str) -> Result<Option<AbsPath>, CoreError> {
+        self::which(name)
+    }
+
     fn is_writable(&self, path: &AbsPath) -> Result<bool, CoreError> {
         self::is_writable(path)
     }
@@ -450,6 +454,42 @@ pub fn has_program(name: &str) -> Result<bool, CoreError> {
     };
     Ok(std::env::split_paths(&path)
         .any(|dir| !dir.as_os_str().is_empty() && is_executable(&dir.join(name))))
+}
+
+/// [`Env::which`] on unix: the same `exec.LookPath` walk as [`has_program`], keeping the file it found
+/// instead of a boolean.
+///
+/// Three rules it inherits from the scan above, each of which is an `Ok(None)` rather than an error:
+///
+/// * a `name` containing `/` is a path the caller already has, not a PATH lookup (plan §11 makes
+///   `Session::resolve_program` the place that distinction is *acted* on, so it must not be made
+///   twice with different answers here);
+/// * a `PATH` entry that is empty — the `::` a trailing separator leaves — names no directory, and
+///   `dir.join(name)` on it would quietly mean "relative to whatever the cwd is";
+/// * an entry whose candidate cannot be named absolutely (a `PATH` containing `.`) has no honest
+///   `AbsPath` to return, so the walk moves on to the next entry instead of inventing a directory
+///   Go's `LookPath` would have resolved against the cwd — the same refusal §11 states for a stored
+///   relative path: guessing which directory was meant is how a row runs a different program than
+///   the one it shows.
+pub fn which(name: &str) -> Result<Option<AbsPath>, CoreError> {
+    Ok(std::env::var_os("PATH").and_then(|path| which_in(name, &path)))
+}
+
+/// [`which`] with its `PATH` input injected, so the walk is testable on any host — the same reason
+/// [`super::windows::which_in`] exists, and the same one `has_program_in` has: the process
+/// environment is not ours to rewrite in a test (`std::env::set_var` is `unsafe` in edition 2024 and
+/// `unsafe_code` is forbidden workspace-wide), and a lookup that can only be tested against whoever
+/// launched `cargo test` is not tested.
+#[must_use]
+pub fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<AbsPath> {
+    if name.is_empty() || name.contains('\0') || name.contains('/') {
+        return None;
+    }
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .filter(|cand| is_executable(cand))
+        .find_map(|cand| AbsPath::from_path(cand).ok())
 }
 
 /// `S_IXUSR|S_IXGRP|S_IXOTH` — what `execve`/`access(X_OK)`-style lookups accept; Go's `LookPath` uses the
@@ -1322,6 +1362,72 @@ mod tests {
             "a missing program is `false`, not an error"
         );
         assert!(!has_program("").expect("the empty name is false"));
+    }
+
+    #[test]
+    fn which_answers_where_a_bare_name_lives_on_the_real_path() {
+        // The sibling of the test above, asked of the same anchor: `has_program` says *yes*, `which`
+        // says *which file*, and the two may never disagree about the same name.
+        let found = which("sh").expect("a PATH scan cannot fail here");
+        let found = found.expect("`sh` is on PATH on every host in this suite");
+        assert_eq!(
+            found.as_path().file_name().and_then(|n| n.to_str()),
+            Some("sh"),
+            "the answer is the program itself: {found:?}"
+        );
+        assert!(
+            which("zenman-definitely-not-a-program")
+                .expect("a missing name is a plain `None`")
+                .is_none(),
+            "and a missing one is not an error"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn which_walks_a_fabricated_path_for_the_executable_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::scratch::create("which-unix");
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).expect("the first bin dir");
+        std::fs::create_dir_all(&second).expect("the second bin dir");
+        // A *data* file carrying the name: it is on the PATH and it is a file, and the exec bit is
+        // the only thing that makes it a program. A walk that skipped the bit would report this one.
+        std::fs::write(first.join("zenman-ql-probe"), b"not a program\n").expect("write");
+        let real = second.join("zenman-ql-probe");
+        std::fs::write(&real, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // A leading empty entry (what `::` leaves behind) and a directory that does not exist: both
+        // must be passed over rather than joined onto.
+        let path = std::ffi::OsString::from(format!(
+            ":{}:{}:/definitely/not/here",
+            first.display(),
+            second.display()
+        ));
+        assert_eq!(
+            which_in("zenman-ql-probe", &path)
+                .expect("the second directory's executable is the answer")
+                .as_path(),
+            real,
+            "the match is returned as the file, not as the name that was asked for"
+        );
+        // A name with a separator is a path the caller holds, never a PATH lookup (§11), and it is
+        // refused here rather than by the caller so the rule is stated once.
+        assert!(
+            which_in("first/zenman-ql-probe", &path).is_none(),
+            "a relative path is not looked up on PATH"
+        );
+        assert!(
+            which_in("", &path).is_none(),
+            "and neither is the empty name"
+        );
+        assert!(
+            which_in("zenman-ql-absent", &path).is_none(),
+            "a name nothing here carries is `None`, not an error"
+        );
+        remove_probe_root(&root);
     }
 
     #[test]

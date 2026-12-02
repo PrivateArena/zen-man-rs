@@ -53,8 +53,8 @@ use crate::panels::{
 use crate::persist::Persisted;
 use crate::sidebars::Sidebar;
 use crate::state::{
-    AppModel, DrawerSection, DropTarget, GroupId, GroupTarget, GroupVerb, SidebarMode, Tab, TabId,
-    TabSelKind, base_name_len, panes_for, quad_slots,
+    AppModel, DrawerSection, DropTarget, GroupId, GroupTarget, GroupVerb, RowKey, SidebarMode, Tab,
+    TabId, TabSelKind, base_name_len, panes_for, quad_slots,
 };
 use crate::theme::{self, Tokens};
 use crate::widgets::toast;
@@ -110,6 +110,20 @@ pub struct TabDrag {
     pub slot: PaneSlot,
     /// The tab under the pointer when the drag began.
     pub id: TabId,
+}
+
+/// A drawer-row drag in flight: the row a grip is carrying (`docs/quick-launch-plan.md` §12).
+///
+/// [`TabDrag`]'s shape for the same reason: the panel does not own the drag, the shell does — both
+/// drawers can be on screen at once (docked and floating), only one of them holds the row a given
+/// grip grabbed, and the row has to outlive the frame that drew it. As in the strip, the **target is
+/// not stored**: `panels::side_panel::show_drag` recomputes it from the rects the drawer laid out
+/// this very frame, so a fold, a scroll or a reorder cannot leave the drop pointing at a gap that no
+/// longer exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowDrag {
+    /// The row under the grip when the drag began.
+    pub key: RowKey,
 }
 
 /// The flyout that lists a collapsed group's tabs (Firefox's answer to "folded, but still usable").
@@ -197,6 +211,9 @@ pub struct ZenApp {
     /// reordered while the pointer is down (design §8), so this is the whole drag state — the target is
     /// recomputed from the layout every frame.
     pub tab_drag: Option<TabDrag>,
+    /// The row a drawer grip is carrying: `None` when no row is in flight. `RowDrag`'s doc says why
+    /// the shell owns it, and why the drop *target* is deliberately not part of it.
+    pub row_drag: Option<RowDrag>,
     /// The collapsed chip whose tab list is flown out (`docs/tab-groups-design.md` §7). One at a time,
     /// like `menu`, and for the same reason: it is a layer of its own with a keep-alive of its own.
     pub tab_group_hover: Option<TabGroupHover>,
@@ -348,6 +365,7 @@ impl ZenApp {
             archives_touched: false,
             drag: None,
             tab_drag: None,
+            row_drag: None,
             tab_group_hover: None,
             switcher: None,
             tab_group_reports: Vec::new(),
@@ -393,6 +411,7 @@ impl ZenApp {
             archives_touched: false,
             drag: None,
             tab_drag: None,
+            row_drag: None,
             tab_group_hover: None,
             switcher: None,
             tab_group_reports: Vec::new(),
@@ -1380,16 +1399,20 @@ impl ZenApp {
 
     // ---------------------------------------------------------------- Quick Launch (plan §5, §6)
 
-    /// Open the Quick Launch card for a new row (`at` is `None`) or for the stored row at `at`,
-    /// seeded with `entry`. The drawer's `+` and `edit` rows both come here.
+    /// Open the Quick Launch card for a new row (`id` is `None`) or for the stored row with this
+    /// `id`, seeded with `entry`. The drawer's `+` and `edit` rows both come here.
+    ///
+    /// The id is the card's whole address (plan §9): the drawer hands over the row it drew, and
+    /// every later write goes to that row wherever the list has put it — after a reorder by the
+    /// drag of plan §12, or after a row above it was removed.
     ///
     /// Like [`Self::open_action_editor`](crate::dialogs::action_editor::ZenApp::open_action_editor):
     /// the card is one of the modal stack, so a second one is refused with a toast rather than
-    /// replacing the first — and the entry is handed over as it stands, because the index (when
-    /// there is one) is the only fact the card cannot read out of a draft.
-    pub fn open_quick_launch_editor(&mut self, at: Option<usize>, entry: QuickLaunch) {
+    /// replacing the first — and the entry is handed over as it stands, because the id (when there
+    /// is one) is the only fact the card cannot read out of a draft.
+    pub fn open_quick_launch_editor(&mut self, id: Option<String>, entry: QuickLaunch) {
         let slot = self.model.active_pane;
-        let card = QuickLaunchEditor::new(slot, at, entry);
+        let card = QuickLaunchEditor::new(slot, id, entry);
         if !self.open_dialog(Dialog::QuickLaunchEditor(Box::new(card))) {
             self.notices.post(
                 toast::Level::Warning,
@@ -1399,7 +1422,7 @@ impl ZenApp {
     }
 
     /// `Session::add_quick_launch` / `Session::update_quick_launch`, chosen by whether the card
-    /// already has a row, and back with the **row's index and the stored row** — the draft as the
+    /// already has a row, and back with the **row's id and the stored row** — the draft as the
     /// engine kept it. `None` when the write was refused, in a toast, with no byte changed.
     ///
     /// The trim is the shell's, not the engine's: the card's own [`stored_form`](crate::dialogs::quick_launch_editor::QuickLaunchEditor::stored_form)
@@ -1409,52 +1432,51 @@ impl ZenApp {
     /// row the honest answer to hand back — the card adopts it as its `origin`, so the state word
     /// reads *saved* under exactly the words the config holds.
     ///
-    /// The write is refused unless the row sitting at `at` **is the row the card was opened with**
-    /// (`origin`, as the engine reads it now). The card is only modal for the keyboard: the
-    /// backdrop takes no clicks, so the drawer behind it answers them — a row can be edited, or
-    /// its `×` pressed, while this card is open, and position-addressed rows mean a card that
-    /// kept a stale index would write its draft into whichever row slid into that slot. The
-    /// remove path re-aims the card when it can (`remove_quick_launch_row`, in
-    /// `panels::side_panel`); this guard is the door that still shuts when the shift arrived
-    /// some other way.
+    /// # Why there is no guard on the write
+    ///
+    /// Part 1 addressed rows by position, so it needed one: the card is only modal for the
+    /// keyboard (the backdrop takes no clicks), the drawer behind it kept answering them, and a
+    /// card holding a stale index wrote its draft into whichever row had slid into that slot. The
+    /// id *is* the guard. `update_quick_launch(id)` writes the row `id` names or answers
+    /// [`CoreError::NotFound`] with no byte changed, so the two failures the index guard existed to
+    /// catch — a row removed, a row reordered by plan §12's drag — cannot land on a neighbour: the
+    /// row a card was opened on is the row it can overwrite, wherever the list has since put it,
+    /// and a row that has left the list is refused in the engine's own words.
     pub fn save_quick_launch(
         &mut self,
-        at: Option<usize>,
+        id: Option<&str>,
         draft: QuickLaunch,
-        origin: &QuickLaunch,
-    ) -> Option<(usize, QuickLaunch)> {
-        let rows = self.session.quick_launch();
-        if let Some(at) = at
-            && rows.get(at) != Some(origin)
-        {
-            // Said as an error and written nowhere: overwriting the wrong row is worse than
-            // the surprise of a Save that refused, and the card is still open with its draft.
-            self.notices.post(
-                toast::Level::Error,
-                "quick launch: the row moved — re-open it",
-            );
-            return None;
-        }
-        // The glyph name the row had before this write, for the staleness check below — the guard
-        // above just proved the row at `at` is `origin`.
-        let before = at.map_or("", |_| origin.icon.as_str());
+    ) -> Option<(String, QuickLaunch)> {
+        // The glyph name the row carried before this write, for the staleness check below.
+        let before = id
+            .and_then(|id| self.session.quick_launch_by_id(id))
+            .map(|row| row.icon)
+            .unwrap_or_default();
         let entry = QuickLaunch {
+            // The address is not the draft's to invent. A create has none yet — `id: None` *is* that
+            // fact — and `add_quick_launch` mints one and answers with it; an update takes it from
+            // the argument, which is what the engine writes into the row (the draft's own id is
+            // content the user typed, not an authority — plan §9). Nothing reads this field back as
+            // an address, and no path here can hand the shell a `Quick("")` key: an id that never
+            // got minted is a write that never happened, which is the `Err` arm below.
+            id: id.map_or_else(String::new, ToString::to_string),
             name: draft.name.trim().to_string(),
             path: draft.path.trim().to_string(),
             icon: draft.icon,
         };
-        let written = match at {
+        let written = match id {
+            // `add` answers with the id it stored (plan §9), which is the card's new address. There
+            // is nothing to read back out of the list and nothing to default to: an id the engine
+            // did not hand over is a row nobody can address, and the `Err` arm below is where a
+            // failed write belongs.
             None => self.session.add_quick_launch(entry.clone()),
-            Some(at) => self
+            Some(id) => self
                 .session
-                .update_quick_launch(at, entry.clone())
-                .map(|()| at),
+                .update_quick_launch(id, entry.clone())
+                .map(|()| id.to_string()),
         };
-        // Whether this write appended — the toast's count needs it, and the match arm below
-        // rebinds `at` to the written index.
-        let created = at.is_none();
         match written {
-            Ok(at) => {
+            Ok(written) => {
                 if before != entry.icon.as_str() {
                     // The same invalidation `save_action` posts: a name that has never been read
                     // needs a prime before anything can paint it, and `prime_user_icons` now walks
@@ -1467,14 +1489,15 @@ impl ZenApp {
                 self.model
                     .left_sections
                     .set_folded(DrawerSection::QuickLaunch, false);
-                // `add` answers the index it appended at; `update` keeps the list's size and the
-                // card's index. Either way the answer is the row this write owns.
-                let total = rows.len() + usize::from(created);
+                let stored = self.session.quick_launch_by_id(&written).unwrap_or(entry);
                 self.notices.post(
                     toast::Level::Success,
-                    format!("quick launch saved ({total} total)"),
+                    format!(
+                        "quick launch saved ({total} total)",
+                        total = self.session.quick_launch().len()
+                    ),
                 );
-                Some((at, entry))
+                Some((written, stored))
             }
             Err(e) => {
                 self.toast_error("quick launch", e);
@@ -1483,13 +1506,15 @@ impl ZenApp {
         }
     }
 
-    /// Run the program the Quick Launch row at `at` names (`docs/quick-launch-plan.md` §4) — the
-    /// row click's answer, the launch sibling of [`Self::run_launch`]'s selection verb.
+    /// Run the program the Quick Launch row with this `id` names (`docs/quick-launch-plan.md` §4) —
+    /// the row click's answer, the launch sibling of [`Self::run_launch`]'s selection verb.
     ///
-    /// The path is taken **exactly as stored**: no PATH lookup, no home expansion, no silent
-    /// resolution. A relative entry is a config the user (or a hand-edit) wrote wrong, and the
-    /// only honest answer is the refusal that names it — guessing a directory here would run a
-    /// different program than the one the row shows.
+    /// The stored text is resolved by [`Session::resolve_program`] — the engine's one answer for
+    /// "which program does this row mean" (plan §11): an absolute path as given, a `~`-prefixed one
+    /// against the home directory, and a **bare name** looked up on `PATH`. What it refuses is a
+    /// value with a separator that is neither of those (`bin/x`, `../x`), which the row can only
+    /// have got by a hand-edit: guessing a directory for it would run a different program than the
+    /// one the row shows, so the refusal is toasted with the engine's own words instead.
     ///
     /// The launch is `Session::launch(_, false)` — detached, `cwd` = the program's parent. A
     /// path the launcher refused *before spawning* gets one more chance through
@@ -1501,24 +1526,41 @@ impl ZenApp {
     /// directory in a selection. A refusal the fallback does not take is toasted with the
     /// launcher's own [`CoreError::detail`] (the phrasing `run_launch` uses for the same reason:
     /// the typed error is the only thing that says *why*).
-    pub fn run_quick_launch(&mut self, at: usize) {
-        let rows = self.session.quick_launch();
-        // An index the drawer did not just draw is a caller bug, not user input — said, not
-        // panicked on, because a stale frame must not take the shell down.
-        let Some(entry) = rows.get(at) else {
+    ///
+    /// [`Session::resolve_program`]: zenman_core::session::Session::resolve_program
+    pub fn run_quick_launch(&mut self, id: &str) {
+        // An id the drawer did not just draw is a caller bug, not user input — said, not panicked
+        // on, because a stale frame must not take the shell down. It is also the ordinary answer
+        // when the row was removed from under a click that was already on its way.
+        let Some(entry) = self.session.quick_launch_by_id(id) else {
             self.notices
-                .post(toast::Level::Error, format!("quick launch: no row #{at}"));
+                .post(toast::Level::Error, format!("quick launch: no row {id}"));
             return;
         };
         let path = entry.path.clone();
-        // Built the way every drawer path is built (`SidePanelCommand::folder`): `AbsPath::from_path`
-        // parses *and* refuses, and its refusal is exactly "not an absolute path".
-        let Ok(abs) = AbsPath::from_path(&path) else {
-            self.notices.post(
-                toast::Level::Error,
-                format!("quick launch: {path} is not an absolute path"),
-            );
-            return;
+        // The engine's rule, not the shell's: absolute / `~` / bare-on-PATH, and a typed refusal
+        // for everything else.
+        let abs = match self.session.resolve_program(&path) {
+            Ok(abs) => abs,
+            Err(e) => {
+                // The refusal's own words already name the reason (`Invalid path: …`), which is what
+                // the user needs to fix the row. One arm of them is a lie for this feature:
+                // `CoreError::NotFound`'s Display is Go's "Path not found: {}", and the row that got
+                // that answer named **no path** — it named a program, and the `PATH` walk came back
+                // empty. "Path not found: firefox" invites the user to go and look at a file; a row
+                // whose whole content is a name is answered in the words the row itself used.
+                let name = path.trim();
+                let named_a_program = matches!(e, CoreError::NotFound { .. })
+                    && !name.contains(std::path::is_separator);
+                let why = if named_a_program {
+                    format!("no program named {name} on PATH")
+                } else {
+                    e.detail()
+                };
+                self.notices
+                    .post(toast::Level::Error, format!("quick launch: {why}"));
+                return;
+            }
         };
         match self.session.launch(&[abs], false) {
             Ok(report) => {
@@ -2015,6 +2057,14 @@ impl ZenApp {
         // first (they `take` the payload), so this is the "dropped on nothing" case.
         if ui.ctx().input(|i| i.pointer.any_released()) {
             self.drag = None;
+            // The drawer row's drag, by the same rule and in the same frame — and for the same
+            // reason it is *here* and not in `logic`: the panel answers the release while it draws,
+            // and `logic` runs before the draw, so a `logic`-pass clear would let go of the row one
+            // step before the drawer got to name the gap it was dropped in. Anything still carried
+            // at the end of the frame was released where no row is — over the pane, over a section
+            // folded away mid-drag, in a drawer that auto-hid itself — and a drag nobody answered is
+            // a cancelled one: the order is untouched, and the muted row and the bar go away.
+            self.row_drag = None;
         }
     }
 

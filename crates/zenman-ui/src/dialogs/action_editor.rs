@@ -1451,7 +1451,7 @@ impl ZenApp {
         } else {
             let mut fresh = draft.clone();
             if fresh.id.is_empty() {
-                fresh.id = zenman_core::services::actions::generate_id();
+                fresh.id = zenman_core::store::ids::generate_id();
             }
             self.session.action_create(fresh)
         };

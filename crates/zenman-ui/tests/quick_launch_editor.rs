@@ -101,20 +101,41 @@ fn app_over(dir: &Path, session: Session) -> ZenApp {
     app
 }
 
-/// A shell with one pane on the fixture folder and the card already open.
-fn card_over(tag: &str, at: Option<usize>, entry: QuickLaunch) -> (PathBuf, ZenApp) {
+/// A shell with one pane on the fixture folder and the card already open on `id` (plan §9: the
+/// row's address, which is why a test can hand the card a row without a session behind it).
+fn card_over(tag: &str, id: Option<String>, entry: QuickLaunch) -> (PathBuf, ZenApp) {
     let dir = tree(tag);
     let mut app = app_over(&dir, session(tag));
-    app.open_quick_launch_editor(at, entry);
+    app.open_quick_launch_editor(id, entry);
     (dir, app)
 }
 
+/// The id the tests hand a card opened on a stored row, when no engine has minted one — the card
+/// addresses whatever row this names, and these tests never need the row to exist.
+fn row_id(which: &str) -> Option<String> {
+    Some(which.to_string())
+}
+
+/// A stored row / draft with **no id**: `Session::add_quick_launch` mints one, so what the card
+/// is handed and what the config ends up with differ only in a number no assertion here may
+/// depend on. Compare through [`without_ids`].
 fn entry(name: &str, path: &str) -> QuickLaunch {
     QuickLaunch {
+        id: String::new(),
         name: name.to_string(),
         path: path.to_string(),
         icon: String::new(),
     }
+}
+
+/// The stored rows with their minted ids blanked, for the assertions about *content*.
+fn without_ids(rows: &[QuickLaunch]) -> Vec<QuickLaunch> {
+    rows.iter()
+        .map(|row| QuickLaunch {
+            id: String::new(),
+            ..row.clone()
+        })
+        .collect()
 }
 
 /// The real frame loop (`logic` then `ui`, as `apps/zenman` does), with the accessibility check on:
@@ -309,7 +330,7 @@ fn the_card_opens_on_a_new_row_and_says_so() {
         ),
         "the card is not the dialog that is open"
     );
-    assert_eq!(card(&harness).at, None, "a new row has no index yet");
+    assert_eq!(card(&harness).id, None, "a new row has no id yet");
     assert!(!card(&harness).saved);
     // The title says which of the two cards this is, and the ✕ is the shell's own.
     let _ = harness.get_by_label("New quick launch");
@@ -328,7 +349,7 @@ fn the_card_opens_on_a_new_row_and_says_so() {
 #[test]
 fn a_second_card_is_refused_the_way_the_action_editor_refuses_one() {
     let (_dir, mut app) = card_over("ql-busy", None, QuickLaunch::default());
-    app.open_quick_launch_editor(Some(0), entry("Second", "/bin/false"));
+    app.open_quick_launch_editor(row_id("second-row"), entry("Second", "/bin/false"));
     let texts: Vec<String> = app
         .notices
         .queued()
@@ -346,8 +367,8 @@ fn a_second_card_is_refused_the_way_the_action_editor_refuses_one() {
         panic!("the refusal left some other dialog in the stack")
     };
     assert_eq!(
-        open.at, None,
-        "the second card replaced the first one's draft and index"
+        open.id, None,
+        "the second card replaced the first one's draft and address"
     );
 }
 
@@ -360,8 +381,8 @@ fn save_appends_a_row_the_drawer_will_read_and_trims_the_draft() {
     let rows = stored(&harness);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
-        rows[0],
-        entry("Terminal", "/usr/bin/xterm"),
+        without_ids(&rows),
+        vec![entry("Terminal", "/usr/bin/xterm")],
         "the engine kept the untrimmed field, or lost a field altogether"
     );
     // It reached the *file*, not just the in-memory config (`save_action` proves the same way).
@@ -384,7 +405,11 @@ fn save_appends_a_row_the_drawer_will_read_and_trims_the_draft() {
         harness.state().dialogs.is_open(),
         "the card closed on its own save, taking the draft with it"
     );
-    assert_eq!(card(&harness).at, Some(0), "the card lost its new row");
+    assert_eq!(
+        card(&harness).id,
+        Some(stored(&harness)[0].id.clone()),
+        "the card lost the row it just created"
+    );
     assert!(card(&harness).saved);
     assert!(!card(&harness).dirty(), "a fresh save is not unsaved work");
 }
@@ -409,11 +434,9 @@ fn a_whitespace_name_is_refused_and_grows_nothing() {
     );
     // …and the half the card cannot see: the same draft handed to the shell's seam, which trims it
     // down to what `ZenConfig::validate` refuses. The engine is the authority, not the widget.
-    let saved = harness.state_mut().save_quick_launch(
-        None,
-        entry("   ", "/usr/bin/true"),
-        &QuickLaunch::default(),
-    );
+    let saved = harness
+        .state_mut()
+        .save_quick_launch(None, entry("   ", "/usr/bin/true"));
     assert!(saved.is_none(), "the engine accepted a row called nothing");
     assert!(
         stored(&harness).is_empty(),
@@ -428,6 +451,65 @@ fn a_whitespace_name_is_refused_and_grows_nothing() {
     );
 }
 
+/// Plan §11's card-side half of the program rule, which is the whole reason the rule is in two
+/// places: `bin/x` is a shape the engine refuses on the *click*, and a card that lets it save makes
+/// the user discover that later. The refusal is therefore inline (the same line-and-disabled-Save
+/// idiom as the blank fields) and nothing is written.
+#[test]
+fn a_relative_program_is_refused_inline_and_saves_nothing() {
+    let (_dir, app) = card_over("ql-shape-relative", None, QuickLaunch::default());
+    let mut harness = card_harness(app);
+    edit_card(&mut harness, "Terminal", "bin/x");
+    // The line names the rule rather than the rejection, because the box already says no.
+    let _ = harness.get_by_label("the program is an absolute path, a ~ path, or a name on PATH");
+    assert!(
+        !card(&harness).validate().is_empty(),
+        "a card that can see the mistake still calls the draft good"
+    );
+    click_label(&mut harness, "Save");
+    assert!(
+        stored(&harness).is_empty(),
+        "a program the engine will refuse was written: {:?}",
+        stored(&harness)
+    );
+    assert!(
+        harness.state().dialogs.is_open(),
+        "the inline refusal closed the card on the user's draft"
+    );
+    let said = toasts(&harness);
+    assert!(
+        !said.iter().any(|t| t.contains("saved")),
+        "a write that did not happen was announced anyway: {said:?}"
+    );
+}
+
+/// …and the three shapes `Session::resolve_program` does answer for are all accepted here, without
+/// the card asking the filesystem about any of them: `~/bin/tool` is a legal row on a machine that
+/// has not got the file yet, and `firefox` is a legal row wherever `PATH` says so.
+#[test]
+fn the_three_shapes_of_a_program_the_engine_answers_for_are_saved() {
+    for (tag, path) in [
+        ("ql-shape-abs", "/usr/bin/x"),
+        ("ql-shape-home-t", "~/bin/tool"),
+        ("ql-shape-name", "firefox"),
+    ] {
+        let (_dir, app) = card_over(tag, None, QuickLaunch::default());
+        let mut harness = card_harness(app);
+        edit_card(&mut harness, "Terminal", path);
+        assert!(
+            card(&harness).validate().is_empty(),
+            "{path} is a shape the engine takes, and the card says otherwise: {:?}",
+            card(&harness).validate()
+        );
+        click_label(&mut harness, "Save");
+        assert_eq!(
+            without_ids(&stored(&harness)),
+            vec![entry("Terminal", path)],
+            "{path} did not reach the config"
+        );
+    }
+}
+
 #[test]
 fn enter_saves() {
     let (_dir, app) = card_over("ql-enter", None, QuickLaunch::default());
@@ -435,12 +517,16 @@ fn enter_saves() {
     edit_card(&mut harness, "Terminal", "/usr/bin/xterm");
     press_key(&mut harness, Key::Enter);
     assert_eq!(
-        stored(&harness),
+        without_ids(&stored(&harness)),
         vec![entry("Terminal", "/usr/bin/xterm")],
         "<kbd>Enter</kbd> did not save"
     );
     assert!(harness.state().dialogs.is_open());
-    assert_eq!(card(&harness).at, Some(0));
+    assert_eq!(
+        card(&harness).id,
+        Some(stored(&harness)[0].id.clone()),
+        "<kbd>Enter</kbd> saved and the card lost its row"
+    );
 }
 
 #[test]
@@ -450,7 +536,7 @@ fn a_second_save_updates_the_row_and_a_reopened_card_writes_the_same_one() {
     edit_card(&mut harness, "Terminal", "/usr/bin/xterm");
     click_label(&mut harness, "Save");
     assert_eq!(stored(&harness).len(), 1);
-    // Same card, changed draft, Save again: the index it adopted is what makes this an update.
+    // Same card, changed draft, Save again: the id it adopted is what makes this an update.
     edit_card(&mut harness, "Xterm", "/usr/bin/xterm");
     click_label(&mut harness, "Save");
     let rows = stored(&harness);
@@ -469,11 +555,12 @@ fn a_second_save_updates_the_row_and_a_reopened_card_writes_the_same_one() {
     // because the row the drawer will click belongs to it: a fresh `Session` starts from the config
     // its caller hands `Session::open`, not from the file on disk.
     let stored_row = harness.state().session.quick_launch()[0].clone();
+    let reopened = stored_row.id.clone();
     harness
         .state_mut()
-        .open_quick_launch_editor(Some(0), stored_row);
+        .open_quick_launch_editor(Some(reopened.clone()), stored_row);
     settle(&mut harness);
-    assert_eq!(card(&harness).at, Some(0));
+    assert_eq!(card(&harness).id, Some(reopened));
     assert!(card(&harness).saved, "a reopened card read as a new row");
     let _ = harness.get_by_label("Edit quick launch");
     edit_card(&mut harness, "Xterm 2", "/usr/bin/xterm");
@@ -637,7 +724,7 @@ fn a_path_pick_lands_in_the_draft_as_the_string_the_config_keeps() {
     edit_card(&mut harness, "Terminal", &picked);
     click_label(&mut harness, "Save");
     assert_eq!(
-        stored(&harness),
+        without_ids(&stored(&harness)),
         vec![entry("Terminal", &program.display().to_string())]
     );
 }

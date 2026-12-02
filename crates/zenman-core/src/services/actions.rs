@@ -37,15 +37,12 @@
 //! An absent value substitutes the empty string, *unquoted* (Go parity: `foo {file}` with nothing
 //! selected is `foo `, not `foo ''`).
 
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::error::CoreError;
 use crate::jobs::block_on;
 use crate::path::AbsPath;
 use crate::platform::{Env, ExecOutput, ExecRequest, Os};
 use crate::store::config::CustomAction;
+use crate::store::ids::generate_id;
 
 /// The seven tokens Go supported (`api/actions.go:215-221`) — the same set the plan names, and the
 /// same set the action editor's preview has to describe.
@@ -658,36 +655,10 @@ pub fn exec(
     Ok(out.into())
 }
 
-/// The 16-hex id Go generated with `crypto/rand` (`api/actions.go:18-22`).
-///
-/// The port has no RNG in its dependency graph, and adding one for a *menu key* is not worth the
-/// supply-chain surface; ids are never a secret and never an authority (a wrong id is a `NotFound`).
-/// This is a splitmix64 over the clock, the pid and a monotonic counter — distinct across threads and
-/// processes without coordination, which is the only property the caller needs.
-#[must_use]
-pub fn generate_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
-    let mut x = nanos
-        ^ COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (u64::from(std::process::id()) << 32);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    let mut out = String::with_capacity(16);
-    let _ = write!(out, "{x:016x}");
-    out
-}
-
 // -------------------------------------------------------------------------------------- CRUD (Go's four verbs)
 
 /// `POST /api/actions` `{"action":"create"}`: assign an id and append (`api/actions.go:65-68`).
+/// The id itself is the store's one identity rule — [`crate::store::ids`].
 #[must_use]
 pub fn insert(actions: &[CustomAction], mut action: CustomAction) -> Vec<CustomAction> {
     action.id = generate_id();
@@ -732,17 +703,39 @@ pub fn remove(actions: &[CustomAction], id: &str) -> Result<Vec<CustomAction>, C
 /// Go's behaviour exactly (`api/actions.go:96-119`) and the reason a partial drag never loses a row.
 #[must_use]
 pub fn reorder(actions: &[CustomAction], ids: &[String]) -> Vec<CustomAction> {
-    let mut out: Vec<CustomAction> = Vec::with_capacity(actions.len());
-    for id in ids {
-        if let Some(action) = actions.iter().find(|a| &a.id == id)
-            && !out.iter().any(|a: &CustomAction| &a.id == id)
-        {
-            out.push(action.clone());
+    reorder_by_key(actions, ids, |action| &action.id)
+}
+
+/// The fold [`reorder`] is built from, made generic over "a list and the key that names a row of it".
+///
+/// It is here rather than in `session.rs` because Go's `api/actions.go:96-119` is the behaviour it
+/// has to keep, and the Quick Launch / bookmark reorder the same drag needs
+/// (`docs/quick-launch-plan.md` §10) is the same fifteen lines over a different key — duplicated,
+/// they would be two places to break.
+///
+/// The rows are matched by *position*, not by key, when marking what has already been placed: a list
+/// whose key is not unique (a hand-edited `config.json` with two empty ids) still comes out the same
+/// length it went in, which is the one promise a reorder may not break.
+pub(crate) fn reorder_by_key<T, K, F>(rows: &[T], keys: &[K], key_of: F) -> Vec<T>
+where
+    T: Clone,
+    K: PartialEq,
+    F: Fn(&T) -> &K,
+{
+    let mut out: Vec<T> = Vec::with_capacity(rows.len());
+    let mut placed = vec![false; rows.len()];
+    for key in keys {
+        for (at, row) in rows.iter().enumerate() {
+            if !placed[at] && key_of(row) == key {
+                out.push(row.clone());
+                placed[at] = true;
+                break;
+            }
         }
     }
-    for action in actions {
-        if !out.iter().any(|a: &CustomAction| a.id == action.id) {
-            out.push(action.clone());
+    for (at, row) in rows.iter().enumerate() {
+        if !placed[at] {
+            out.push(row.clone());
         }
     }
     out

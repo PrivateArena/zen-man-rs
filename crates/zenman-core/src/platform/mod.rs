@@ -507,6 +507,26 @@ pub trait Env: Send + Sync {
         })
     }
 
+    /// Where `name` would run *from* — the same PATH scan [`Env::has_program`] does, answering the
+    /// other question: not "would this run?" but "which file is *this*?"
+    ///
+    /// `name` is a **bare program name**: a value containing a path separator is a path the caller
+    /// already has, not a PATH lookup, and the answer is `Ok(None)` — the rule that lets
+    /// [`crate::session::Session::resolve_program`] keep the two cases apart instead of guessing
+    /// which one a stored string was (`docs/quick-launch-plan.md` §11).
+    ///
+    /// Default body `Ok(None)` — and, unlike [`Env::has_program`]'s [`CoreError::Unsupported`],
+    /// deliberately *not* a refusal. The distinction is what each caller does with ignorance:
+    /// `has_program`'s callers fall back on a *capability* (the clipboard degrades to "no system
+    /// tool") and must not conclude "absent" from "unknown", whereas a `which` miss and a "this
+    /// platform cannot say" are the same actionable answer for a Quick Launch row — the program is
+    /// not found *here*, so the row toasts and nothing is guessed. A platform that has a PATH scan
+    /// overrides this: unix [`crate::platform::linux`], Windows [`crate::platform::windows`].
+    fn which(&self, name: &str) -> Result<Option<AbsPath>, CoreError> {
+        let _ = name;
+        Ok(None)
+    }
+
     /// Could this process write to `path` *now* — `access(2)`/`W_OK`, not "is the mode bit set" (which a
     /// caller would have to re-derive for ACLs, read-only mounts and the superuser).
     ///

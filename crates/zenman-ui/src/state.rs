@@ -1680,6 +1680,124 @@ impl std::fmt::Display for DrawerSection {
     }
 }
 
+/// One drawer row a grip can carry (`docs/quick-launch-plan.md` §12).
+///
+/// A row is named by **what it is**, never by where it is sitting: a position is a promise the
+/// list cannot keep between the frame that drew the row and the frame that applies the drop (the
+/// row above may have been removed, or dragged away in the same gesture), which is exactly the
+/// defect part 1 of this feature carried in its editor card. Each variant carries the address its
+/// own list uses: a bookmark has no id and must not gain one (`bookmarks` is a Go-parity key of
+/// `config.json`, plan §9), so it is keyed by its stored path; a Quick Launch row and a custom
+/// action are keyed by the ids the engine mints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKey {
+    /// A bookmark row, by its **stored** path — the [`Bookmark::path`] the reorder is addressed by.
+    ///
+    /// [`Bookmark::path`]: zenman_core::store::config::Bookmark::path
+    Bookmark(String),
+    /// A Quick Launch row, by its id.
+    Quick(String),
+    /// A custom action row, by its id.
+    Action(String),
+}
+
+impl RowKey {
+    /// The string that addresses this row **inside its own list**: the id, or a bookmark's path.
+    ///
+    /// The lists are keyed differently (`reorder_bookmarks` takes paths, `reorder_quick_launch`
+    /// and `action_reorder` take ids), and every one of them takes it as a `&[String]` — this is
+    /// the one place the two spellings meet, so a caller cannot mix a Quick id into a bookmark
+    /// order and let the engine's "forgotten rows go last" fold quietly hide the mistake.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        match self {
+            Self::Bookmark(path) | Self::Quick(path) | Self::Action(path) => path,
+        }
+    }
+
+    /// `true` when both keys name rows of the **same** list — the list a grip reorder stays inside.
+    ///
+    /// The other-list case is plan §13's cross-list conversion, which the drawer's own hit-test
+    /// answers with [`DropSlot::Into`] rather than with a gap: a pointer over a foreign row is never
+    /// a gap *here*, and reordering inside a section the user was not pointing at is worse than a
+    /// cancel.
+    #[must_use]
+    pub fn same_list(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    /// The left drawer's section this row's list is drawn in — `None` for a custom action, whose
+    /// list lives in the **right** drawer and has no section to be dropped into.
+    ///
+    /// Two questions are answered by this one mapping, and they are the two halves of plan §13:
+    /// which section a row may leave (a row with no section never converts), and which section a
+    /// drop may *not* convert it into (the one it already sits in is a reorder, never a move).
+    #[must_use]
+    pub fn section(&self) -> Option<DrawerSection> {
+        match self {
+            Self::Bookmark(_) => Some(DrawerSection::Bookmarks),
+            Self::Quick(_) => Some(DrawerSection::QuickLaunch),
+            Self::Action(_) => None,
+        }
+    }
+
+    /// What the list this row belongs to is called in a sentence — the words a refusal of a write
+    /// to it uses, which are the words the rest of the shell uses for the same three lists.
+    #[must_use]
+    pub fn list_noun(&self) -> &'static str {
+        match self {
+            Self::Bookmark(_) => "bookmarks",
+            Self::Quick(_) => "quick launch",
+            Self::Action(_) => "custom actions",
+        }
+    }
+}
+
+/// The gap a dragged drawer row was let go over (`docs/quick-launch-plan.md` §12), or the section it
+/// was let go **inside** (§13).
+///
+/// Named by the row the pointer was over and the half of it, never by an index: the drawer rebuilds
+/// its layout every frame and the command is applied after that, so a position would already be
+/// somebody else's (the same rule [`DropTarget`] follows for the tab strip).
+///
+/// [`DropTarget`]: crate::state::DropTarget
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropSlot {
+    /// Above that row: the moved row takes its place and it slides down.
+    Before(RowKey),
+    /// Below that row.
+    After(RowKey),
+    /// Past the last row of the list, within the reach that claim has: 1.5 row-heights
+    /// (`DROP_END_REACH`), cut short at the line where the other user list's rows begin
+    /// (`RowSlots::end_reach` — with the drawer's tokens that is 43 px under a list followed by an
+    /// open BOOKMARKS section, 60 px under one with nothing below it). The moved row goes to the
+    /// end of its list. It is not the *only* way to reach the end — [`DropSlot::After`] of the last
+    /// row lands the row in the same place — it is the only way a pointer that never crossed a row's
+    /// rect can say it.
+    End,
+    /// The pointer came up inside **the other** user list's section, so the row leaves one list and
+    /// joins that one (plan §13). Two things are true of every slot of this kind, and the frame
+    /// that produces it is the only place they are decided: the section is one of the left drawer's
+    /// two user lists — PLACES and MOUNTED DRIVES are fixed lists that accept nothing — and it is
+    /// not the section the dragged row already sits in, because a drop on one's own list is a
+    /// reorder and never a conversion. A custom action is never carried into one: the right drawer
+    /// draws no target and the shell refuses the command it cannot draw.
+    Into(DrawerSection),
+}
+
+impl DropSlot {
+    /// The row this slot names — the neighbour the moved row lands beside — `None` for
+    /// [`DropSlot::End`] and for [`DropSlot::Into`], neither of which names a row: the first has
+    /// nothing to be beside, the second names a list rather than a place in one.
+    #[must_use]
+    pub fn row(&self) -> Option<&RowKey> {
+        match self {
+            Self::Before(row) | Self::After(row) => Some(row),
+            Self::End | Self::Into(_) => None,
+        }
+    }
+}
+
 /// Which of the left drawer's sections are folded away.
 ///
 /// **Shell view state, not engine state**: the fold answers "how much of this panel does the user

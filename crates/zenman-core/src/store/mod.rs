@@ -1,6 +1,8 @@
 //! Persistent state (plan §5.4): the settings file and the one-time import of the Go app's data.
 //!
-//! `store/{config,legacy}` are step 4; `store/sql` (the shared index database) is step 5.
+//! `store/{config,legacy}` are step 4; `store/sql` (the shared index database) is step 5;
+//! `store/ids.rs` is the one identity rule every stored row shares (plan
+//! `docs/quick-launch-plan.md` §9).
 //!
 //! # The filesystem seam, and why it is here
 //!
@@ -13,5 +15,6 @@
 //! [`crate::platform::system`] for the same rule stated for `SystemInfo`), and spawns nothing.
 
 pub mod config;
+pub mod ids;
 pub mod legacy;
 pub mod sql;
