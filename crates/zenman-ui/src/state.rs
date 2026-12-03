@@ -504,6 +504,14 @@ pub struct Pane {
     pub address_buffer: String,
     /// The tab strip's overflow list is open.
     pub tabs_overflow_open: bool,
+    /// How far the pane's tab strip is scrolled, in points of its own content
+    /// ([`crate::panels::tab_bar::StripLayout::range`]). The wheel over the strip is what moves it, and
+    /// the strip is what clamps it, so a closed tab can leave it pointing past the end for one frame
+    /// only. Not saved: a scroll is not a session.
+    pub tabs_scroll: f32,
+    /// The tab the strip last laid out with a *reveal*. A different one is a reason to scroll: a
+    /// select, a new tab, a switcher commit, a close that moved the shown tab next door.
+    pub tabs_reveal: Option<TabId>,
 }
 
 impl Tab {

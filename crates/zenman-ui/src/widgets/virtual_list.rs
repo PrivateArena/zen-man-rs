@@ -290,7 +290,9 @@ fn immediate_wheel(ui: &Ui, area: Rect) {
 /// The mirror of `WheelState::on_wheel_event`: only `Move` carries a scroll, the zoom chord belongs
 /// to zooming, and the horizontal chord lands on an axis a vertical-only list does not scroll.
 /// `page` is what one page unit is worth (egui uses the screen height).
-fn wheel_step(events: &[Event], options: &InputOptions, page: f32) -> f32 {
+/// Also what the tab strip scrolls with ([`crate::panels::tab_bar`]), so that one click of the wheel
+/// means the same distance wherever the pointer happens to be.
+pub(crate) fn wheel_step(events: &[Event], options: &InputOptions, page: f32) -> f32 {
     let mut step = 0.0;
     for event in events {
         let Event::MouseWheel {

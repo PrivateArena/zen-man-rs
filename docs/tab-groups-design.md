@@ -122,6 +122,17 @@ ever carries an item index.
 `StripLayout`'s rects are exposed as **output** on `TabBarModel`: the hover flyout (§7) and the drop
 hit-test (§8) read them instead of each running its own pass. Overflow lists tabs, never chips.
 
+**Below the floor the strip scrolls instead of dropping a tab.** The sum of the floors — every tab at
+`tab_min_width`, the chips, a gap per item, the buttons — decides it: while that fits the strip, `fit`
+squeezes as above and the row stands still; when it does not, every tab keeps `tab_min_width` and the
+row moves
+through a viewport (`StripLayout::view`) under the wheel, the overflow popup listing what the
+viewport cannot show. The pane owns the offset (`Pane::tabs_scroll`) and asks for a reveal whenever
+the shown tab is a different one, so a select or a <kbd>Ctrl+Tab</kbd> commit lands in view — and
+nothing else moves the row behind the user's wheel. Painting, hit-testing and `ui.put` are clipped to
+the viewport, because a title allocated outside the pane *widens* it (`Ui::put` grows the soft
+`max_rect`) and the pane lays its tab row, its navigation bar and its listing out in that one `Ui`.
+
 Chip = rounded rect in `tokens.group_color(color)`, a chevron painted from token-sized points (not a `▸`
 glyph — the bundled fonts do not guarantee one), and the name painted with `ui.put` + `Label`
 (`selectable(false)`) so kittest finds it by label exactly as it finds a tab title today. Every size is a

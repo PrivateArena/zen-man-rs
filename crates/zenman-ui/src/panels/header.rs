@@ -768,6 +768,9 @@ impl ZenApp {
             let wanted = order.get(shown).copied();
             if let Some(pane) = self.model.panes.get_mut(slot) {
                 pane.tabs = tabs;
+                // A workspace is a new set of tabs, so its strip starts at the head of them and the
+                // reveal below finds the shown one wherever it ended up.
+                pane.tabs_scroll = 0.0;
                 pane.groups = groups;
                 pane.mru.clear();
                 // The MRU ring (`Ctrl+Tab`, `docs/tab-switcher-design.md` §3) is part of the pane's

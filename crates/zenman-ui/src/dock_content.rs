@@ -335,8 +335,12 @@ impl PaneDock<'_> {
         );
         self.header.extend(asked);
         let id = file_pane::pane_id(slot).with("strip");
-        let (commands, overflow_open) = match self.model.panes.get(&slot) {
+        let (commands, tail) = match self.model.panes.get(&slot) {
             Some(pane) => {
+                // A different tab on screen than the one the strip last revealed is the only reason
+                // the row scrolls by itself: a select, a new tab, a close, a switcher commit.
+                let shown = pane.tabs.get(pane.active).map(|tab| tab.id);
+                let reveal = shown != pane.tabs_reveal;
                 let mut model = TabBarModel {
                     tabs: &pane.tabs,
                     active: pane.active,
@@ -353,6 +357,8 @@ impl PaneDock<'_> {
                         .tab_drag
                         .filter(|drag| drag.slot == slot)
                         .map(|drag| drag.id),
+                    scroll: pane.tabs_scroll,
+                    reveal,
                 };
                 let mut out = Vec::new();
                 let strip = Rect::from_min_max(
@@ -365,14 +371,17 @@ impl PaneDock<'_> {
                 if let Some((gid, rect)) = model.hovered {
                     self.tab_hovers.push((slot, gid, rect));
                 }
-                (out, model.overflow_open)
+                (out, (model.overflow_open, model.scroll, shown))
             }
             // A slot the model does not have draws no tabs — but the row is still its height, or the
             // listing below would be painted over the chrome that is there.
-            None => (Vec::new(), false),
+            None => (Vec::new(), (false, 0.0, None)),
         };
         if let Some(pane) = self.model.panes.get_mut(&slot) {
+            let (overflow_open, scroll, shown) = tail;
             pane.tabs_overflow_open = overflow_open;
+            pane.tabs_scroll = scroll;
+            pane.tabs_reveal = shown;
         }
         for command in commands {
             match command {

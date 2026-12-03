@@ -3,9 +3,28 @@
 //!
 //! Widths come from [`craft_ui::tabs::fit`], which is the framework's answer to Go's `scrollWidth`
 //! arithmetic (`tabs.js` measured the strip in DOM units and could push the `+` button outside the
-//! pane). The plan's Done-when — "40 tabs: `fit` puts the overflow list and the `+` button in the
-//! strip at all widths, `+` stays inside the pane bounds" — is
-//! [`tests::forty_tabs_never_lose_the_new_tab_button`].
+//! pane). `fit` is given the room the walk will actually leave it — the strip minus the buttons
+//! **minus one [`Tokens::tab_gap`] per item**, which is what `fit` itself cannot know and what a
+//! strip of many tabs otherwise runs over. The geometry guards are `tests/tab_scroll.rs`.
+//!
+//! # When even the floor does not fit, the strip *scrolls*
+//!
+//! `fit` shrinks tabs down to [`Tokens::tab_min_width`] and stops there; below that Go had nowhere
+//! to put a tab and dropped it into its own overflow list. The strip keeps every item laid out at
+//! that floor instead and scrolls them: the wheel over the bar ([`wheel_over_strip`]) walks
+//! [`TabBarModel::scroll`] through the row, and a tab the offset has left outside
+//! [`StripLayout::view`] is what the overflow popup lists. Two rules keep the row honest:
+//!
+//! * **nothing is painted, allocated or clicked outside the viewport.** A tab drawn past its edge is
+//!   clipped ([`egui::Ui::set_clip_rect`]) and its hit rect is the visible part. This is not
+//!   cosmetics: [`egui::Ui::put`] *widens* the enclosing `Ui`'s `max_rect` to cover what it was
+//!   given, and the pane draws its tab row, its navigation bar and its listing into that one `Ui`.
+//!   A title allocated outside the pane therefore made every row below it wider than the pane — the
+//!   shift of the whole file view that a long strip used to cause.
+//! * **the shown tab is always reachable.** The pane remembers where the strip was scrolled to
+//!   ([`crate::state::Pane::tabs_scroll`]) and asks for a reveal whenever the tab on screen is a
+//!   different one, which is what makes <kbd>Ctrl+Tab</kbd> and the overflow popup land on a tab the
+//!   user can see.
 //!
 //! # The strip is a list of *items*, not of tabs
 //!
@@ -13,9 +32,9 @@
 //! [`StripItem::Tab`] and [`StripItem::Group`] ([`items`]). Two rules fall out of that, and both are why
 //! [`layout`] is a function of its own, tested apart from the painting:
 //!
-//! * **a chip is never evicted.** `fit` keeps only the *selected* item when space runs out, so a mixed
-//!   list of chips and tabs would push a chip into the overflow popup, where it is worthless. Chips are
-//!   sized first; the tabs then `fit` into what is left, into which the chip's own minimum never intrudes.
+//! * **a chip is never in the overflow list.** That list is a jump-to-tab control, and a chip is not a
+//!   tab. Chips are sized first; the tabs then `fit` into what is left, into which the chip's own
+//!   minimum never intrudes.
 //! * **a fold still shows the tab on screen.** Closing a group must not hide what the pane is listing
 //!   ([`crate::state::Pane`] invariant 4), so the shown tab of a folded run paints beside its chip.
 //!
@@ -28,7 +47,6 @@
 
 use std::collections::BTreeSet;
 
-use craft_ui::tabs::TabFit;
 use egui::{Id, Rect, RichText, Ui, pos2, vec2};
 
 use zenman_core::store::config::GroupColor;
@@ -135,19 +153,42 @@ pub fn items(tabs: &[Tab], groups: &[TabGroup], active: usize) -> Vec<StripItem>
     out
 }
 
-/// One frame's strip geometry: the rect of every item, and the tabs that did not fit.
+/// One frame's strip geometry: the rect of every item, the viewport the items are scrolled through,
+/// and where in that scroll the frame stands.
 ///
 /// Exposed as **output** of [`show`] so the hover flyout and the drag hit-test read the same rects the
 /// pixels came from instead of each deriving its own (design §5).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StripLayout {
-    /// Every item the strip paints, left to right, with the rect it occupies.
+    /// Every item the strip holds, left to right, with the rect it occupies — **including** the ones
+    /// the viewport cannot show, whose rects lie outside [`Self::view`].
     pub rects: Vec<(StripItem, Rect)>,
-    /// The tabs the overflow popup holds, as indices into [`TabBarModel::tabs`].
+    /// The tabs the viewport cannot show at this offset, as indices into [`TabBarModel::tabs`] — the
+    /// overflow popup's rows, and the only reason the button is painted.
     pub overflow: Vec<usize>,
-    /// Width the overflow button actually took — what the strip leaves the tabs, which `fit` may shrink
-    /// below [`Tokens::tab_overflow_width`] in a narrow row. The `+` and the button are placed from this.
+    /// Width the overflow button reserves: [`Tokens::tab_overflow_width`] when the strip has anything
+    /// to scroll to and nothing at all when it has not. The `+` and the button are placed from it.
     pub overflow_width: f32,
+    /// The rect the tabs are visible and clickable in: the strip, minus the `+`, minus this button.
+    pub view: Rect,
+    /// The offset the items are drawn at, in `[0, range]`.
+    pub offset: f32,
+    /// How much further the strip can be scrolled from where it stands.
+    pub range: f32,
+}
+
+impl Default for StripLayout {
+    fn default() -> Self {
+        Self {
+            rects: Vec::new(),
+            overflow: Vec::new(),
+            overflow_width: 0.0,
+            // Nothing is a viewport until `layout` says where one is.
+            view: Rect::NOTHING,
+            offset: 0.0,
+            range: 0.0,
+        }
+    }
 }
 
 impl StripLayout {
@@ -216,6 +257,13 @@ pub struct TabBarModel<'a> {
     /// The tab a drag is carrying, when the shell has one in flight. The strip does not own the drag —
     /// `ZenApp::tab_drag` does, because two strips can be on screen and only one pane's tabs move.
     pub dragging: Option<TabId>,
+    /// In **and** out: how far the strip is scrolled. [`layout`] clamps it to what the row holds and
+    /// [`show`] moves it with the wheel, so the pane gets back the offset that was really drawn.
+    pub scroll: f32,
+    /// In: bring the shown tab into view *from* [`Self::scroll`] and stay there — the answer to a
+    /// selection, a new tab, a commit of the switcher. Nothing else moves the offset behind the
+    /// user's back, which is why the wheel and a click on a visible tab agree.
+    pub reveal: bool,
 }
 
 impl TabBarModel<'_> {
@@ -241,11 +289,18 @@ impl TabBarModel<'_> {
 /// The strip's geometry pass, with no painting in it (design §5).
 ///
 /// Chips are measured and clamped first — a group's name may cost the strip a tab, never the strip —
-/// and the tabs then go through [`craft_ui::tabs::fit`], whose single `minimum_width` therefore only ever
-/// shrinks tabs and whose eviction can never reach a chip.
+/// and the tabs then go through [`craft_ui::tabs::fit`], whose single `minimum_width` therefore only
+/// ever shrinks tabs. What `fit` is *given* is the room the walk will really leave it: the strip,
+/// minus the buttons, minus the chips, minus one gap for every item — which `fit` cannot know on
+/// its own and which a strip of many tabs otherwise runs over.
+///
+/// Below the floor the strip stops squeezing and starts scrolling: every tab keeps
+/// [`Tokens::tab_min_width`] and the row moves through [`StripLayout::view`] as
+/// [`TabBarModel::scroll`] does. Nothing is dropped on the way.
 #[must_use]
 pub fn layout(ui: &Ui, m: &TabBarModel<'_>, tokens: &Tokens, strip: Rect) -> StripLayout {
     let items = items(m.tabs, m.groups, m.active);
+    let gap = tokens.tab_gap;
     let measure = |text: &str, cap: f32| {
         let galley = ui
             .painter()
@@ -263,23 +318,23 @@ pub fn layout(ui: &Ui, m: &TabBarModel<'_>, tokens: &Tokens, strip: Rect) -> Str
                 + measure(group.label(), tokens.group_label_max_width)
         })
         .collect();
-    let button_room = tokens.tab_new_button + tokens.tab_gap;
-    let room = (strip.width() - button_room).max(0.0);
-    // The strip keeps `tab_strip_min_width`'s floor: the `+`, the overflow button and one narrow tab.
-    let floor = tokens.tab_overflow_width + tokens.tab_min_width;
-    let budget = (room - chips.len() as f32 * tokens.tab_gap - floor).max(0.0);
-    let mut total: f32 = chips.iter().sum();
-    if total > budget && total > 0.0 {
+    // The `+` is the tail the strip always keeps; the overflow button joins it once the row scrolls.
+    let buttons = tokens.tab_new_button + gap;
+    // However the row is arranged it keeps one tab's worth of floor: the buttons and `tab_min_width`.
+    let floor = tokens.tab_min_width + buttons;
+    let budget = (strip.width() - chips.len() as f32 * gap - floor).max(0.0);
+    let mut chip_room: f32 = chips.iter().sum();
+    if chip_room > budget && chip_room > 0.0 {
         // Every chip loses the same fraction of its label, never below its chevron: the chip is the
         // group's only handle, so it shrinks instead of vanishing.
-        let scale = budget / total;
+        let scale = budget / chip_room;
         let least = tokens.group_chevron + tokens.group_chip_padding * 2.0;
         for width in &mut chips {
             *width = (*width * scale).max(least);
         }
-        total = chips.iter().sum();
+        chip_room = chips.iter().sum();
     }
-    // 2. the tabs, fitted into what the chips left.
+    // 2. the tabs, at their titles' widths.
     let tab_ix: Vec<usize> = items
         .iter()
         .filter_map(StripItem::tab)
@@ -292,55 +347,121 @@ pub fn layout(ui: &Ui, m: &TabBarModel<'_>, tokens: &Tokens, strip: Rect) -> Str
                 .min(tokens.tab_max_width)
         })
         .collect();
-    let shown_tab = tab_ix
+    let gaps = gap * items.len() as f32;
+    // 3. the narrowest the whole row can be — which is the question of whether the strip still has
+    // room for a tab, or has run out of them and needs a scroll.
+    let least: f32 = natural
         .iter()
-        .position(|ix| *ix == m.active)
-        .unwrap_or(usize::MAX);
-    let TabFit {
-        shown,
-        overflow,
-        overflow_width,
-    } = craft_ui::tabs::fit(
-        &natural,
-        shown_tab,
-        (room - total).max(0.0),
-        tokens.tab_min_width,
-        tokens.tab_overflow_width,
-    );
-    // 3. one walk, left to right, giving every surviving item its rect.
+        .map(|width| width.min(tokens.tab_min_width))
+        .sum::<f32>()
+        + chip_room
+        + gaps
+        + buttons;
+    let scroll = least > strip.width();
+    let overflow_width = if scroll {
+        tokens.tab_overflow_width
+    } else {
+        0.0
+    };
+    let tail = buttons + if scroll { overflow_width + gap } else { 0.0 };
+    let view_width = (strip.width() - tail).max(0.0);
+    let tab_room = (strip.width() - buttons - chip_room - gaps).max(0.0);
+    let tab_w: Vec<f32> = if scroll {
+        // Below the floor every tab takes the floor, and the wheel brings the rest back.
+        natural
+            .iter()
+            .map(|width| width.min(tokens.tab_min_width))
+            .collect()
+    } else {
+        // The tabs share what the chips and the gaps left. `fit` cannot evict on this branch: the room
+        // it is handed is at least the sum of the floors `least` was added up from.
+        let shown = tab_ix
+            .iter()
+            .position(|ix| *ix == m.active)
+            .unwrap_or(usize::MAX);
+        let mut widths = vec![0.0; tab_ix.len()];
+        let fitted = craft_ui::tabs::fit(&natural, shown, tab_room, tokens.tab_min_width, 0.0);
+        for (pos, width) in fitted.shown {
+            if let Some(slot) = widths.get_mut(pos) {
+                *slot = width;
+            }
+        }
+        widths
+    };
+    // 4. the row in its own space: one gap in front of every item, so the last item's right edge
+    // lands on `content` with the offset at nil.
+    let mut chips = chips.into_iter();
+    let mut tab_w = tab_w.into_iter();
+    let laid: Vec<(StripItem, f32)> = items
+        .into_iter()
+        .map(|item| {
+            let width = match item {
+                StripItem::Group(..) => chips.next().unwrap_or(0.0),
+                StripItem::Tab(..) => tab_w.next().unwrap_or(0.0),
+            };
+            (item, width)
+        })
+        .collect();
+    let content: f32 = laid.iter().map(|(_, width)| width + gap).sum();
+    let range = (content - view_width).max(0.0);
+    let offset = m.scroll.clamp(0.0, range);
+    // The shown tab is the one the user is working in, so a reveal request — a select, a new tab, a
+    // switcher commit — brings it back inside the viewport and no further than that.
+    let offset = if m.reveal {
+        reveal(&laid, gap, view_width, offset, m.active).clamp(0.0, range)
+    } else {
+        offset
+    };
+    // 5. one walk, left to right, giving every item its rect.
     let bottom = strip.max.y - tokens.tab_vertical_inset;
     let height = strip.height() - 2.0 * tokens.tab_vertical_inset;
+    let view = Rect::from_min_max(
+        pos2(strip.min.x, strip.min.y),
+        pos2(strip.min.x + view_width, strip.max.y),
+    );
     let mut out = StripLayout {
         overflow_width,
+        view,
+        offset,
+        range,
         ..Default::default()
     };
-    let mut x = strip.min.x + tokens.tab_gap;
-    let mut chips = chips.into_iter();
-    for item in items {
-        let width = match item {
-            StripItem::Group(..) => chips.next().unwrap_or(0.0),
-            StripItem::Tab(ix) => {
-                let Some(pos) = tab_ix.iter().position(|have| *have == ix) else {
-                    continue;
-                };
-                match shown.iter().find(|(have, _)| *have == pos) {
-                    // Evicted: the tab lives in the overflow popup now, and its group's chip stayed here.
-                    None => continue,
-                    Some((_, width)) => *width,
-                }
-            }
-        };
-        out.rects.push((
-            item,
-            Rect::from_min_size(pos2(x, bottom - height), vec2(width, height)),
-        ));
-        x += width + tokens.tab_gap;
+    let mut left = gap - offset;
+    for (item, width) in laid {
+        let rect = Rect::from_min_size(
+            pos2(strip.min.x + left, bottom - height),
+            vec2(width, height),
+        );
+        if let StripItem::Tab(ix) = item
+            && (rect.max.x <= view.min.x || rect.min.x >= view.max.x)
+        {
+            // Out of the viewport at this offset: a row of the popup, and the reason the button is there.
+            out.overflow.push(ix);
+        }
+        out.rects.push((item, rect));
+        left += width + gap;
     }
-    out.overflow = overflow
-        .iter()
-        .filter_map(|pos| tab_ix.get(*pos).copied())
-        .collect();
     out
+}
+
+/// The offset that brings the shown tab inside a viewport of `view_width`, moving the row as little
+/// as that tab needs. `laid` is the row in its own space, so an item's `left` is where it starts with
+/// the offset at nil — the same walk [`layout`] paints from.
+fn reveal(laid: &[(StripItem, f32)], gap: f32, view_width: f32, offset: f32, active: usize) -> f32 {
+    let mut left = gap;
+    for (item, width) in laid {
+        if *item == StripItem::Tab(active) {
+            if left + width - offset > view_width {
+                return left + width - view_width;
+            }
+            if left < offset {
+                return left - gap;
+            }
+            return offset;
+        }
+        left += width + gap;
+    }
+    offset
 }
 
 /// Draw the strip into the rect its row's owner reserved for it.
@@ -362,9 +483,29 @@ pub fn show(
             .hline(strip.x_range(), strip.max.y - 1.0, tokens.hairline());
     }
     let mut laid = layout(ui, m, tokens, strip);
-    let (overflow, rects) = (laid.overflow.clone(), laid.rects.clone());
+    // The wheel is the strip's while the pointer rests on it — and only while the strip has somewhere
+    // to go, so a bar that still fits leaves the listing underneath it alone.
+    let step = wheel_over_strip(ui, strip);
+    if step != 0.0 && laid.range > 0.0 {
+        m.scroll = (laid.offset + step).clamp(0.0, laid.range);
+        // The user, not the shell, now decides what the viewport shows.
+        m.reveal = false;
+        laid = layout(ui, m, tokens, strip);
+        // Taken: nothing under the strip scrolls as well.
+        ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    }
+    m.scroll = laid.offset;
+    let rects = laid.rects.clone();
+    // The geometry is published *before* the paint pass because the painters need the viewport from
+    // it: a title allocated outside the pane would widen the pane's own `Ui` (`Ui::put` grows the
+    // soft `max_rect`) and every row the pane draws after this one would be laid out for a wider pane
+    // than there is — the shift of the whole file view that a long strip used to cause.
+    m.layout = laid.clone();
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.intersect(laid.view));
     for (item, rect) in &rects {
-        if !ui.is_rect_visible(*rect) {
+        if rect.intersect(laid.view).is_negative() {
+            // Out of the viewport at this offset: the popup lists it, the wheel brings it back.
             continue;
         }
         match *item {
@@ -372,11 +513,12 @@ pub fn show(
             StripItem::Tab(ix) => paint_tab(ui, id, *rect, ix, m, tokens, out),
         }
     }
+    ui.set_clip_rect(clip);
     // The overflow list, then the `+` button — both *after* the tabs, inside the strip's own rect.
     let bottom = strip.max.y - tokens.tab_vertical_inset;
     let height = strip.height() - 2.0 * tokens.tab_vertical_inset;
     let mut right_max = strip.max.x - tokens.tab_gap;
-    if !overflow.is_empty() {
+    if !laid.overflow.is_empty() {
         right_max -= laid.overflow_width;
         let button = Rect::from_min_size(
             pos2(right_max, bottom - height),
@@ -384,7 +526,7 @@ pub fn show(
         );
         let response = ui
             .interact(button, id.with("tab-overflow"), egui::Sense::click())
-            .on_hover_text(format!("{} more tabs", overflow.len()));
+            .on_hover_text(format!("{} more tabs", laid.overflow.len()));
         if ui.is_rect_visible(button) {
             ui.painter().text(
                 button.center(),
@@ -402,7 +544,7 @@ pub fn show(
             out.push(TabCommand::ToggleOverflow);
         }
         if m.overflow_open {
-            let hidden = overflow.clone();
+            let hidden = laid.overflow.clone();
             let response =
                 ui.interact(button, id.with("tab-overflow-anchor"), egui::Sense::hover());
             egui::Popup::from_response(&response).show(|ui| {
@@ -442,8 +584,24 @@ pub fn show(
     if response.clicked() {
         out.push(TabCommand::NewTab);
     }
-    show_drag(ui, strip, &mut laid, m, tokens, out);
+    show_drag(ui, laid.view, &laid, m, tokens, out);
     m.layout = laid;
+}
+
+/// The strip's own wheel step for this frame, or nothing at all.
+///
+/// The listing's units ([`crate::widgets::virtual_list::wheel_step`], so a notch is a notch here as
+/// there) turned sideways: rolling down moves toward the tail, the way it moves a listing down. A
+/// disabled pane and a pointer under another layer leave it alone, exactly as [`crate::widgets`]'
+/// scroller does.
+fn wheel_over_strip(ui: &Ui, strip: Rect) -> f32 {
+    if !ui.is_enabled() || !ui.rect_contains_pointer(strip) {
+        return 0.0;
+    }
+    let options = ui.ctx().options(|o| o.input_options);
+    let page = ui.ctx().viewport_rect().height();
+    let down = ui.input(|i| crate::widgets::virtual_list::wheel_step(&i.events, &options, page));
+    -down
 }
 
 /// The tab drag: the bar that says where the tab will land, and the release that decides.
@@ -455,7 +613,7 @@ pub fn show(
 fn show_drag(
     ui: &mut Ui,
     strip: Rect,
-    laid: &mut StripLayout,
+    laid: &StripLayout,
     m: &mut TabBarModel<'_>,
     tokens: &Tokens,
     out: &mut Vec<TabCommand>,
@@ -487,7 +645,10 @@ fn paint_tab(
     let id = id.with(("tab", tab.id));
     let selected = ix == m.active;
     let multi = m.selected.contains(&tab.id) && !selected;
-    let response = ui.interact(tab_rect, id, egui::Sense::click_and_drag());
+    // Only the part of the tab inside the viewport answers a press: a tab the scroll has hidden must
+    // not take the click its neighbour, the workspace control or the `+` is waiting for.
+    let hit = tab_rect.intersect(m.layout.view);
+    let response = ui.interact(hit, id, egui::Sense::click_and_drag());
     let fill = if selected {
         tokens.bg_card
     } else if multi || response.hovered() {
@@ -542,41 +703,51 @@ fn paint_tab(
             tokens.font_size * 2.0,
         ),
     );
-    ui.put(
-        label,
-        egui::Label::new(
-            egui::RichText::new(&tab.title)
-                .color(if selected {
-                    tokens.text_active
-                } else {
-                    tokens.text_muted
-                })
-                .size(tokens.font_size),
+    // Allocated inside the viewport only: see `show` — a `Ui::put` outside it widens the pane.
+    let label = label.intersect(hit);
+    if !label.is_negative() {
+        ui.put(
+            label,
+            egui::Label::new(
+                egui::RichText::new(&tab.title)
+                    .color(if selected {
+                        tokens.text_active
+                    } else {
+                        tokens.text_muted
+                    })
+                    .size(tokens.font_size),
+            )
+            .truncate()
+            // Chrome text, never content text. A *selectable* label takes `Sense::click_and_drag()`,
+            // it is allocated after the tab's own rect (so it is the front-most hit), and it paints
+            // the selection highlight over the title — which is what left only the tab's four edges
+            // clickable: the title swallowed the click the tab was waiting for.
+            .selectable(false),
+        );
+    }
+    let close_hit = close.intersect(hit);
+    let close_response = if close_hit.is_negative() {
+        None
+    } else {
+        Some(
+            ui.interact(close_hit, id.with("close"), egui::Sense::click())
+                .on_hover_text("Close tab"),
         )
-        .truncate()
-        // Chrome text, never content text. A *selectable* label takes `Sense::click_and_drag()`,
-        // it is allocated after the tab's own rect (so it is the front-most hit), and it paints
-        // the selection highlight over the title — which is what left only the tab's four edges
-        // clickable: the title swallowed the click the tab was waiting for.
-        .selectable(false),
-    );
-    let close_response = ui
-        .interact(close, id.with("close"), egui::Sense::click())
-        .on_hover_text("Close tab");
+    };
     if ui.is_rect_visible(close) {
         ui.painter().text(
             close.center(),
             egui::Align2::CENTER_CENTER,
             "×",
             tokens.font(),
-            if close_response.hovered() {
+            if close_response.as_ref().is_some_and(egui::Response::hovered) {
                 tokens.danger
             } else {
                 tokens.text_muted
             },
         );
     }
-    if close_response.clicked() {
+    if close_response.is_some_and(|r| r.clicked()) {
         out.push(TabCommand::Close(tab.id));
     } else if response.drag_started() {
         // The strip does not carry a drag, it starts one: the shell owns the state, because the dock has
@@ -633,8 +804,13 @@ fn paint_chip(
         group.label().to_string(),
         group.collapsed,
     );
-    // Click only: a chip is a handle, and dragging one is out of scope (design §10).
-    let response = ui.interact(rect, id.with(("group", gid)), egui::Sense::click());
+    // Click only — a chip is a handle, and dragging one is out of scope (design §10) — and only
+    // where the chip is actually on screen, which is `paint_tab`'s rule too.
+    let hit = rect.intersect(m.layout.view);
+    if hit.is_negative() {
+        return;
+    }
+    let response = ui.interact(hit, id.with(("group", gid)), egui::Sense::click());
     if response.hovered() {
         m.hovered = Some((gid, rect));
     }
@@ -676,13 +852,17 @@ fn paint_chip(
         ),
     );
     // A painted `Label`, exactly like a tab's title: it is how kittest — and a screen reader — finds
-    // the chip at all in a hand-drawn strip.
-    ui.put(
-        text,
-        egui::Label::new(RichText::new(label).color(ink).size(tokens.font_size))
-            .truncate()
-            .selectable(false),
-    );
+    // the chip at all in a hand-drawn strip. And like a tab's title it is allocated inside the
+    // viewport, because a `Ui::put` outside it would widen the pane every later row is measured in.
+    let text = text.intersect(hit);
+    if !text.is_negative() {
+        ui.put(
+            text,
+            egui::Label::new(RichText::new(label).color(ink).size(tokens.font_size))
+                .truncate()
+                .selectable(false),
+        );
+    }
     if response.secondary_clicked() {
         out.push(TabCommand::GroupContext {
             id: gid,
