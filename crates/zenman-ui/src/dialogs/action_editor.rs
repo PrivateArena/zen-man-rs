@@ -188,7 +188,7 @@ struct Focus {
     caret: Option<(usize, usize)>,
     /// A caret position to install in the command field, next frame (after a chip insert).
     restore: Option<usize>,
-    /// The token the pointer is on, for the sentence under the chips.
+    /// The token the pointer was on last frame, for that chip's `.selected` paint.
     hover: Option<&'static str>,
 }
 
@@ -1045,24 +1045,10 @@ fn command(ui: &mut Ui, tokens: &Tokens, editor: &mut ActionEditor, width: f32) 
         // replaces: an insert lands where the user was typing, not at the end of the line.
         editor.insert_token(token);
     }
-    let help = match token_docs().iter().find(|doc| Some(doc.token) == hover) {
-        Some(doc) => {
-            let value = token_expansion(doc.token, &editor.context)
-                .unwrap_or_else(|| "(nothing right now)".to_string());
-            format!("{} — {}   →   {}", doc.token, doc.help, value)
-        }
-        None => "Click a token to put it at the caret · hover one to see what it becomes here"
-            .to_string(),
-    };
-    ui.label(
-        RichText::new(help)
-            .color(if hover.is_some() {
-                tokens.text_main
-            } else {
-                tokens.text_muted
-            })
-            .size(tokens.font_size - 1.0),
-    );
+    // Nothing is drawn under the chips to explain a hover: a sentence that swaps its words with the
+    // pointer changed the card's height, which moved the chip the pointer was on, which asked for the
+    // sentence again — a loop the tooltip alone does not start. The chip's `on_hover_text` above is
+    // the one answer, and it says the same three things: name, meaning, current expansion.
 }
 
 /// The two live panels: what runs, and where the item appears. Placed as two reserved cells, because a
