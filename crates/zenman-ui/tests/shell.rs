@@ -458,3 +458,95 @@ fn a_tab_title_shows_in_the_pane() {
     // The pane header and the strip both name the tab; the placeholder is a real label.
     harness.get_by_label("downloads");
 }
+
+/// The rects of the strip's tabs, left to right. The word a tab shows is also the shown tab's
+/// breadcrumb chip, so the label alone is not enough: the strip is the top-most thing in the window
+/// that carries the word, and the two nodes up there are the two tabs.
+fn strip_rects(harness: &Harness<'static, ZenApp>, word: &str) -> Vec<egui::Rect> {
+    let rects: Vec<egui::Rect> = harness
+        .query_all_by_label(word)
+        .map(|node| node.rect())
+        .collect();
+    let top = rects
+        .iter()
+        .map(|rect| rect.min.y)
+        .fold(f32::INFINITY, f32::min);
+    let mut strip: Vec<egui::Rect> = rects
+        .into_iter()
+        .filter(|rect| (rect.min.y - top).abs() < 1.0)
+        .collect();
+    strip.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    strip
+}
+
+/// Park the pointer on a tab and let egui's `tooltip_delay` pass. One move, then frames: a move every
+/// frame is a pointer that is *still travelling*, which is exactly what the delay waits out
+/// (`Tooltip::should_show_tooltip`). The harness steps a quarter second a frame, so four is plenty.
+fn hold_pointer(harness: &mut Harness<'static, ZenApp>, at: egui::Pos2) {
+    common::move_to(harness, at);
+    for _ in 0..4 {
+        harness.run();
+    }
+}
+
+/// The strip says the basename, so two tabs of one name are two copies of one word — and the hover is
+/// the only thing that says which `bin` is which (`panels/tab_bar.rs`, Go's tab `title` attribute).
+/// The whole store path is the hover text, the pointer gets it per tab, and the tab it is *not* on
+/// keeps quiet.
+#[test]
+fn two_tabs_of_one_name_say_which_path_they_are() {
+    let nested = common::nested_tree("strip-hover");
+    for parent in ["alpha", "beta"] {
+        std::fs::create_dir_all(nested.join(parent).join("bin"))
+            .expect("a directory named `bin` under each parent");
+    }
+    let session = common::session("strip-hover");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    for parent in ["alpha", "beta"] {
+        app.open_tab(
+            PaneSlot::Left,
+            fixture_path(&nested.join(parent).join("bin")),
+        );
+    }
+    let mut harness = shell_harness(app);
+    harness.run();
+    let tabs = harness.state().model.panes[&PaneSlot::Left].tabs.clone();
+    assert_eq!(
+        tabs.iter()
+            .map(|tab| tab.title.as_str())
+            .collect::<Vec<_>>(),
+        ["bin", "bin"],
+        "fixture: two tabs the strip cannot tell apart by title alone"
+    );
+    let paths: Vec<String> = tabs.iter().map(|tab| tab.path.to_string()).collect();
+    assert_ne!(paths[0], paths[1], "fixture: the two paths differ");
+
+    let rects = strip_rects(&harness, "bin");
+    assert_eq!(rects.len(), 2, "fixture: two `bin` tabs on the strip");
+
+    for ix in 0..2 {
+        hold_pointer(&mut harness, rects[ix].center());
+        let here = harness
+            .query_all_by_label(&paths[ix])
+            .map(|node| node.rect())
+            .collect::<Vec<_>>();
+        // The tooltip is a popup *under* the tab, not the tab's own text: the strip is the top-most
+        // thing that carries the word, so anything below its row is the hover and nothing else.
+        assert!(
+            here.iter().any(|rect| rect.min.y > rects[ix].max.y),
+            "hovering the {ix} tab showed no {:?} tooltip ({here:?})",
+            paths[ix]
+        );
+        assert!(
+            harness
+                .query_all_by_label(&paths[1 - ix])
+                .map(|node| node.rect())
+                .all(|rect| rect.min.y <= rects[ix].max.y),
+            "{} is offered while the pointer sits on {} — the strip told the wrong tab which path it \
+             is",
+            paths[1 - ix],
+            paths[ix]
+        );
+    }
+}

@@ -649,6 +649,24 @@ fn paint_tab(
     // not take the click its neighbour, the workspace control or the `+` is waiting for.
     let hit = tab_rect.intersect(m.layout.view);
     let response = ui.interact(hit, id, egui::Sense::click_and_drag());
+    // Go's tab `title` attribute (`tabs.js`): the strip shows the basename, so two tabs of one name are
+    // two copies of one word until you hover one. The store path is what tells them apart.
+    //
+    // `on_hover_ui` and not `on_hover_text` is the same tooltip — the same delay, and the same
+    // `tooltip_grace_time` (`containers/tooltip.rs`) that lets the *next* thing a pointer reaches say its
+    // hover text at once. The difference is the a11y tree: `Response::on_hover_text` also offers its text
+    // as the *name* of the widget, and this node covers the whole tab. Named by the path it would break
+    // `the_breadcrumb_trail_is_chips_labelled_like_the_reference` (no widget may carry a `/`) and move
+    // every `query_all_by_label(title)` helper in the tab suites onto the tab's own rect, whose centre is
+    // the `×`. The title is a separate `Label` node, so it stays readable either way.
+    //
+    // The `×` allocated later wins the hover when the pointer is on it, so `Close tab` is not stolen.
+    response.clone().on_hover_ui(|ui| {
+        // What `Response::on_hover_text` does for width, so a long trail wraps rather than stretching
+        // the popup across the window (egui#5167).
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(tab.path.to_string());
+    });
     let fill = if selected {
         tokens.bg_card
     } else if multi || response.hovered() {
