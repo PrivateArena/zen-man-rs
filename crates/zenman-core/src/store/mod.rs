@@ -17,4 +17,5 @@
 pub mod config;
 pub mod ids;
 pub mod legacy;
+pub mod sizes;
 pub mod sql;

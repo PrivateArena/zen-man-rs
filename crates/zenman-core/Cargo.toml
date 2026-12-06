@@ -49,6 +49,11 @@ open = "5.4.5"
 # makes the FTS5 + trigram tokenizer the Go schema needs available, and what lets `xtask licenses` see a
 # C SQLite we control rather than whatever the distro ships.
 rusqlite = { workspace = true }
+# The size-cache engine (`docs/size-cache-design.md` §3). `store/sizes.rs` is the **only** file in the
+# workspace that names `redb`: everything above it deals in `SizeKey` bytes and `SizeRecord`s, so the
+# engine choice stays behind one seam (§7). It is *not* the index database — `folder_sizes` stays in the
+# SQLite DDL for the Go golden comparison (design D1).
+redb = { workspace = true }
 # Plan §5.5 step 13a: the two default-build archive readers (licence note in the root table).
 zip = { workspace = true }
 sevenz-rust = { workspace = true }

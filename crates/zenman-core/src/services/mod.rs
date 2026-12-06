@@ -24,5 +24,6 @@ pub mod name_match;
 pub mod places;
 pub mod search_index;
 pub mod search_live;
+pub mod sizes;
 pub mod sort;
 pub mod workspaces;

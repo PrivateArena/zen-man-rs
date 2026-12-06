@@ -27,7 +27,9 @@ pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 /// `rustix` is deliberately **not** here: step 16a moved it to `[target.'cfg(unix)'.dependencies]`, so it
 /// is no longer part of the Windows graph at all (and `-p rustix` is ambiguous besides — two majors are
 /// in the lockfile). If it ever reappears as a plain dependency, this rung is what catches that.
-const PLATFORM_DEPS: [&str; 4] = ["trash", "open", "zip", "sevenz-rust"];
+/// `redb` joined with the size cache (`docs/size-cache-design.md` §14): its file locking is the one
+/// part of the design that behaves differently per OS, so its Windows compile is the thing to catch.
+const PLATFORM_DEPS: [&str; 5] = ["trash", "open", "zip", "sevenz-rust", "redb"];
 
 /// The build-script failure that a Linux host cannot get past, and the reason it is not our bug.
 const BUNDLED_SQLITE_BLOCKER: &str = "failed to run custom build command for `libsqlite3-sys";

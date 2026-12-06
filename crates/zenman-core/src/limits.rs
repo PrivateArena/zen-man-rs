@@ -103,6 +103,34 @@ pub const SYNC_EACH_WRITE: bool = true;
 /// directory that appears after the budget is spent is reported, not silently skipped.
 pub const WATCH_MAX_WATCHES: usize = 1_024;
 
+/// Byte cap for the folder-size cache's in-memory mirror (`docs/size-cache-design.md` §7).
+///
+/// The mirror is the layer every read answers from, so its bound is a memory question, not a
+/// correctness one: eviction means \"unknown\", never \"wrong\" (the row stays in the store). 8 MiB
+/// is tens of thousands of entries — more directories than a session browses — and it doubles as
+/// the redb page-cache cap in `store::sizes::SizeOpenOpts`, which is an eviction cap too, not a
+/// reservation (redb's own default is 1 GiB, far more than this cache should own).
+pub const SIZE_CACHE_MIRROR_BYTES: usize = 8 * 1024 * 1024;
+
+/// Wall-clock budget for the allocator-state rebuild every `sizes.redb` open performs
+/// (`docs/size-cache-design.md` §14: without two-phase commit or quick-repair, *every* open scans
+/// the file). Past the budget the repair callback aborts and the service runs memory-only; the
+/// scan is off the UI thread either way, but the worker's startup must stay a blink.
+pub const SIZE_CACHE_REPAIR_BUDGET_MS: u64 = 250;
+
+/// Slots in the mutation ring (`docs/size-cache-design.md` §8.4).
+///
+/// When the ring overflows, `low_water` rises and in-flight walk proofs below it are discarded —
+/// the cache prefers lost work (a re-walk) over a confident wrong number, per §2's correctness
+/// rule. 4 096 in-flight or recently-claimed mutations is far above any batch an interactive
+/// session can have outstanding.
+pub const SIZE_CACHE_PROOF_RING: usize = 4_096;
+
+/// Age after which a cached row answers \"unknown\" (`docs/size-cache-design.md` §2). `None` is
+/// the default and the legacy behaviour: a row is believed until an op invalidates it; setting it
+/// turns time itself into the invalidation backstop.
+pub const SIZE_CACHE_MAX_AGE: Option<Duration> = None;
+
 /// Per-directory TTLs, indexed by [`DirCacheTier`].
 ///
 /// Go re-read every page of every directory and cached nothing, so these are ours; the three sizes
@@ -199,6 +227,14 @@ pub struct Limits {
     pub sync_each_write: bool,
     /// Watch descriptors one watcher may hold (see [`WATCH_MAX_WATCHES`]; step 12b's watcher).
     pub watch_max_watches: usize,
+    /// Size-cache mirror byte cap (see [`SIZE_CACHE_MIRROR_BYTES`]).
+    pub size_cache_mirror_bytes: usize,
+    /// Size-cache open repair budget in milliseconds (see [`SIZE_CACHE_REPAIR_BUDGET_MS`]).
+    pub size_cache_repair_budget_ms: u64,
+    /// Size-cache mutation ring slots (see [`SIZE_CACHE_PROOF_RING`]).
+    pub size_cache_proof_ring: usize,
+    /// Age after which a size row answers unknown (see [`SIZE_CACHE_MAX_AGE`]).
+    pub size_cache_max_age: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -224,6 +260,10 @@ impl Default for Limits {
             dir_cache_ttls: DIR_CACHE_TTLS,
             sync_each_write: SYNC_EACH_WRITE,
             watch_max_watches: WATCH_MAX_WATCHES,
+            size_cache_mirror_bytes: SIZE_CACHE_MIRROR_BYTES,
+            size_cache_repair_budget_ms: SIZE_CACHE_REPAIR_BUDGET_MS,
+            size_cache_proof_ring: SIZE_CACHE_PROOF_RING,
+            size_cache_max_age: SIZE_CACHE_MAX_AGE,
         }
     }
 }
@@ -259,6 +299,10 @@ mod tests {
         assert_eq!(l.dir_cache_ttls, DIR_CACHE_TTLS);
         assert_eq!(l.sync_each_write, SYNC_EACH_WRITE);
         assert_eq!(l.watch_max_watches, WATCH_MAX_WATCHES);
+        assert_eq!(l.size_cache_mirror_bytes, SIZE_CACHE_MIRROR_BYTES);
+        assert_eq!(l.size_cache_repair_budget_ms, SIZE_CACHE_REPAIR_BUDGET_MS);
+        assert_eq!(l.size_cache_proof_ring, SIZE_CACHE_PROOF_RING);
+        assert_eq!(l.size_cache_max_age, SIZE_CACHE_MAX_AGE);
     }
 
     #[test]

@@ -62,6 +62,15 @@ serde_json = "1"
 # depend on a distro `libsqlite3` that may have been built without FTS5 — and `xtask licenses` sees the
 # same code everywhere.
 rusqlite = { version = "0.43", features = ["bundled"] }
+# The folder-size cache (`docs/size-cache-design.md` §3) lives in `redb`, not in the SQLite index: the
+# size rows are *regenerable* data with a different lifecycle than the FTS content (a corrupt or locked
+# size file must degrade to memory-only and leave the file alone, which is impossible inside the index
+# file), redb's MVCC lets the mirror's readers and the single writer thread coexist without a second
+# connection behind a `Mutex`, and the cache's subtree scans need byte-ordered keys we control (§4).
+# MIT OR Apache-2.0 (both on the `deny.toml` allowlist), MSRV 1.90 < the workspace's 1.95, and it pulls
+# only `libc` on linux — already in the lock via other members — plus optional `log`/`uuid` we do not
+# enable.
+redb = "5"
 # --- archives (plan §5.5, step 13a; licence decision plan §10 item 3) -----------------------------
 # `zip` 9.7 (MIT) and `sevenz-rust` 0.6.1 (Apache-2.0) are the two formats in the *default* build.
 # Features are cut to the minimum that reads the fixture archives (plan §10 item 3 records the RAR
