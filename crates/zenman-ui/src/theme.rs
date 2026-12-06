@@ -63,6 +63,16 @@ pub struct Tokens {
     /// The fill of a floating (auto-hidden) sidebar, one step above the docked sidebar's own fill:
     /// the panel now overlaps the listing, and the difference has to read without a shadow alone.
     pub autohide_float_bg: Color32,
+    /// The **start** of the hold-progress ring: the Go amber of `ProgressIndicator`'s circle
+    /// (`app.js:334`, `stroke="#ffcc00"`), the colour the arc is while the hold is still running.
+    pub hold_ring_start: Color32,
+    /// …and the **end**: the same indicator's finished colour (`app.js:341`, `stroke = "#30fb3d"`).
+    /// The arc is lerped between the two across the hold, which is what made the gesture legible in
+    /// the reference.
+    pub hold_ring_done: Color32,
+    /// The ring's unfilled track: legacy's `rgba(255, 255, 255, 0.2)` border (`loading.css:6`), the
+    /// circle the arc grows around.
+    pub hold_ring_track: Color32,
     /// The column-header row's height: the `padding: 10px 20px` of `.file-list-header`
     /// (`file-list.css:11-17`) around one line of text.
     pub header_row_height: f32,
@@ -396,6 +406,16 @@ pub struct Tokens {
     pub overscan_rows: usize,
     /// The height of the `⚠️ Loading limited…` banner (`file-list.js:120`, `warningHeight = 80`).
     pub load_more_height: f32,
+    /// The hold-progress ring's diameter: `new ProgressIndicator(size = 40)` (`app.js:320`).
+    pub hold_ring_diameter: f32,
+    /// …and its stroke width: the same constructor's second argument (`strokeWidth = 4`).
+    pub hold_ring_stroke: f32,
+    /// How far past a row's own rect the pointer may wander and still be *on* the row while the
+    /// right button is held. The reference tracked the cursor with no test at all (its timer fired
+    /// wherever the mouse had gone, `app.js:146-148`); this shell cancels, and this is the width of
+    /// the forgiveness — the same 6 px egui lets a click drift (`max_click_dist`,
+    /// `input_state/mod.rs:114`).
+    pub hold_slack: f32,
     // ---- type -----------------------------------------------------------------------------------
     /// Base UI font size (egui's default; the Go app's body text is 13 px Outfit, decision R9
     /// records that the port ships no bundled font).
@@ -438,6 +458,9 @@ impl Tokens {
             autohide_edge: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 96),
             autohide_edge_hot: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 224),
             autohide_float_bg: Color32::from_rgb(0x1c, 0x1f, 0x2b),
+            hold_ring_start: Color32::from_rgb(0xff, 0xcc, 0x00),
+            hold_ring_done: Color32::from_rgb(0x30, 0xfb, 0x3d),
+            hold_ring_track: Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 51),
             disabled_text: Color32::from_rgba_unmultiplied(0x95, 0x9b, 0xa4, 110),
             transparent: Color32::TRANSPARENT,
             group_red: Color32::from_rgb(0xff, 0x4a, 0x4a),
@@ -573,6 +596,9 @@ impl Tokens {
             overscan_rows: 5,
             header_row_height: 30.0,
             load_more_height: 80.0,
+            hold_ring_diameter: 40.0,
+            hold_ring_stroke: 4.0,
+            hold_slack: 6.0,
             grid_glyph_fraction: 0.45,
             grid_glyph_height_fraction: 0.55,
             grid_label_gap: 6.0,
@@ -611,6 +637,13 @@ impl Tokens {
             autohide_edge: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 96),
             autohide_edge_hot: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 224),
             autohide_float_bg: Color32::from_rgb(0xf7, 0xf8, 0xfa),
+            // The ring's two colours are the reference's *own* hex values, not palette members: the
+            // amber-to-green run is the gesture's whole feedback, so both themes keep the reference
+            // numbers. Its track is the same 20 % white, which on a light shell is invisible — there
+            // it becomes 20 % of black.
+            hold_ring_start: Color32::from_rgb(0xff, 0xcc, 0x00),
+            hold_ring_done: Color32::from_rgb(0x30, 0xfb, 0x3d),
+            hold_ring_track: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 51),
             transparent: Color32::TRANSPARENT,
             group_red: Color32::from_rgb(0xd6, 0x32, 0x32),
             group_blue: Color32::from_rgb(0x25, 0x63, 0xd0),

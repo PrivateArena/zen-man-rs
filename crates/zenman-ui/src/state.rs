@@ -394,6 +394,18 @@ pub struct Tab {
     /// (§10.4): set when a page lands and when a walk finishes, cleared by the resolve pass in
     /// `ZenApp::resolve_tab_sizes`. A frame never asks the engine on behalf of one row.
     pub sizes_stale: bool,
+    /// The size walks this tab asked for and has not heard back about, by job (§11.2).
+    ///
+    /// Two jobs, not one: `Folder size` on a multi-selection starts one walk per directory, and a
+    /// hold on a **child** of a running walk is deliberately allowed to overlap (§11.2's last
+    /// bullet — the two walks prune on each other's rows, worst case duplicate work on one subtree).
+    /// What it does refuse is the *same* directory twice: the row is the key, so a second hold on a
+    /// directory already being measured adds nothing and is dropped.
+    ///
+    /// Keyed by job because that is what the terminal event names: `JobFinished` carries the id, and
+    /// only the id distinguishes "this walk is over" from "some other walk on the same tab is
+    /// over". Cleared there (`jobs_ui::route`), so a failed walk cannot wedge the door shut.
+    pub pending_size: BTreeMap<zenman_core::jobs::JobId, AbsPath>,
     /// Row count of the whole listing (the page's own `total_count`, mirrored for cheap reads).
     pub total: usize,
     /// Next-page cursor, `None` when everything is loaded.
@@ -451,6 +463,7 @@ impl Tab {
             entries: empty,
             sizes: BTreeMap::new(),
             sizes_stale: false,
+            pending_size: BTreeMap::new(),
             total: 0,
             has_more: false,
             group: None,
@@ -533,6 +546,12 @@ pub struct Pane {
     /// The tab the strip last laid out with a *reveal*. A different one is a reason to scroll: a
     /// select, a new tab, a switcher commit, a close that moved the shown tab next door.
     pub tabs_reveal: Option<TabId>,
+    /// The right-button size-hold in flight in this pane (`docs/size-cache-design.md` §11.1).
+    ///
+    /// Per **pane**, not per tab: the hold is pointer state, and the tab it was armed on is part of
+    /// the armed identity, so a tab switch cannot leave a live timer behind for a row the user is no
+    /// longer looking at. Not saved: a hold is not a session.
+    pub hold: crate::panels::file_pane::Hold,
 }
 
 impl Tab {

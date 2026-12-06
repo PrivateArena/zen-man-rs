@@ -10,7 +10,7 @@
 //! `Arc::get_mut` gymnastics for no shared-ownership benefit (the UI is the only holder). Recorded
 //! as a plan correction.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Instant;
 
 use egui::{CentralPanel, Panel, Ui};
@@ -126,6 +126,20 @@ pub struct RowDrag {
     pub key: RowKey,
 }
 
+/// The size-hold ring the pane asked the shell to draw (design §11.1).
+///
+/// The two halves come from different places on purpose: **where** the ring goes is a row fact only
+/// the painted row knows (the cursor, as the arm request carried it), and **how far round** it has
+/// gone is the pane's own timer — the same reading [`Hold::tick`](crate::panels::file_pane::Hold::tick)
+/// decides the fire from, so the arc can never promise a moment the decision does not honour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SizeRing {
+    /// The listing row the hold is armed on (its [`crate::state::Tab::row_key`]).
+    pub key: String,
+    /// The cursor, as the arm request carried it.
+    pub at: egui::Pos2,
+}
+
 /// The flyout that lists a collapsed group's tabs (Firefox's answer to "folded, but still usable").
 ///
 /// `chip` and `popup` are both remembered because the popup *covers* the chip: the moment the pointer
@@ -214,6 +228,12 @@ pub struct ZenApp {
     /// The row a drawer grip is carrying: `None` when no row is in flight. `RowDrag`'s doc says why
     /// the shell owns it, and why the drop *target* is deliberately not part of it.
     pub row_drag: Option<RowDrag>,
+    /// The size-hold ring: the row the pane says the right button is held on, and the cursor the
+    /// arm request carried (`docs/size-cache-design.md` §11.1). Filled by `SizeHold` during the dock
+    /// draw and **dropped at the top of every `ui` pass**, so a hold that stops reporting stops
+    /// painting in the same frame — the one-frame mailbox `tab_group_reports` uses, in the other
+    /// direction.
+    pub size_ring: Option<SizeRing>,
     /// The collapsed chip whose tab list is flown out (`docs/tab-groups-design.md` §7). One at a time,
     /// like `menu`, and for the same reason: it is a layer of its own with a keep-alive of its own.
     pub tab_group_hover: Option<TabGroupHover>,
@@ -365,6 +385,7 @@ impl ZenApp {
             archives_touched: false,
             drag: None,
             tab_drag: None,
+            size_ring: None,
             row_drag: None,
             tab_group_hover: None,
             switcher: None,
@@ -411,6 +432,7 @@ impl ZenApp {
             archives_touched: false,
             drag: None,
             tab_drag: None,
+            size_ring: None,
             row_drag: None,
             tab_group_hover: None,
             switcher: None,
@@ -809,6 +831,15 @@ impl ZenApp {
                         .fold_right_click(ix, |i| tab.entries.entries.get(i).map(Tab::row_key));
                 }
             }
+            // The size hold's arm request (§11.1): the pane owns the row, the timer and the
+            // decision; the shell owns the pixels the gesture is made of, and this is the frame's
+            // report of where to put them. Cheap by construction — one small struct per frame,
+            // and only while a hold is in flight.
+            PaneCommand::SizeHold { key, at } => {
+                self.size_ring = Some(SizeRing { key, at });
+            }
+            // …and the verb the hold fires into, or a `Folder size` menu row asks for.
+            PaneCommand::FolderSize { key } => self.measure_row_size(slot, &key),
             PaneCommand::Sort(column) => {
                 if let Some(tab) = self.tab_mut_of(slot) {
                     // Go's own rule (`api/dir.go:121-124`): a fresh column starts *ascending*, and
@@ -1387,6 +1418,72 @@ impl ZenApp {
                 },
             );
         }
+    }
+
+    /// The hold's progress ring (design §11.1): the arc the reference drew beside the cursor
+    /// (`app.js:319-350`'s `ProgressIndicator`), grown amber→green across
+    /// [`HOLD_DURATION`](crate::panels::file_pane::HOLD_DURATION) and gone the frame the pane stops
+    /// reporting a hold. Legacy's ring is the only reason anybody ever found the gesture, which is
+    /// why it is not decoration.
+    ///
+    /// Painted and never allocated: like [`crate::drag_drop::paint_ghost`] it must not claim a
+    /// click from the row under the pointer, so it goes on the foreground layer through
+    /// [`egui::Context::layer_painter`], the idiom the auto-hide markers already use
+    /// (`sidebars.rs`). It is a polyline because this pinned epaint has **no arc primitive**
+    /// (`epaint/src/shapes/`: circle, ellipse, path, rect, text, mesh, bezier).
+    fn show_size_ring(&self, ctx: &egui::Context, tokens: &Tokens) {
+        /// The arc's segment count: a 40 px circle is ~125 px around, so this is well under one
+        /// point per pixel at the reference's own size.
+        const SEGMENTS: usize = 96;
+        let Some(ring) = &self.size_ring else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        // The arc is drawn from the pane's timer — the very reading `Hold::tick` decides the fire
+        // from — so the ring can never show a moment the decision does not honour.
+        let Some(progress) = self
+            .model
+            .panes
+            .values()
+            .find(|pane| {
+                pane.hold
+                    .armed
+                    .as_ref()
+                    .is_some_and(|armed| armed.key == ring.key)
+            })
+            .and_then(|pane| pane.hold.progress(now))
+        else {
+            return;
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("zenman-size-ring"),
+        ));
+        // `radius = size / 2 - strokeWidth`, the reference's own arithmetic (`app.js:322`).
+        let radius = (tokens.hold_ring_diameter - tokens.hold_ring_stroke) / 2.0;
+        let at = ring.at;
+        // The track first (legacy's `rgba(255, 255, 255, 0.2)` circle, `loading.css:6`) …
+        painter.circle_stroke(
+            at,
+            radius,
+            egui::Stroke::new(tokens.hold_ring_stroke, tokens.hold_ring_track),
+        );
+        // …then the part of it the hold has earned, lerped towards the finished green.
+        let steps = ((progress * SEGMENTS as f32).round() as usize).max(2);
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|step| {
+                // Twelve o'clock, clockwise: the `rotate(-90 …)` the reference puts on its circle.
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + progress * std::f32::consts::TAU * step as f32 / steps as f32;
+                egui::pos2(at.x + angle.cos() * radius, at.y + angle.sin() * radius)
+            })
+            .collect();
+        let colour = tokens
+            .hold_ring_start
+            .lerp_to_gamma(tokens.hold_ring_done, progress);
+        // `Painter::line` takes an `Into<PathStroke>`, which `Stroke` answers — egui does not
+        // re-export `PathStroke` at this rev.
+        painter.line(points, egui::Stroke::new(tokens.hold_ring_stroke, colour));
     }
 
     /// Hand every distinct user-icon name the action list **and** the Quick Launch list carry to
@@ -1994,6 +2091,10 @@ impl ZenApp {
         // one projection each rather than asking the engine every row and every frame (`ClipView`).
         self.refresh_clip();
         let tokens = self.tokens;
+        // The hold's ring is a mailbox, not a state: the pane refills it during the dock draw if a
+        // press is still being held, and anything left over from the frame that stopped reporting
+        // must not be painted again here.
+        self.size_ring = None;
         self.open_requested_menu();
         // The docked bars hold their width out of the frame, in the frame's own walk order: the log
         // panel is the outermost of the two right-edge bars. An auto-hidden bar is *not* a panel here —
@@ -2056,6 +2157,9 @@ impl ZenApp {
         // so it is drawn after everything it must not lose a click to — and before the modal, which
         // is the only thing that may answer a key anyway (`handle_keys` has already stood down).
         self.show_switcher(ui.ctx());
+        // Above the switcher: the hold's progress ring, the one piece of feedback the reference
+        // gave the gesture (`app.js:93-164` drew it on every hold), paint-only like the drag ghost.
+        self.show_size_ring(ui.ctx(), &tokens);
         // The picker answers <kbd>Escape</kbd> **before** the card underneath it gets a look in:
         // `keymap::consume_key` deletes the event, so whoever reads first owns the dismissal, and the
         // topmost card is the one the user is pointing at (`escape_first`, and `quick_find`'s menu
@@ -2882,6 +2986,8 @@ impl ZenApp {
             },
             Command::SearchManager => crate::dialogs::search_manager::open(self, slot),
             Command::Properties => crate::dialogs::properties::open(self, slot),
+            // The same verb the hold fires into, aimed at the selection instead of one row (§11.2).
+            Command::FolderSize => self.measure_selected_sizes(slot),
             // Step 13b: "extract shows progress + cancel". The panel is the progress; the cancel is
             // in it. Go's default (`ConflictPolicy::DEFAULT`, the same rule the paste path uses).
             Command::Extract => self.extract_here(slot, zenman_core::ops::ConflictPolicy::DEFAULT),
@@ -2946,6 +3052,116 @@ impl ZenApp {
     pub fn in_archive(&self, slot: PaneSlot) -> bool {
         self.shown_tab(slot)
             .is_some_and(|tab| matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. }))
+    }
+
+    /// The shown tab's index in its pane — the address [`Self::resolve_tab_sizes`] takes, and the
+    /// one thing a pane command does not otherwise carry.
+    fn shown_tab_index(&self, slot: PaneSlot) -> Option<usize> {
+        let pane = self.model.panes.get(&slot)?;
+        if pane.tabs.is_empty() {
+            return None;
+        }
+        Some(pane.active.min(pane.tabs.len() - 1))
+    }
+
+    /// Resolve a row **key** and measure the directory it names (§11.2).
+    ///
+    /// Resolved here and not at the press: the hold fires on the frame after the one that reported
+    /// it, and a re-sort, a load-more page or a `DirChanged` reload may have moved the row — or
+    /// taken it away. A key that names nothing is a silent no-op, which is the same rule
+    /// [`PaneCommand::SelectTab`] follows and the whole reason the gesture is keyed at all.
+    fn measure_row_size(&mut self, slot: PaneSlot, key: &str) {
+        // §1.8: an archive row's [`Tab::row_abs`] answers the *container*, so a member would be
+        // measured as its `.zip`. Archive listings are outside the size cache, and this verb has
+        // nothing to do there — the hold never armed on one either (`file_pane::hold_watch`).
+        if self.in_archive(slot) {
+            return;
+        }
+        let found = self.shown_tab(slot).and_then(|tab| {
+            tab.entries
+                .entries
+                .iter()
+                .find(|entry| Tab::row_key(entry) == key)
+                .and_then(|entry| tab.row_abs(entry))
+        });
+        if let Some(path) = found {
+            self.measure_size(slot, &path);
+        }
+    }
+
+    /// `Folder size` for the menu row and the keyboard: every selected **directory**, deduped by
+    /// path (§11.2 — several selected directories are several walks, and one row named twice is one
+    /// walk). A file row is skipped because its size is `lstat().st_size` and already painted, and
+    /// an empty answer is said out loud: a row that does nothing silently is the bug the menus
+    /// already refuse to repeat.
+    fn measure_selected_sizes(&mut self, slot: PaneSlot) {
+        if self.in_archive(slot) {
+            self.notices.post(
+                toast::Level::Warning,
+                format!(
+                    "{}: an archive listing has no directory sizes to measure",
+                    Command::FolderSize.label()
+                ),
+            );
+            return;
+        }
+        let paths: Vec<AbsPath> = match self.shown_tab(slot) {
+            None => Vec::new(),
+            Some(tab) => {
+                let mut seen: BTreeSet<AbsPath> = BTreeSet::new();
+                tab.entries
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.is_dir && tab.sel.contains(Tab::row_key(entry)))
+                    .filter_map(|entry| tab.row_abs(entry))
+                    .filter(|path| seen.insert(path.clone()))
+                    .collect()
+            }
+        };
+        if paths.is_empty() {
+            self.notices.post(
+                toast::Level::Warning,
+                format!("{}: no directory selected", Command::FolderSize.label()),
+            );
+            return;
+        }
+        for path in &paths {
+            self.measure_size(slot, path);
+        }
+    }
+
+    /// The one call into [`Session::dir_size`] (§11.2).
+    ///
+    /// A clean cache row answers synchronously and reaches the rows through
+    /// [`Self::resolve_tab_sizes`] — the same seam a page landing uses, not a second copy of the
+    /// read. A walk answers with a job, filed on the tab **by id**: that is what lets a second hold
+    /// on the same directory be dropped while a hold on its child still overlaps (§11.2's last
+    /// bullet), and it is what `JobFinished` clears the wait by — the terminal event names the job,
+    /// and only the job distinguishes "this walk is over" from "another one on this tab is over".
+    fn measure_size(&mut self, slot: PaneSlot, path: &AbsPath) {
+        let Some(ix) = self.shown_tab_index(slot) else {
+            return;
+        };
+        if self
+            .model
+            .tab_at((slot, ix))
+            .is_some_and(|tab| tab.pending_size.values().any(|waiting| waiting == path))
+        {
+            return;
+        }
+        let origin = self.session.next_origin();
+        match self.session.dir_size(path, origin) {
+            Receipt::Done(_) => self.resolve_tab_sizes(slot, ix),
+            Receipt::Running { job, .. } => {
+                let tab_id = self.model.tab_at((slot, ix)).map(|tab| tab.id);
+                if let Some(info) = self.session.job_info(job) {
+                    self.jobs.track(info, Some(slot), tab_id);
+                }
+                if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                    tab.pending_size.insert(job, path.clone());
+                }
+            }
+        }
     }
 
     /// Extract the shown archive (or its selection) into the directory that holds it.

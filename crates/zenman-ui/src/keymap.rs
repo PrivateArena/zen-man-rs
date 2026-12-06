@@ -187,6 +187,11 @@ pub enum Command {
     /// `Alt+Enter` — the properties dialog (plan §5.8's `properties` row names the chord; Go had
     /// neither a key nor a dialog — its `/api/props` was never called).
     Properties,
+    /// Measure the selected directories recursively (`Session::dir_size`) — **no chord**: the
+    /// discoverable front end is the 1.5 s right-button hold Go shipped (`app.js:93-164`), and this
+    /// row is the keyboard/menu path to the same verb (`docs/size-cache-design.md` §11.2). Go had
+    /// the hold and the `/api/dir/size` call but no named verb for anything else.
+    FolderSize,
     /// <kbd>Ctrl+E</kbd> — extract the archive the pane is listing into the directory that holds it
     /// (step 13b). **No Go binding**: Go shipped `/api/archive/extract` and never wired a caller.
     Extract,
@@ -262,6 +267,7 @@ impl Command {
         Self::InvertSelection,
         Self::Refresh,
         Self::Properties,
+        Self::FolderSize,
         Self::Extract,
         Self::AddToFavorites,
         Self::FocusSearch,
@@ -324,6 +330,7 @@ impl Command {
             Self::InvertSelection => "Invert selection",
             Self::Refresh => "Refresh",
             Self::Properties => "Properties",
+            Self::FolderSize => "Folder size",
             Self::AddToFavorites => "Add to favorites",
             Self::FocusSearch => "Edit address",
             Self::OpenContextMenu => "Context menu",
@@ -850,6 +857,8 @@ const TABLE: &[(Command, &[Chord])] = &[
     (Command::PageUp, &[Chord::key(Key::PageUp)]),
     (Command::PageDown, &[Chord::key(Key::PageDown)]),
     // --- menu-only rows (10b draws these; no chord until one is agreed) --------------------------
+    // §11.2: the hold is the discoverable path to this verb, and `Alt+Enter` is already Properties.
+    (Command::FolderSize, &[]),
     (Command::SingleLayout, &[]),
     (Command::ToggleView, &[]),
     (Command::InvertSelection, &[]),

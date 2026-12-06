@@ -224,6 +224,17 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                 fg.live = false;
                 fg.frac = 1.0;
             }
+            // A size walk that came back — whatever it came back with — stops being a reason to
+            // drop the next ask for the same directory (§11.2). By **job id**, because that is what
+            // this event names and the only thing that tells this walk's row apart from another
+            // walk the same tab has in flight; `DirSizeReady` marks the rows stale, this clears the
+            // wait, and a *failed* walk clears it too (the alternative is a door that never reopens).
+            if let Some((_, tab)) = slot
+                .and_then(|(_, tab)| tab)
+                .and_then(|id| find_tab_mut(model, id))
+            {
+                tab.pending_size.remove(&id);
+            }
             match outcome.status {
                 JobStatus::Done => {
                     notices.push((toast::Level::Success, outcome.summary));

@@ -1380,7 +1380,9 @@ fn drive_menu(harness: &mut Harness<'static, ZenApp>, at: MenuAt) {
                 .collect();
             assert_eq!(
                 labels,
-                ["Open in new tab", "Copy path", "Copy name"],
+                // Go's three (`context-menu.js:134-156`) plus §11.2's size row, which is why
+                // `16-folder-menu.png` carries four lines.
+                ["Open in new tab", "Folder size", "Copy path", "Copy name"],
                 "the sidebar row opened Go's folder menu"
             );
         }

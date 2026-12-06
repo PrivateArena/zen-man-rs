@@ -30,13 +30,13 @@ crates/zenman-core/
     session.rs                  Session facade — the crate's only public entry point
     path.rs entry.rs mode.rs limits.rs cursor.rs metrics.rs error.rs events.rs jobs.rs
     services/                   dirs search_live search_index actions action_log archive
-                                places workspaces name_match sort
+                                places workspaces name_match sort sizes
     ops/                        mod copy move paste delete rename batch_rename clipboard
                                 chmod mkdir open guard
     index/                      schema walker updater rebuild watcher intent
     history/                    codec store revert
     archive/                    mod reader vfs extract
-    store/                      config legacy sql
+    store/                      config legacy sql sizes
     platform/                   mod (Env trait) system linux windows stub env_probe
   tests/                        contract*.rs (7) + archive_sevenz.rs + perf_batch_rename.rs
 ```
@@ -66,6 +66,8 @@ crates/zenman-core/
 | src/services/workspaces.rs | Named workspace (session) store, the `--session` session file, and the autosave scheduler | ~645 | `WorkspaceService::{new, reload, list, restore, save, delete, rename, read_session}`, `WorkspaceMeta`, `RESERVED`, `struct Autosave` (`note`/`due`/`take_due`/`take_pending`/`discard`/`mark_saved`/`show_saved`), `Pending`, `normalise_name`, `blank_session(layout, path) -> Workspace` |
 | src/services/name_match.rs | Hand-written matcher used by Quick Find / filters: glob, word, and a mini regex VM | ~1337 | `compile_name_match(query, mode) -> Result<NameMatcher, CoreError>`, `tokenize(query)`, `enum NameMode` |
 | src/services/sort.rs | Single sort spec shared by panes and the index | ~267 | `trait SortRow`, `sort_by<T: SortRow>(rows, spec)`, `sort_entries(&mut [FileEntry], spec)` |
+| src/services/sizes.rs | The folder-size cache's owner (`docs/size-cache-design.md` §7): the memory mirror of the store, one batched resolver, the invalidation math, the walk's proof and its mutation ring, and the durable half handed to one worker thread (the UI thread never opens a write transaction — redb's `begin_write` blocks); a store failure degrades to memory-only and is *noted*, never returned | ~2380 | `SizeService::{memory_only, persistent}`, `resolve`/`lookup_many`/`lookup` (a mirror miss falls through to one read transaction per batch), `record_walk(&WalkProof, rows)`, `claim_mutating(&[&SizeKey])`, `note_ops(&[IndexOp])`, `subtree_known`/`subtree`, `proof`, `is_denied`/`add_denied`, `flush`, `mirror_len`/`is_ready`/`failure_note`, `struct WalkProof`, `SIZES_FILE_NAME` (`sizes.redb`) |
+| src/store/sizes.rs | The `redb` seam and the only module in the workspace that names it (§3, §7): the byte key encoder, the record codec, the bounded/repair-budgeted open, and the batched read/write calls — no policy, no path knowledge beyond the encoders | ~2160 | `SizeKey::{host, archive, archive_host_prefix, ancestors, subtree_bounds, self_or_subtree_bounds, decode, is_bare_scheme}`, `struct SizeRecord` (+ `F_SUBTREE_KNOWN`/`F_PARTIAL`/`F_FROM_CACHE`), `SIZES` (the `sizes_v1` table), `SizeStore::{open, reader, write_batch, stats, compact, is_quiescent}` (+ the crate-internal `largest`/`prune_before`), `SizeReader::{read_many, read_subtree}`, `SizeBatch` (point removes, subtree range removes, upserts — one transaction, in that order) / `BatchReport::removed_total`, `SizeOpenOpts` (`repair_budget`), `enum SizeStoreError` (`is_retryable`) |
 | src/ops/mod.rs | Shared op vocabulary: conflict policy, progress sink, shared error cell | ~197 | `enum ConflictPolicy/ConflictDecision`, `unique_target(&AbsPath)`, `trait ProgressSink`, `shared(CoreError) -> SharedError` |
 | src/ops/guard.rs | Safety pre-flight: source/dest guards, VFS write refusal, traversal-safe joins | ~576 | `guard_sources(&[AbsPath], dest) -> Result<SourceGuard, _>`, `safe_join(dest, member)`, `dest_guard(&FsPath)`, `dest_store(source, dest) -> FsPath` (which store a destination's text addresses, with the "`fake.zip` is a real directory" answer), `ensure_writable(env, path)` |
 | src/ops/copy.rs | Recursive copy with mode/ symlink handling and cancellation | ~389 | `copy_file(src, dst, cancel, progress) -> Result<u64, _>`, `copy_tree(src, dst, policy, symlinks, cancel, progress)` |

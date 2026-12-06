@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::{Id, Pos2, Rect, Sense, Ui};
 
@@ -69,6 +70,23 @@ pub enum PaneCommand {
         ix: Option<usize>,
         /// Where the menu should open.
         at: Pos2,
+    },
+    /// The right button is **held** on a directory row: the arm request of the size gesture
+    /// (`docs/size-cache-design.md` §11.1, the port of `app.js:93-164`). Sent on every frame the
+    /// press stays on the row, which is what makes the frames the decision is built from cheap —
+    /// one small command, and only while a hold is actually in flight.
+    SizeHold {
+        /// The row's [`Tab::row_key`], never its index (see [`HoldSight`]).
+        key: String,
+        /// The pointer, which is where the ring is drawn.
+        at: Pos2,
+    },
+    /// Measure one directory: the verb the hold fires into, the `Folder size` menu row, and
+    /// <kbd>Folder size</kbd> on the keyboard all spell the same thing (§11.2).
+    FolderSize {
+        /// The row's [`Tab::row_key`]. The shell resolves it again when the command runs, because
+        /// the row may have moved — or gone — between the press and the fire.
+        key: String,
     },
     /// Right-click on a **folder that is not a row** — a breadcrumb chip (Go's
     /// `showFolderContextMenu`, wired at `navigation.js:211-215`). The menu acts on `path`, not on the
@@ -172,6 +190,232 @@ pub enum PaneCommand {
     },
     /// The in-cell rename was refused (Escape): the row is untouched.
     CancelRename,
+}
+
+// --------------------------------------------------------------------------------------- the hold
+//
+// The 1.5 s right-button hold of `app.js:93-164`, as a pure state machine: the pane owns the
+// geometry (only a drawn row knows its own rect), the shell owns the consequence (only the shell
+// may ask the engine for a walk). Between them is one command per frame while a hold is in flight.
+
+/// How long the right button must stay down on a directory row before the walk starts — the
+/// reference's `HOLD_DURATION = 1500` (`app.js:93-164`), ported at the same length because the
+/// gesture is muscle memory for anyone who used the Go build.
+pub const HOLD_DURATION: Duration = Duration::from_millis(1_500);
+
+/// The seconds `HOLD_DURATION` is worth on the clock the state machine runs on.
+#[must_use]
+pub fn hold_seconds() -> f64 {
+    HOLD_DURATION.as_secs_f64()
+}
+
+/// The row the secondary button is down on, as one painted row reported it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldSight {
+    /// The row's [`Tab::row_key`] — an id and not a painted index, because `row_id(slot, ix)` is
+    /// positional and a scroll mid-hold would otherwise hand the walk to whatever slid into the
+    /// slot (the repo's own queued-command rule, `PaneCommand::SelectTab`).
+    pub key: String,
+    /// The row's rect **as painted this frame**: the leave test measures the pointer against the
+    /// row where it is now, not where the press started.
+    pub rect: Rect,
+    /// The pointer, which is where the ring is drawn (`app.js:146-148`'s `updatePosition`).
+    pub at: Pos2,
+}
+
+/// A hold in flight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldArmed {
+    /// The row it is armed on.
+    pub key: String,
+    /// The tab it is armed on: a tab switch is a different row's story (§11.1's disarming rule).
+    pub tab: TabId,
+    /// egui's clock at the press (`InputState::time`), **not** a [`std::time::Instant`]: it is the
+    /// seam every other timed pane runs on (`ZenApp::tick_group_hover`) and the one a `kittest`
+    /// harness drives, which is what lets the 1.5 s be tested without a test that sleeps.
+    pub started: f64,
+    /// The last position the row reported for the pointer — the press position while the hand stays
+    /// still, and the only position a release frame can name (see [`HoldOwed::at`]).
+    pub at: Pos2,
+}
+
+/// A context menu the pane still owes a row, because the press on it ended without either of the
+/// two things that would have asked for one.
+///
+/// egui stops calling a right press a click at `InputOptions::max_click_duration` (0.8 s,
+/// `input_state/mod.rs:115`, read by `InputState::could_any_button_be_click` at `:1551-1563`), which
+/// is *before* [`HOLD_DURATION`]: a release in that window asks for no walk (the timer had not
+/// reached 1.5 s) and no menu either (`secondary_clicked()` is false, so [`row_event`] answers
+/// `None`). Legacy had no such window — its `mouseup` only cleared the timer and the browser's own
+/// `contextmenu` opened the menu (`app.js:145-164`). The debt is the port of that behaviour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldOwed {
+    /// The row the press was on, by [`Tab::row_key`] like the hold itself: the row may have moved
+    /// between the release and the frame that pays the debt.
+    pub key: String,
+    /// The last position the row reported for the pointer. The frame that owes the menu has no
+    /// [`HoldSight`] to ask (the button is up, so no row claims the press), so the debt carries the
+    /// position forward from the frame before the release rather than inventing one.
+    pub at: Pos2,
+}
+
+/// One frame's verdict of the state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldStep {
+    /// Nothing armed, nothing seen — the ordinary frame, which is every frame that is not a hold.
+    Nothing,
+    /// A hold is armed and still waiting.
+    Armed,
+    /// The armed hold reached [`HOLD_DURATION`] with its row still under the cursor: run the verb.
+    Fired,
+    /// The armed hold ended before it fired — released, moved off the row, or the row is gone.
+    Cancelled,
+}
+
+/// The facts one frame offers [`Hold::tick`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldFrame<'a> {
+    /// The directory row that claims the secondary press this frame, `None` when nothing does.
+    pub sight: Option<&'a HoldSight>,
+    /// The tab being drawn, which the armed row has to belong to.
+    pub tab: TabId,
+    /// egui's clock, in seconds.
+    pub now: f64,
+    /// The secondary button is down this frame (`Hold::consumed` lives exactly as long as it is).
+    pub down: bool,
+    /// How far past the row's edge the pointer may go and still count as *on* the row
+    /// ([`crate::theme::Tokens::hold_slack`]).
+    pub slack: f32,
+}
+
+/// The pane's hold state (design §11.1): the armed press, and the flag that says the press has
+/// already been answered by a walk — so the click that follows it must not also open the menu
+/// (legacy's `isHoldTriggered`, `app.js:150-160`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hold {
+    /// The press being held, if any.
+    pub armed: Option<HoldArmed>,
+    /// `true` between a fire and the release that follows it: the next right-click on a row is the
+    /// gesture's own release, not a request for a menu.
+    pub consumed: bool,
+    /// The menu a release left unasked-for, if any — see [`HoldOwed`]. Paid by [`show`] in the same
+    /// frame it is earned, which is what keeps it from leaking into a later listing.
+    pub owed: Option<HoldOwed>,
+}
+
+impl Hold {
+    /// Advance the hold by one frame.
+    #[must_use]
+    pub fn tick(&mut self, frame: &HoldFrame<'_>) -> HoldStep {
+        // The swallow flag belongs to the press that earned it and to nothing after it: the release
+        // is the frame whose `secondary_clicked` has to be eaten, and this runs *after* the draw,
+        // so clearing here is one frame late in exactly the right direction.
+        if !frame.down {
+            self.consumed = false;
+        }
+        let Some(sight) = frame.sight else {
+            // No row claims the press this frame: the button came up, the pointer left the row,
+            // or the row left the listing (a scroll, a re-sort, a page swap).
+            let Some(armed) = self.armed.take() else {
+                return HoldStep::Nothing;
+            };
+            if !frame.down {
+                // …and the reason is the **release**, not a leave: the row was still under the
+                // cursor when the button came up, so legacy would have opened its menu there.
+                // egui will not do it for us — past `max_click_duration` the press is no longer a
+                // click — so the pane remembers the debt and [`show`] pays it (§11.1's dead zone).
+                self.owed = Some(HoldOwed {
+                    key: armed.key,
+                    at: armed.at,
+                });
+            }
+            return HoldStep::Cancelled;
+        };
+        match &mut self.armed {
+            None => {
+                // A fired hold still owns *this* press: the button has not come up, so the gesture
+                // has already been answered and must not arm a second hold on the same hold.
+                if self.consumed {
+                    return HoldStep::Nothing;
+                }
+                // …and so does a *left* row. egui keeps `is_pointer_button_down_on` set on the
+                // widget a press started on however far the pointer wanders (`response.rs:640-652`),
+                // so a row the cursor abandoned goes on reporting the press. Arming it again would
+                // cancel again next frame — an arm/cancel flicker that repaints the ring for a
+                // gesture that is over, and leaves the release finding an armed hold whose row it
+                // owes a menu to. The arm test is therefore the same geometry the continue test
+                // below uses.
+                if !sight.rect.expand(frame.slack).contains(sight.at) {
+                    return HoldStep::Nothing;
+                }
+                self.armed = Some(HoldArmed {
+                    key: sight.key.clone(),
+                    tab: frame.tab,
+                    started: frame.now,
+                    at: sight.at,
+                });
+                HoldStep::Armed
+            }
+            Some(armed) if armed.tab != frame.tab || armed.key != sight.key => {
+                // A *different* row claims the press, on a different tab or after a scroll. The old
+                // hold is over and the new one starts on this frame's clock — which is the whole
+                // point of arming on the key: the row that slid under the cursor does not inherit
+                // a timer it never started.
+                *armed = HoldArmed {
+                    key: sight.key.clone(),
+                    tab: frame.tab,
+                    started: frame.now,
+                    at: sight.at,
+                };
+                HoldStep::Cancelled
+            }
+            Some(armed) => {
+                if !sight.rect.expand(frame.slack).contains(sight.at) {
+                    // The pointer is gone from the row. egui keeps the press claimed by the widget
+                    // it started on, so this is the only leave test that can be honest. A leave owes
+                    // nothing: the row it names is no longer under the cursor, and the button is
+                    // still down, so this is not the release the debt is recorded on.
+                    self.armed = None;
+                    return HoldStep::Cancelled;
+                }
+                // The position the debt will be paid at, if this press ends before the timer: the
+                // release frame reports no sight, so the row's last report is the truth the pane
+                // has.
+                armed.at = sight.at;
+                if frame.now - armed.started >= hold_seconds() {
+                    self.armed = None;
+                    self.consumed = true;
+                    return HoldStep::Fired;
+                }
+                HoldStep::Armed
+            }
+        }
+    }
+
+    /// How far through [`HOLD_DURATION`] an armed press is, `0.0`–`1.0` — the ring's arc, and
+    /// `None` when nothing is armed.
+    #[must_use]
+    pub fn progress(&self, now: f64) -> Option<f32> {
+        let armed = self.armed.as_ref()?;
+        let held = now - armed.started;
+        Some((held / hold_seconds()).clamp(0.0, 1.0) as f32)
+    }
+
+    /// How long until an armed press fires — what the frame loop is asked to wait for, so the ring
+    /// stays honest without a busy poll (§11.1).
+    #[must_use]
+    pub fn remaining(&self, now: f64) -> Option<Duration> {
+        let armed = self.armed.as_ref()?;
+        let left = hold_seconds() - (now - armed.started);
+        Some(Duration::from_secs_f64(left.max(0.0)))
+    }
+
+    /// Drop the hold: the pane is gone, the tab is gone, the listing moved under it. A row that is
+    /// not on screen cannot be owed a menu, so the debt goes with the timer.
+    pub fn disarm(&mut self) {
+        self.armed = None;
+        self.owed = None;
+    }
 }
 
 /// One row of the visual order: a listing row, or a group header.
@@ -339,6 +583,21 @@ impl RowOrder {
             .map(str::to_string)
             .collect()
     }
+
+    /// The listing index of the row a [`Tab::row_key`] names, `None` when the page no longer has it.
+    ///
+    /// The inverse of [`Self::key_at`], and needed for the same reason every queued command in this
+    /// pane names an id and not a position: a hold is keyed by path, so the menu a release owes has
+    /// to be turned back into an index here, against the rows of *this* frame. The answer is a
+    /// **listing** index, because that is what [`PaneCommand::Context`]'s `ix` carries (see
+    /// [`row_event`], which is the other producer of the same command).
+    #[must_use]
+    pub fn entry_ix_of_key(&self, key: &str) -> Option<usize> {
+        self.page
+            .entries
+            .iter()
+            .position(|entry| Tab::row_key(entry) == key)
+    }
 }
 
 /// [`VisualRow`] without the `String`: what [`RowOrder::get`] answers, borrowing the group key out
@@ -419,6 +678,10 @@ pub struct PaneModel<'a> {
     /// `None` when nothing is queued **or** the queue is a *copy*, which dims nothing. The set is
     /// built once per frame by the shell and shared by every pane, so a pane only ever borrows it.
     pub cut: Option<&'a HashSet<AbsPath>>,
+    /// The pane's right-button size-hold, ticked once per frame by [`show`] (design §11.1). It
+    /// lives on the [`Pane`](crate::state::Pane), because a `PaneModel` is built fresh every frame
+    /// (`dock_content.rs`'s `listing`) and the hold has to outlive one.
+    pub hold: &'a mut Hold,
 }
 
 /// The visual state of one row: selected, queued in a cut clipboard, both, or neither.
@@ -463,6 +726,9 @@ pub fn show(
     // An error is its own state: printing "Directory is empty" underneath it would claim the
     // archive was empty, which is the failure mode §7 row 13 names (step 13b).
     if model.tab.entries.entries.is_empty() && model.tab.error.is_none() {
+        // No rows: nothing can claim the press, so a hold that was in flight when the listing
+        // emptied is over. §11.1's "a page re-list disarms", in the one branch that draws no rows.
+        model.hold.disarm();
         empty_row(ui, tokens, model.loading);
         // Nothing else in the body is interactive, so all of it is the background — allocated after
         // the placeholder's own labels, so exactly one rect owns the pointer (see below).
@@ -503,6 +769,43 @@ pub fn show(
     });
     let inner = list.inner;
     let events = inner.events;
+    // §11.1's one state check per frame, made from what the rows reported: the hold advances here,
+    // not per row, and not in `logic` — only a painted row knows its own rect, and the rect is
+    // what the leave test measures the pointer against.
+    let now = ui.input(|i| i.time);
+    let step = model.hold.tick(&HoldFrame {
+        sight: inner.sight.as_ref(),
+        tab: model.tab.id,
+        now,
+        down: ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)),
+        slack: tokens.hold_slack,
+    });
+    match step {
+        // The arm request, once per frame while a hold lives: the cursor it carries is where the
+        // ring is drawn, and the shell cannot see the row that reported it.
+        HoldStep::Armed => {
+            if let Some(sight) = &inner.sight {
+                out.push(PaneCommand::SizeHold {
+                    key: sight.key.clone(),
+                    at: sight.at,
+                });
+            }
+        }
+        HoldStep::Fired => {
+            if let Some(sight) = &inner.sight {
+                out.push(PaneCommand::FolderSize {
+                    key: sight.key.clone(),
+                });
+            }
+        }
+        HoldStep::Nothing | HoldStep::Cancelled => {}
+    }
+    // An armed hold is an animation and a deadline, and nothing else on screen will ask egui for
+    // the frames either of them needs (`jobs_ui::keep_polling` is the same trick for a job).
+    if let Some(left) = model.hold.remaining(now) {
+        ui.ctx()
+            .request_repaint_after(left.max(crate::jobs_ui::REPAINT_CADENCE));
+    }
     // The background is the band **below the rows**, never a rect stacked over them: an interactive
     // rect that overlaps the rows' own `ui.interact` rects does not merely lose the click to them,
     // it makes two hover claims disagree every frame and the pane never stops repainting (measured in
@@ -546,6 +849,26 @@ pub fn show(
     // A row's own right-click (if there was one) already produced the request; the background only
     // answers when nothing under the cursor did.
     push_background_context(&background, bg, &mut out);
+    // …and so does a **released hold that never got to ask** (§11.1's dead zone). egui stops
+    // treating a right press as a click at `InputOptions::max_click_duration` (0.8 s,
+    // `input_state/mod.rs:115`), which is *before* [`HOLD_DURATION`] — so a release between the two
+    // would start no walk (the timer had not fired) and open no menu (`row_event` saw no
+    // `secondary_clicked`). Legacy opened the menu there (`app.js:145-164`), and this is the port of
+    // that: the debt the tick recorded is paid as the very command the row would have sent, unless
+    // the frame already asked for a menu (a short press, whose click did arrive) — and unless the
+    // row is gone, in which case there is nothing to menu.
+    if let Some(owed) = model.hold.owed.take()
+        && !out
+            .iter()
+            .any(|command| matches!(command, PaneCommand::Context { .. }))
+        && let Some(ix) = order.entry_ix_of_key(&owed.key)
+    {
+        // The live pointer is where the button came up; the debt's own position is the last one the
+        // row reported (the press position, if the hand did not move), which is the fallback for a
+        // frame that names no pointer at all.
+        let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(owed.at);
+        out.push(PaneCommand::Context { ix: Some(ix), at });
+    }
     out
 }
 
@@ -687,13 +1010,29 @@ pub fn columns_of(flat: FlatMode) -> RowColumns {
     }
 }
 
-/// What one scroller produced this frame: the rows' own events, and the commands the in-cell editor
+/// What one frame of a scroller produced: the rows' own events, and the commands the in-cell editor
 /// and the drop targets added while they were painted.
 pub struct ListOut {
     /// The row events, applied by [`apply_events`].
     pub events: Vec<RowEvent>,
     /// The commands, handed straight to the shell.
     pub commands: Vec<PaneCommand>,
+    /// The directory row the secondary button was down on, if any — the hold's whole input, and
+    /// `None` on every ordinary frame ([`hold_sight`]).
+    pub sight: Option<HoldSight>,
+}
+
+/// What one frame of the hold needs, gathered once (never per row).
+#[derive(Clone, Copy, Debug)]
+struct HoldWatch {
+    /// The secondary button is down this frame — the only frame shape in which a row is asked
+    /// anything about the hold at all.
+    down: bool,
+    /// A hold has fired and its release is still owed an answer: the next `secondary_clicked` is
+    /// the gesture's own tail, not a request for the menu (`app.js:150-160`).
+    swallow: bool,
+    /// The pointer, for the ring and for the leave test.
+    pointer: Option<Pos2>,
 }
 
 /// The row list.
@@ -713,10 +1052,13 @@ fn list(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     let tab: &Tab = model.tab;
     let size_of = |path: &AbsPath| tab.sizes.get(path).copied();
     let slot = model.slot;
+    let watch = hold_watch(ui, model.hold);
     let facts = RowFacts {
         sizes: SizeLookup(&size_of),
         cut: model.cut,
+        watch,
     };
+    let mut sight: Option<HoldSight> = None;
     let events = virtual_list::show_list(
         ui,
         ListSpec {
@@ -740,6 +1082,9 @@ fn list(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
                 &mut editor,
                 &mut commands,
             );
+            if watch.down && sight.is_none() {
+                sight = hold_sight(&order, ix, hit, watch.pointer);
+            }
             event
         },
         &mut scroll,
@@ -749,7 +1094,11 @@ fn list(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     // since applied leaves `rename_target` empty, and the editor goes with it).
     finish_editor(model.tab, &mut editor);
     model.tab.rename_editor = editor;
-    ListOut { events, commands }
+    ListOut {
+        events,
+        commands,
+        sight,
+    }
 }
 
 /// The icon grid.
@@ -761,11 +1110,14 @@ fn grid(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     let tab: &Tab = model.tab;
     let size_of = |path: &AbsPath| tab.sizes.get(path).copied();
     let slot = model.slot;
+    let watch = hold_watch(ui, model.hold);
     let facts = RowFacts {
         sizes: SizeLookup(&size_of),
         cut: model.cut,
+        watch,
     };
     let drag = model.drag.clone();
+    let mut sight: Option<HoldSight> = None;
     let events = virtual_list::show_grid(
         ui,
         GridSpec {
@@ -786,12 +1138,57 @@ fn grid(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
             if drag.is_some() {
                 drop_target(ui, hit, ix, &order, tokens, &mut commands);
             }
+            if watch.down && sight.is_none() {
+                sight = hold_sight(&order, ix, hit, watch.pointer);
+            }
             event
         },
         &mut scroll,
     );
     model.tab.scroll = scroll;
-    ListOut { events, commands }
+    ListOut {
+        events,
+        commands,
+        sight,
+    }
+}
+
+/// The frame's hold facts, read **once** — the per-row question is a flag test behind this gate,
+/// which is what keeps the hold off the frame's cost when nobody is holding anything.
+fn hold_watch(ui: &Ui, hold: &Hold) -> HoldWatch {
+    HoldWatch {
+        down: ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)),
+        swallow: hold.consumed,
+        pointer: ui.input(|i| i.pointer.hover_pos()),
+    }
+}
+
+/// What one painted row says about the hold: `Some` when *this* row is a **directory** the
+/// secondary button is down on — the `data-dir === "true"` gate of `app.js:99`, because a file's
+/// size is `lstat().st_size` and there is nothing to walk (§1.7).
+///
+/// `Response::is_pointer_button_down_on` is set from the press frame onwards and holds while the
+/// pointer wanders (`response.rs:651`), so the rect test is [`Hold::tick`]'s, against the rect this
+/// frame painted — a row that scrolled away reports nothing, and the hold cancels on the key.
+fn hold_sight(
+    order: &RowOrder,
+    ix: usize,
+    hit: &RowHit<'_>,
+    pointer: Option<Pos2>,
+) -> Option<HoldSight> {
+    let entry = order.entry_at(ix)?;
+    if !entry.is_dir {
+        return None;
+    }
+    if !hit.response.is_pointer_button_down_on() {
+        return None;
+    }
+    let at = hit.response.interact_pointer_pos().or(pointer)?;
+    Some(HoldSight {
+        key: Tab::row_key(entry).to_string(),
+        rect: hit.rect,
+        at,
+    })
 }
 
 /// What a row asks about the frame, once the tab and the visual order are settled: the directory-size
@@ -806,6 +1203,9 @@ struct RowFacts<'a> {
     sizes: SizeLookup<'a>,
     /// The frame's cut queue, as [`PaneModel::cut`]: the rows that paint dimmed.
     cut: Option<&'a HashSet<AbsPath>>,
+    /// The frame's hold facts, read once by [`hold_watch`] so the per-row question stays a flag
+    /// test behind a gate that is false on every ordinary frame.
+    watch: HoldWatch,
 }
 
 /// Draw one visual row and read its click.
@@ -869,7 +1269,7 @@ fn paint_row(
         info
     });
     let _ = key;
-    row_event(hit, entry_ix)
+    row_event(hit, entry_ix, facts.watch.swallow)
 }
 
 /// `true` when the rename editor is armed on this row.
@@ -884,12 +1284,18 @@ fn is_renaming(tab: &Tab, entry: &zenman_core::entry::FileEntry) -> bool {
 }
 
 /// The row's own click, before the pane interprets it.
+///
+/// `swallow` is the hold's answer to the click that ends a fired gesture: the row was held long
+/// enough to be measured, so it must not also be the row whose menu pops up (§11.1).
 #[must_use]
-pub fn row_event(hit: &RowHit<'_>, ix: usize) -> Option<RowEvent> {
+pub fn row_event(hit: &RowHit<'_>, ix: usize, swallow: bool) -> Option<RowEvent> {
     if hit.response.double_clicked() {
         return Some(RowEvent::Activate { ix });
     }
     if hit.response.secondary_clicked() {
+        if swallow {
+            return None;
+        }
         return Some(RowEvent::Context {
             ix: Some(ix),
             at: hit.response.interact_pointer_pos().unwrap_or(hit.rect.min),
@@ -901,7 +1307,11 @@ pub fn row_event(hit: &RowHit<'_>, ix: usize) -> Option<RowEvent> {
             kind: SelKind::from_modifiers(&hit.modifiers),
         });
     }
-    if hit.response.drag_started() {
+    // **Primary only.** `Response::drag_started()` is button-agnostic (`response.rs:449`), so the
+    // plain call made a right-button tremor during a hold start a file drag — which is exactly what
+    // the hold does for 1.5 s while the hand is still. `drag_started_by` is the same flag with the
+    // button asked (`response.rs:460`).
+    if hit.response.drag_started_by(egui::PointerButton::Primary) {
         return Some(RowEvent::DndGrab { ix });
     }
     None
@@ -1360,5 +1770,305 @@ mod tests {
             !is_renaming(&tab, &row("b.txt")),
             "every other row keeps painting its name"
         );
+    }
+
+    // --------------------------------------------------------------------- the size hold (§11.1)
+    //
+    // The 1.5 s is tested against the clock the decision actually runs on — egui's frame time, fed
+    // in by the caller — so no test here sleeps, and none of them can drift with machine load.
+
+    /// A list row's rect: 400 × 40 at the origin, the shape [`RowMetrics`] gives one.
+    fn row_rect() -> Rect {
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 40.0))
+    }
+
+    /// What a directory row reports while the right button is down on it, at `at`.
+    fn sight(key: &str, at: Pos2) -> HoldSight {
+        HoldSight {
+            key: key.to_string(),
+            rect: row_rect(),
+            at,
+        }
+    }
+
+    /// The middle of the row, i.e. a pointer that has not moved.
+    fn centre() -> Pos2 {
+        row_rect().center()
+    }
+
+    /// One frame: the sight (or nothing), egui's clock, and whether the button is still held.
+    fn frame<'a>(sight: Option<&'a HoldSight>, now: f64, down: bool) -> HoldFrame<'a> {
+        HoldFrame {
+            sight,
+            tab: TabId(1),
+            now,
+            down,
+            slack: 6.0,
+        }
+    }
+
+    #[test]
+    fn a_press_on_a_directory_row_arms_then_fires_at_the_timer() {
+        let mut hold = Hold::default();
+        let press = sight("docs", centre());
+        // The press frame arms the hold; nothing before the timer is owed anything.
+        assert_eq!(hold.tick(&frame(Some(&press), 0.0, true)), HoldStep::Armed);
+        assert_eq!(
+            hold.tick(&frame(Some(&press), 1.49, true)),
+            HoldStep::Armed,
+            "a hair short of the timer is still a hold, not a walk"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&press), 1.5, true)),
+            HoldStep::Fired,
+            "the reference's 1 500 ms, to the millisecond"
+        );
+        assert!(hold.armed.is_none(), "a fired hold is over, not armed");
+        assert!(
+            hold.consumed,
+            "and the click that ends the press is now the gesture's own"
+        );
+    }
+
+    #[test]
+    fn a_release_before_the_timer_cancels_and_owes_the_menu() {
+        let mut hold = Hold::default();
+        let press = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&press), 0.0, true)), HoldStep::Armed);
+        // The button comes up at 0.5 s: the next frame reports no press at all, and the hold is
+        // cancelled — with `consumed` false, so `row_event` lets the following `secondary_clicked`
+        // through as the menu (§1.3: a quick right-click must still open the menu).
+        assert_eq!(
+            hold.tick(&frame(None, 0.5, false)),
+            HoldStep::Cancelled,
+            "released early: the hold is cancelled"
+        );
+        assert!(!hold.consumed, "and nothing may swallow the menu");
+        // …and the row is owed one either way: a press short enough for egui to still call the
+        // release a click gets its menu from `row_event`, and `show` only pays the debt when no
+        // `Context` command arrived. The debt names the row and where the pointer was last seen.
+        let owed = hold
+            .owed
+            .clone()
+            .expect("a release-while-armed owes a menu");
+        assert_eq!(owed.key, "docs", "the row the press was on");
+        assert_eq!(owed.at, centre(), "the position the row reported");
+    }
+
+    #[test]
+    fn a_release_in_egui_s_click_dead_zone_still_owes_the_menu() {
+        // The defect this state exists for: 1.0 s is past `InputOptions::max_click_duration`
+        // (0.8 s) and short of [`HOLD_DURATION`], so the release is neither a click to egui nor a
+        // fired hold. Legacy opened the menu on that release (`app.js:145-164`); the pane has to,
+        // because egui will not.
+        let mut hold = Hold::default();
+        let press = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&press), 0.0, true)), HoldStep::Armed);
+        assert_eq!(
+            hold.tick(&frame(Some(&press), 1.0, true)),
+            HoldStep::Armed,
+            "1.0 s is a hold: past egui's click window, short of the timer"
+        );
+        assert_eq!(
+            hold.tick(&frame(None, 1.1, false)),
+            HoldStep::Cancelled,
+            "released at 1.1 s: no walk, and no click to make a menu"
+        );
+        assert!(
+            hold.owed.is_some(),
+            "so the debt is what stands between the row and no menu at all"
+        );
+    }
+
+    #[test]
+    fn a_leave_cancels_and_owes_nothing_even_after_the_release() {
+        // "Leave the row cancels and owes nothing", proved across the two frames: the leave is one
+        // cancellation, and the release that follows it must not turn into a second one that pays
+        // out a menu for a row the cursor left.
+        let mut hold = Hold::default();
+        let on = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&on), 0.0, true)), HoldStep::Armed);
+        let off = sight("docs", Pos2::new(200.0, row_rect().max.y + 40.0));
+        assert_eq!(
+            hold.tick(&frame(Some(&off), 1.0, true)),
+            HoldStep::Cancelled,
+            "the pointer left the row"
+        );
+        assert!(hold.owed.is_none(), "a leave owes no menu");
+        // The button then comes up, somewhere past the row.
+        assert_eq!(
+            hold.tick(&frame(None, 1.2, false)),
+            HoldStep::Nothing,
+            "nothing was armed by the time the press ended"
+        );
+        assert!(
+            hold.owed.is_none(),
+            "and the release cannot revive a debt for the row that was left"
+        );
+    }
+
+    #[test]
+    fn a_pointer_that_left_the_row_cancels_the_hold() {
+        let mut hold = Hold::default();
+        let on = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&on), 0.0, true)), HoldStep::Armed);
+        // egui keeps the press claimed by the widget it started on, so the rect test is the only
+        // honest leave check: 40 px past the row's bottom edge is off the row.
+        let off = sight("docs", Pos2::new(200.0, row_rect().max.y + 40.0));
+        assert_eq!(
+            hold.tick(&frame(Some(&off), 1.0, true)),
+            HoldStep::Cancelled,
+            "the cursor left the row: legacy measured it anyway, this shell does not"
+        );
+    }
+
+    #[test]
+    fn a_press_the_cursor_left_does_not_re_arm_on_the_press_it_keeps() {
+        // The leave test's twin. egui will not give the press back: `is_pointer_button_down_on`
+        // stays set on the widget the press started on however far the pointer wanders
+        // (`response.rs:640-652`), so an abandoned row goes on reporting the press every frame.
+        // Arming on that report would re-arm, cancel, re-arm — a flicker that repaints the ring for
+        // a dead gesture and leaves a hold armed on the frame the button comes up, which is the row
+        // owing a menu it was not owed. The arm therefore asks the same geometry the continue asks.
+        let mut hold = Hold::default();
+        let off = sight("docs", Pos2::new(200.0, row_rect().max.y + 40.0));
+        assert_eq!(
+            hold.tick(&frame(Some(&off), 0.0, true)),
+            HoldStep::Nothing,
+            "a press whose cursor is already off the row arms nothing"
+        );
+        assert!(hold.armed.is_none(), "and stays unarmed");
+        // Come back to the row and the hold is a fresh one, on this frame's clock.
+        let on = sight("docs", centre());
+        assert_eq!(
+            hold.tick(&frame(Some(&on), 1.0, true)),
+            HoldStep::Armed,
+            "the row under the cursor arms, and inherits nothing"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&on), 2.4, true)),
+            HoldStep::Armed,
+            "1.4 s of its own: short"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&on), 2.5, true)),
+            HoldStep::Fired,
+            "1.5 s of its own: the walk"
+        );
+    }
+
+    #[test]
+    fn the_slack_forgives_a_few_points_and_no_more() {
+        let mut hold = Hold::default();
+        let on = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&on), 0.0, true)), HoldStep::Armed);
+        // Three points past the edge is a tremor, and `hold_slack` is exactly the width of the
+        // forgiveness egui itself allows a click (`Tokens::hold_slack`).
+        let tremor = sight("docs", Pos2::new(200.0, row_rect().max.y + 3.0));
+        assert_eq!(
+            hold.tick(&frame(Some(&tremor), 1.0, true)),
+            HoldStep::Armed,
+            "inside the slack, still holding"
+        );
+        // Ten points past it is a leave.
+        let away = sight("docs", Pos2::new(200.0, row_rect().max.y + 10.0));
+        assert_eq!(
+            hold.tick(&frame(Some(&away), 1.2, true)),
+            HoldStep::Cancelled,
+            "outside the slack, cancelled"
+        );
+    }
+
+    #[test]
+    fn a_row_that_slides_away_cancels_because_the_hold_is_keyed() {
+        // The test the index could not pass: a scroll hands the *painted position* to another
+        // entry, and a hold armed on `docs` must not become a walk of `reports`.
+        let mut hold = Hold::default();
+        let docs = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&docs), 0.0, true)), HoldStep::Armed);
+        // The row is gone from the listing (the key resolves to nothing painted this frame).
+        assert_eq!(
+            hold.tick(&frame(None, 1.0, true)),
+            HoldStep::Cancelled,
+            "a row that is not painted cannot hold a hold"
+        );
+        // What *was* under the cursor is now another directory: the old hold is gone, and the new
+        // one starts on this frame's clock rather than inheriting 1.0 s of someone else's wait.
+        let reports = sight("reports", centre());
+        assert_eq!(
+            hold.tick(&frame(Some(&reports), 1.4, true)),
+            HoldStep::Armed
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&reports), 1.5, true)),
+            HoldStep::Armed,
+            "0.1 s into the new row's own hold: nothing has fired"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&reports), 2.9, true)),
+            HoldStep::Fired,
+            "and it fires on its own 1.5 s"
+        );
+    }
+
+    #[test]
+    fn a_fired_hold_swallows_one_click_and_nothing_after_it() {
+        let mut hold = Hold::default();
+        let docs = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&docs), 0.0, true)), HoldStep::Armed);
+        assert_eq!(
+            hold.tick(&frame(Some(&docs), 1.5, true)),
+            HoldStep::Fired,
+            "the walk starts while the button is still down"
+        );
+        // The press continues (a real hand lifts a beat later). The fired hold must not arm a
+        // second hold on the same gesture — the `isHoldTriggered` of `app.js:150-160`, which is
+        // reset there by the very event it suppresses.
+        assert_eq!(
+            hold.tick(&frame(Some(&docs), 1.6, true)),
+            HoldStep::Nothing,
+            "a continued press after the fire is not a new hold"
+        );
+        assert!(hold.consumed, "the release is still owed to the gesture");
+        // The release frame: the rows read `consumed` during the draw (and swallow the click), and
+        // this tick — which runs after the draw — is what clears the flag again.
+        assert_eq!(
+            hold.tick(&frame(None, 1.7, false)),
+            HoldStep::Nothing,
+            "nothing was armed, so nothing was cancelled"
+        );
+        assert!(
+            !hold.consumed,
+            "and the next right-click is an ordinary right-click"
+        );
+        assert!(
+            hold.owed.is_none(),
+            "a walk was already paid for: this release owes no menu"
+        );
+    }
+
+    #[test]
+    fn the_ring_arc_and_the_fire_share_one_clock() {
+        let mut hold = Hold::default();
+        let docs = sight("docs", centre());
+        assert_eq!(hold.progress(0.0), None, "an idle pane paints no ring");
+        assert_eq!(hold.tick(&frame(Some(&docs), 0.0, true)), HoldStep::Armed);
+        assert_eq!(
+            hold.progress(0.0),
+            Some(0.0),
+            "the press frame is the arc's zero"
+        );
+        assert_eq!(hold.progress(0.75), Some(0.5), "half held, half round");
+        assert_eq!(
+            hold.remaining(0.75),
+            Some(Duration::from_millis(750)),
+            "and the frame loop is asked to wait exactly the rest"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&docs), 1.5, true)),
+            HoldStep::Fired,
+            "the fire is the same clock the arc ran on"
+        );
+        assert_eq!(hold.progress(1.6), None, "a fired hold stops painting");
     }
 }

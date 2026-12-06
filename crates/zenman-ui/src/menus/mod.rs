@@ -417,6 +417,22 @@ fn selection_writable(ctx: &MenuContext) -> bool {
     ctx.has_selection && !ctx.on_archive
 }
 
+/// The size cache holds **host directories** and nothing else (§1.8: an archive row keeps its `--`
+/// because the listing is built in the shell, `app.rs:530`, and the `ar:` key space is built and
+/// tested in the store but never populated here). So a walk is only ever a question about a
+/// directory outside a store — which is the same fact `writable` reads, said for a verb that writes
+/// nothing.
+fn measurable(ctx: &MenuContext) -> bool {
+    !ctx.on_archive
+}
+
+/// `Folder size` over a row: a selection to aim at, and a listing the cache can hold rows for. The
+/// `isDir` half of the guard is structural — the row lives inside [`file_menu`]`'s` directory block,
+/// which a file row never gets.
+fn selection_measurable(ctx: &MenuContext) -> bool {
+    ctx.has_selection && measurable(ctx)
+}
+
 /// Needs a selection of directories only (`copy-inside`/`cut-inside` queue a directory's *children*).
 fn dirs_writable(ctx: &MenuContext) -> bool {
     ctx.has_selection && ctx.all_dirs && !ctx.on_archive
@@ -506,6 +522,10 @@ pub fn file_menu(
                     item(Command::CopyInside, dirs_writable, Some("copy")),
                     item(Command::CutInside, dirs_writable, Some("cut")),
                     item(Command::PasteInside, paste_here, icon_paste(ctx)),
+                    // §11.2: the verb behind the 1.5 s hold, for the keyboard and for people who
+                    // never find the gesture. A directory-only offer, so it sits in this block and
+                    // is **absent** over a file row rather than greyed: there is nothing to walk.
+                    item(Command::FolderSize, selection_measurable, Some("disk")),
                 ]);
             }
             groups.push(vec![item(Command::Open, selection, Some("external-link"))]);
@@ -594,7 +614,12 @@ pub fn menu_for(
 #[must_use]
 pub fn folder_menu(actions: &[CustomAction], sel: &ActionContext) -> Vec<Vec<MenuSpec>> {
     let groups = vec![
-        vec![item(Command::OpenInNewTab, always, Some("plus"))],
+        // The chip names a directory, so the size verb belongs here too (§11.2); the target is the
+        // chip and not the selection, which is why the guard is the store's, not `selection`.
+        vec![
+            item(Command::OpenInNewTab, always, Some("plus")),
+            item(Command::FolderSize, measurable, Some("disk")),
+        ],
         vec![
             item(Command::CopyPath, always, Some("document")),
             item(Command::CopyName, always, Some("file")),
@@ -1490,6 +1515,12 @@ mod tests {
             Command::Execute => on_run.then_some(ctx.has_selection),
             Command::ExecuteSandbox => (on_run && ctx.can_sandbox).then_some(ctx.has_selection),
             Command::OpenInNewTab => (!background && on_dir).then_some(ctx.has_selection),
+            // §11.2: the size verb lives in the directory block, so it is **absent** over a file row
+            // and over the background, and greyed over a directory inside a store (§1.8: archive
+            // rows keep their `--`, so there is nothing for the walk to answer).
+            Command::FolderSize => {
+                (!background && on_dir).then_some(ctx.has_selection && !ctx.on_archive)
+            }
             Command::CopyInside | Command::CutInside => {
                 (!background && on_dir).then_some(ctx.has_selection && ctx.all_dirs && writable)
             }
@@ -1750,7 +1781,7 @@ mod tests {
             (
                 "0x00 row(dir)",
                 row(0x00, true, false),
-                "Open in new tab-, Copy inside-, Cut inside-, Paste inside- | Open- | Cut-, Copy-, Copy path-, Copy name- | Rename-, Change permissions- | Properties-, Extract here- | Move to trash-, Delete permanently-",
+                "Open in new tab-, Copy inside-, Cut inside-, Paste inside-, Folder size- | Open- | Cut-, Copy-, Copy path-, Copy name- | Rename-, Change permissions- | Properties-, Extract here- | Move to trash-, Delete permanently-",
             ),
             (
                 "0x00 row(file)",
@@ -1804,7 +1835,7 @@ mod tests {
             (
                 "0x01+0x02 row(dir)",
                 row(0x01 | 0x02, true, false),
-                "Open in new tab+, Copy inside+, Cut inside+, Paste inside- | Open+ | Cut+, Copy+, Copy path+, Copy name+ | Rename+, Change permissions+ | Properties+, Extract here- | Move to trash+, Delete permanently+",
+                "Open in new tab+, Copy inside+, Cut inside+, Paste inside-, Folder size+ | Open+ | Cut+, Copy+, Copy path+, Copy name+ | Rename+, Change permissions+ | Properties+, Extract here- | Move to trash+, Delete permanently+",
             ),
             // a read-only store: every write is greyed, every read is not (Go offered Delete here)
             (
@@ -1829,7 +1860,7 @@ mod tests {
             (
                 "0x7f row(dir)",
                 row(0x7f, true, false),
-                "Open in new tab+, Copy inside-, Cut inside-, Paste inside- | Open+ | Cut-, Copy+, Copy path+, Copy name+ | Rename batch-, Change permissions- | Properties+, Extract here+ | Move to trash-, Delete permanently-",
+                "Open in new tab+, Copy inside-, Cut inside-, Paste inside-, Folder size- | Open+ | Cut-, Copy+, Copy path+, Copy name+ | Rename batch-, Change permissions- | Properties+, Extract here+ | Move to trash-, Delete permanently-",
             ),
             (
                 "0x7f background",
@@ -1840,7 +1871,7 @@ mod tests {
             (
                 "0x6f row(dir)",
                 row(0x6f, true, false),
-                "Open in new tab+, Copy inside+, Cut inside+, Paste inside+ | Open+ | Cut+, Copy+, Copy path+, Copy name+ | Rename batch+, Change permissions+ | Properties+, Extract here- | Move to trash+, Delete permanently+",
+                "Open in new tab+, Copy inside+, Cut inside+, Paste inside+, Folder size+ | Open+ | Cut+, Copy+, Copy path+, Copy name+ | Rename batch+, Change permissions+ | Properties+, Extract here- | Move to trash+, Delete permanently+",
             ),
             // the fully live *script* row: every flag on, and the pair is the only two-in-a-line the
             // menu has
@@ -2052,6 +2083,9 @@ mod tests {
             labels(&folder_menu(&[], &ActionContext::background(None))),
             [
                 "Open in new tab Alt+T",
+                // §11.2's row, and the menu-only kind: the hold is the discoverable path, so the
+                // table has no chord for it and the row prints none.
+                "Folder size ",
                 "Copy path Alt+Shift+C",
                 "Copy name Ctrl+Alt+C",
             ]

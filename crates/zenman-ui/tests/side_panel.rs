@@ -527,12 +527,15 @@ fn the_drawer_menu_offers_the_folder_items_in_gos_order() {
         labels(&harness),
         vec![
             "Open in new tab".to_string(),
+            // §11.2's addition to Go's list: the chip names a directory, so the size verb belongs
+            // beside `Open in new tab`. Everything else is `context-menu.js:134-156`, item for item.
+            "Folder size".to_string(),
             "Copy path".to_string(),
             "Copy name".to_string(),
         ],
-        "Go's `Open in New Tab` ─ `Copy Path` `Copy Name`, and nothing else"
+        "Go's `Open in New Tab` ─ `Copy Path` `Copy Name`, plus the port's one size row"
     );
-    for label in ["Open in new tab", "Copy path", "Copy name"] {
+    for label in ["Open in new tab", "Folder size", "Copy path", "Copy name"] {
         assert_eq!(
             harness.query_all_by_label(label).count(),
             1,

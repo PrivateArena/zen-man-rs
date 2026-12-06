@@ -216,7 +216,10 @@ impl PaneDock<'_> {
         };
         let loading = !pane.loading.is_empty();
         let active = pane.active.min(pane.tabs.len().saturating_sub(1));
-        let Pane { tabs, .. } = pane;
+        // `tabs` and `hold` are disjoint fields, so the listing may borrow the shown tab while it
+        // ticks the pane's hold: the hold is the one piece of pane state the draw both reads and
+        // writes outside the tab it is drawing.
+        let Pane { tabs, hold, .. } = pane;
         let Some(tab) = tabs.get_mut(active) else {
             return;
         };
@@ -225,6 +228,7 @@ impl PaneDock<'_> {
         let mut model = PaneModel {
             slot,
             tab,
+            hold,
             loading,
             jobs: &jobs,
             visible_rows: 0,

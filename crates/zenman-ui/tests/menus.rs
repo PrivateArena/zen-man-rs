@@ -302,6 +302,78 @@ fn right_clicking_a_row_opens_go_row_menu_with_the_keymaps_hints() {
     }
 }
 
+/// §11.2's offer, stated as a shape: `Folder size` belongs to a **directory row** and to nothing
+/// else. The lib's cross-product table walks the same three cases as strings; this drives the
+/// builder the shell itself drives — `menus::menu_for` and a label list — so a row that wandered
+/// out of `file_menu`'s `on_dir` block, or onto the background, fails here as well as there.
+#[test]
+fn folder_size_is_offered_over_a_directory_row_and_nowhere_else() {
+    let labels = |ctx: zenman_ui::menus::MenuContext| -> Vec<String> {
+        zenman_ui::menus::menu_for(
+            &ctx,
+            &zenman_core::services::actions::ActionContext::background(None),
+            &[],
+        )
+        .into_iter()
+        .flatten()
+        .map(|spec| spec.label)
+        .collect()
+    };
+    let row = |on_dir: bool| {
+        labels(zenman_ui::menus::MenuContext {
+            has_selection: true,
+            target: MenuTarget::Row {
+                on_dir,
+                on_run: false,
+            },
+            ..zenman_ui::menus::MenuContext::default()
+        })
+    };
+    let background = labels(zenman_ui::menus::MenuContext {
+        target: MenuTarget::Background,
+        ..zenman_ui::menus::MenuContext::default()
+    });
+
+    let dir = row(true);
+    assert!(
+        dir.iter().any(|label| label == "Folder size"),
+        "a directory row offered no size row: {dir:?}"
+    );
+    // …inside the directory block it was put in, and not at the top of the menu: `Paste inside` is
+    // that block's last row, and the size verb follows it (`context-menu.js:71-107`'s order).
+    let at = dir
+        .iter()
+        .position(|label| label == "Folder size")
+        .expect("asserted above");
+    let above = at
+        .checked_sub(1)
+        .and_then(|i| dir.get(i))
+        .expect("`Folder size` is the menu's first row");
+    assert_eq!(
+        above, "Paste inside",
+        "`Folder size` left the directory block it is filed under"
+    );
+
+    let file = row(false);
+    assert!(
+        !file.iter().any(|label| label == "Folder size"),
+        "a file row grew a size row: {file:?}"
+    );
+    assert!(
+        file.iter().any(|label| label == "Open"),
+        "and lost the file menu instead of the row: {file:?}"
+    );
+
+    assert!(
+        !background.iter().any(|label| label == "Folder size"),
+        "the background grew a size row: {background:?}"
+    );
+    assert!(
+        background.iter().any(|label| label == "New folder"),
+        "and lost the background menu instead of the row: {background:?}"
+    );
+}
+
 /// The multi-selection workflow: several rows are ctrl-clicked, then the menu is opened on one of
 /// them. Go's `handlePaneContextMenu` selected the row **only when it was unselected**
 /// (`file-list.js:19-27`), so the set survives and every row of the menu acts on all of them.
@@ -453,6 +525,7 @@ fn right_clicking_a_directory_row_adds_go_directory_block() {
             "Copy inside",
             "Cut inside",
             "Paste inside",
+            "Folder size",
             "Open",
             "Cut",
             "Copy",
@@ -998,8 +1071,8 @@ fn right_clicking_a_breadcrumb_chip_opens_the_folder_menu() {
 
     assert_eq!(
         labels(&harness),
-        ["Open in new tab", "Copy path", "Copy name"],
-        "`showFolderContextMenu`'s three rows, and nothing of the row menu's ladder"
+        ["Open in new tab", "Folder size", "Copy path", "Copy name"],
+        "Go's three rows (`showFolderContextMenu`), plus §11.2's verb on the chip's own directory"
     );
     let open = harness.state().menu.clone().unwrap();
     assert_eq!(
@@ -1044,7 +1117,7 @@ fn the_current_crumb_survives_a_trail_too_deep_for_the_pane() {
     );
     assert_eq!(
         labels(&harness),
-        ["Open in new tab", "Copy path", "Copy name"],
+        ["Open in new tab", "Folder size", "Copy path", "Copy name"],
         "the folder menu, on the segment that is on screen"
     );
 }
