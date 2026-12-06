@@ -731,6 +731,15 @@ fn pasting_a_member_into_a_host_directory_extracts_just_the_member() {
         b"member bytes\n",
         "the member's bytes came along"
     );
+    // The destination pane says so *by itself*: the job invalidates `out`, the invalidation marks the
+    // tab that lists it stale, and the stale pass re-lists it. Nobody has to press F5 to learn that a
+    // paste the shell ran has landed — the one complaint a paste that finishes in milliseconds leaves
+    // behind if the reload is missing, so it is asserted here rather than assumed.
+    common::settle_until(
+        &mut harness,
+        "the destination tab listing the extracted member without a manual refresh",
+        |h| names(&h.state().model.panes[&slot].tabs[1]).contains(&"a.txt".to_string()),
+    );
     assert!(
         !root.join("out").join("box.zip").exists(),
         "the container itself was not copied — the old bug"

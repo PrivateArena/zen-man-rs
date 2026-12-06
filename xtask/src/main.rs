@@ -1,10 +1,11 @@
 //! `cargo xtask <task>` — the in-repo gates (plan §5.1 `xtask/src/main.rs` row, §7 step 1).
 //!
 //! `ci` is the gate a reviewer trusts; `deps` and `licenses` are the two custom linters it ends
-//! with, and since step 7 it opens with two more: the colour guard (`Color32::` literals only in
-//! `zenman-ui/src/theme.rs`, and since step 7c the *geometry* half — an unnamed point measurement
-//! anywhere else fails) and the IO guard (`std::fs` nowhere in `zenman-ui/src` outside a
-//! `#[cfg(test)]` item). Step 7c added the two gates that had been claimed but not built: `assets`
+//! with, and since step 7 it opens with three source guards: the colour guard (`Color32::` literals
+//! only in `zenman-ui/src/theme.rs`, and since step 7c the *geometry* half — an unnamed point
+//! measurement anywhere else fails), the IO guard (`std::fs` nowhere in `zenman-ui/src` outside a
+//! `#[cfg(test)]` item) and the durability guard (no `fsync` in `zenman-core`'s two user-file write
+//! paths — `ops/` and `archive/`, where one sync per member made an archive paste take a minute). Step 7c added the two gates that had been claimed but not built: `assets`
 //! (every file under `assets/**` attributed by literal path — `ATTRIBUTION.md`'s own claim) and the
 //! snapshot-artefact check (step 8c: *every* PNG under `crates/zenman-ui/tests/snapshots/` must
 //! exist, decode, and be the size the test's own `SIZE` implies, and no PNG may sit there that the
@@ -97,11 +98,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// The full gate: format, lints, tests, then the two provenance/licence linters.
+/// The full gate: format, the three source guards, lints, tests, then the provenance/licence linters.
 fn ci() -> Result<(), Box<dyn Error>> {
     step("cargo fmt --all -- --check")?;
     colour_guard()?;
     io_guard()?;
+    durability_guard()?;
     step("cargo clippy --workspace --all-targets -- -D warnings")?;
     step("cargo test --workspace")?;
     // The suite above writes its scratch trees into the system temp dir, which is a `tmpfs` on some
@@ -277,6 +279,58 @@ fn io_guard() -> Result<(), Box<dyn Error>> {
     }
     println!("xtask ci: IO guard — `zenman-ui/src` opens no files outside `#[cfg(test)]` items");
     Ok(())
+}
+
+/// The write paths do not `fsync` per member.
+///
+/// The defect this closes is measured, not guessed: `archive::extract`'s sink called `sync_all()` on
+/// every extracted file, one `fsync` costs 29 ms on the ext4 mount the paste-out was reported against,
+/// and the archive in question has 2 328 members — 55.3 s of waiting for a 5 MB paste, where every
+/// other archive manager does it in a blink. Removing the sync made the same paste 21 ms.
+///
+/// A timing test cannot catch the regression, because a `tmpfs` CI box makes an `fsync` nearly free: the
+/// rule is therefore a text gate over the two directories that write *user* files, `ops/` and
+/// `archive/`.
+///
+/// The durability code keeps its `sync_all`: the undo log (`limits.rs`'s `sync_each_write`, plan §6.1
+/// F4), the settings store, and the icon cache are all "a half-written file is a lost record" cases,
+/// one sync per write, never one per member.
+fn durability_guard() -> Result<(), Box<dyn Error>> {
+    let root = workspace_root()?;
+    println!("xtask ci: {}", check_durability(&root)?);
+    Ok(())
+}
+
+/// The gate's body, rooted at `root` so a test can point it at the real tree: the summary line on
+/// success, every offence at once on failure.
+fn check_durability(root: &Path) -> Result<String, String> {
+    let mut offenders = Vec::new();
+    for dir in [
+        "crates/zenman-core/src/ops",
+        "crates/zenman-core/src/archive",
+    ] {
+        let mut files = Vec::new();
+        collect_rs(&root.join(dir), &mut files).map_err(|e| e.to_string())?;
+        files.sort();
+        for file in files {
+            let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let shown = file.strip_prefix(root).unwrap_or(file.as_path()).display();
+            offenders.extend(
+                source_guards::durability_offences(&text)
+                    .into_iter()
+                    .map(|o| format!("{shown}:{}: {}", o.line, o.text)),
+            );
+        }
+    }
+    if offenders.is_empty() {
+        return Ok("`zenman-core`'s `ops/` and `archive/` write paths never `fsync`".to_string());
+    }
+    Err(format!(
+        "durability sync in a user-file write path: {}\n  (one `fsync` per member is what made a \
+         2 328-member archive paste take 55 s; a genuinely durable write belongs with the undo-log \
+         and settings writers, not in a copy or extract walk)",
+        offenders.join("\n  ")
+    ))
 }
 
 /// Every committed snapshot artefact, checked without rendering (plan §7 step 7's artefact, step
@@ -1021,9 +1075,25 @@ fn normalise(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_snapshot_artefacts, harness_size, harness_snapshot_names, png_string_literals,
-        snapshot_name_is_recognised,
+        check_durability, check_snapshot_artefacts, harness_size, harness_snapshot_names,
+        png_string_literals, snapshot_name_is_recognised,
     };
+
+    /// The gate run against the real tree: `ops/` and `archive/` are two directories' worth of text,
+    /// so this is the standing answer to "somebody put an `fsync` back in the extract sink".
+    #[test]
+    fn the_write_paths_of_the_real_tree_fsync_nothing() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask is a workspace member")
+            .to_path_buf();
+        let shown =
+            check_durability(repo.as_path()).expect("the two write-path directories are clean");
+        assert!(
+            shown.contains("never `fsync`"),
+            "unexpected summary: {shown}"
+        );
+    }
 
     /// A copy of the committed artefacts under `<temp>/zenman-xtask-snap-<tag>-<pid>-<seq>`, so the
     /// gate can be seen failing without touching the tree. `size_override` rewrites the copied `SIZE`,

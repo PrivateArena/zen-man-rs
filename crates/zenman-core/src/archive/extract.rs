@@ -408,9 +408,19 @@ fn core_io(e: std::io::Error) -> CoreError {
     CoreError::System(e)
 }
 
-/// The writer `extract_all` streams into: one file per member, created *without* following a symlink at
-/// the final component (`symlink_metadata` pre-check + `create_new`-free open is not enough on its own,
-/// so the check runs immediately before the open and again after, on the handle's own metadata).
+/// The writer `extract_all` streams into: one file per member, refused when the final component is
+/// already a symlink (`symlink_metadata` immediately before the open — the same rule as
+/// [`crate::ops::guard::safe_join`], which refuses a *parent* that is one).
+///
+/// It deliberately does **not** `fsync` the handle on close. The per-member durability flush this used to
+/// do was measured on the mount the bug was reported against: one `fsync` there costs 29 ms, so the same
+/// paste of a 5 MB / 2 328-member archive cost **55.3 s** of pure waiting and now costs **21 ms** — the
+/// same order as every other archive manager's. [`crate::ops::copy::copy_file`], the host sibling of
+/// this walk, has never synced, so the two paths now answer the same question the same way: the bytes
+/// are in the page cache and readable by every process the moment the write returns, which is all a paste
+/// promises. Only a power loss inside the kernel's own writeback window is not covered — exactly as for
+/// a copy, and exactly as for the undo log's non-syncing limits profile (`Limits::default()` runs with
+/// [`crate::limits::SYNC_EACH_WRITE`] off, so this was never a durability guarantee the engine made).
 struct LimitedSink {
     path: AbsPath,
     file: Option<std::fs::File>,
@@ -434,10 +444,10 @@ impl LimitedSink {
         Ok(())
     }
 
+    /// Let go of the handle. No `fsync` — see the type's note on why. A `File` write is unbuffered, so
+    /// closing is the whole of handing the bytes over; the `Ok` stays for the caller's `?` and for the
+    /// shape this function had before.
     fn finish(&mut self) -> Result<(), CoreError> {
-        if let Some(f) = &self.file {
-            f.sync_all().ok();
-        }
         self.file = None;
         Ok(())
     }

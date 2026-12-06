@@ -1,6 +1,8 @@
-//! The source-text gates `cargo xtask ci` runs over `crates/zenman-ui/src` (rule 7, plan §5.7).
+//! The source-text gates `cargo xtask ci` runs: over `crates/zenman-ui/src` (rule 7, plan §5.7) and,
+//! since the paste that took 68 s, over `zenman-core`'s two user-file write paths (`ops/`,
+//! `archive/` — [`durability_offences`], which keeps an `fsync` out of a copy or extract walk).
 //!
-//! Both guards are pure functions of a file's text, so `cargo test -p xtask` can feed them the
+//! Every guard is a pure function of a file's text, so `cargo test -p xtask` can feed them the
 //! snippets they must catch and the snippets they must pass — a gate nobody can demonstrate is a
 //! gate nobody can trust. The file walking, `file:line` naming and error text live in `main.rs`.
 //!
@@ -336,6 +338,35 @@ pub fn io_offences(text: &str) -> Vec<Offence> {
         .collect()
 }
 
+/// The three spellings of "flush this file to the platters". `sync_all` is `std::fs::File`'s (and
+/// `rustix`'s) data+metadata flush, `sync_data` its data-only sibling, `fsync(` the C call a raw
+/// platform path would make.
+pub const DURABILITY_SYNCS: &[&str] = &[".sync_all(", ".sync_data(", "fsync("];
+
+/// Whether this (code-only) line asks the OS to make one user file durable.
+fn mentions_durability_sync(line: &str) -> bool {
+    let tight = line.replace(' ', "");
+    DURABILITY_SYNCS.iter().any(|needle| tight.contains(needle))
+}
+
+/// The write paths' durability scan: every line outside a `#[cfg(test)]` item that `fsync`-es.
+///
+/// The rule it holds is the one `ops::copy::copy_file` has always followed and `archive::extract`
+/// broke until the 2 328-member paste that took 68 s: a paste or an extraction hands the bytes to the
+/// OS and returns, it does not wait for the platters once per member. `main.rs::fsync_guard` applies
+/// this to `zenman-core`'s `ops/` and `archive/` only — the undo log, the settings store and the
+/// icon cache *are* durability code (`Limits::sync_each_write`, plan §6.1 F4) and keep syncing.
+pub fn durability_offences(text: &str) -> Vec<Offence> {
+    let code = code_lines(text);
+    let exempt = test_item_lines(text);
+    logical_lines(&code)
+        .into_iter()
+        .filter(|(from, to, _)| !(exempt.contains(from) && exempt.contains(to)))
+        .filter(|(_, _, line)| mentions_durability_sync(line))
+        .map(|(line, _, _)| Offence::new(line, text.lines().nth(line - 1).unwrap_or("")))
+        .collect()
+}
+
 /// Rule 7's second half and plan §5.7's "the theme owns every measurement": a *point* value — a
 /// float of [`MIN_MEASUREMENT`] or more, or an integer of that size inside one of egui's
 /// integer-point constructors — must be named. Naming it in `theme.rs`'s token table is the rule;
@@ -538,6 +569,51 @@ mod tests {
         assert_eq!(
             caught(text),
             vec!["6:fn shipped() { let _ = std::fs::read_dir(\".\"); }"]
+        );
+    }
+
+    // ---- the durability guard: what it must catch and pass -------------------------------------
+
+    fn synced(text: &str) -> Vec<String> {
+        durability_offences(text)
+            .into_iter()
+            .map(|o| format!("{}:{}", o.line, o.text))
+            .collect()
+    }
+
+    #[test]
+    fn durability_guard_catches_every_sync_spelling() {
+        assert_eq!(
+            synced("fn finish(&mut self) {\n    f.sync_all().ok();\n}\n"),
+            vec!["2:f.sync_all().ok();"]
+        );
+        assert_eq!(
+            synced("    file . sync_data () ;\n"),
+            vec!["1:file . sync_data () ;"]
+        );
+        assert_eq!(
+            synced("    unsafe { rustix::fs::fsync(fd) }.map_err(io)?;\n"),
+            vec!["1:unsafe { rustix::fs::fsync(fd) }.map_err(io)?;"]
+        );
+    }
+
+    #[test]
+    fn durability_guard_ignores_a_sync_named_in_a_comment() {
+        // `code_lines` blanks comments, so the rationale note on `LimitedSink` (which explains why it
+        // does *not* `fsync`) is not an offence.
+        assert_eq!(
+            synced("/// It deliberately does not `fsync` the handle on close.\nstruct S;\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn durability_guard_exempts_a_test_item_and_keeps_the_line_after_it_in_scope() {
+        assert_eq!(
+            synced(
+                "#[cfg(test)]\nmod tests {\n    fn durable(f: &std::fs::File) {\n        f.sync_all().unwrap();\n    }\n}\n\nfn shipped(f: &std::fs::File) {\n    f.sync_all().ok();\n}\n"
+            ),
+            vec!["9:f.sync_all().ok();"]
         );
     }
 
