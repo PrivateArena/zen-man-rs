@@ -16,7 +16,9 @@ because Go is wrong), `deviated (reason)`, `not built`.
 
 All fourteen are built and all but two are pinned by a named test; where the claim is a test, the test
 name is real and greppable. Two of them changed shape since steps 5-13 wrote the prose below, and those
-rows now say so.
+rows now say so. Rows **16-17** are not observations of Go at all: they are the two behaviours the
+folder-size cache (`docs/size-cache-design.md`) deliberately left behind, numbered here so the ledger
+stays the one place that says where we differ.
 
 | # | Quirk | Verdict | Pinned by |
 |---|---|---|---|
@@ -35,6 +37,8 @@ rows now say so.
 | 13 | VFS write guard is a `.zip/` **substring** test | **fixed** — component-wise, so a real `fake.zip/` directory stays writable | `ops/guard.rs::archive_source_is_vfs_readonly`, `dest_text_guard_is_component_wise` |
 | 14 | `validateDest` rejects any `..` **substring** | **fixed** — normalise, then test containment (so `dotdot..name` is allowed and `../escape` is not) | `path.rs::dotdot_substring_is_fine`, `resolve_rejects_escaping_and_accepts_dotdot_inside`, `archive/extract.rs::plan_resolves_a_dot_dot_inside_a_name_the_way_go_s_false_positive_did_not` |
 | 15 | `clipboard/set` refused **any** archive path with 405 (`api/ops.go:73`), so a copy inside a container was a dead verb; the port's `AbsPath` queue accepted it and then pasted the *container* | **deviation** — a copy out of a store is a read, so the queue holds the member `FsPath` and a paste into a host directory extracts it, re-rooted at the member's own name; the write half of Go's guard survives (`Cut` of a member, and any archive **destination**, are `VfsReadOnly`) | `contract_archive.rs::copying_a_member_queues_the_member_with_its_own_facts`, `…::pasting_a_member_file_extracts_it_not_the_container`, `…::a_member_paste_logs_the_member_string_and_reverts`, `…::a_real_directory_named_like_an_archive_is_still_a_destination`, `zenman-ui/tests/archives.rs::pasting_a_member_into_a_host_directory_extracts_just_the_member` |
+| 16 | Go re-walks a folder from disk every time it is asked its size, whatever it has already cached (`api/dir.go:371-425` never calls `GetCachedDirSize`) | **fixed** — the walk credits a child whose row it believes and does not read it; the totals are the same, the syscalls are not (`docs/size-cache-design.md` §8.2) | `services/dirs.rs::a_second_walk_reads_only_the_directories_it_has_not_measured`, `tests/contract_sizes.rs::a_walked_subtree_is_credited_and_scanned_from_the_rows` |
+| 17 | A `folder_sizes` row is never deleted, so a cached total outlives the folder's contents forever (`api/db.go` has no `DELETE`; `api/ops.go` never names the table) | **fixed** — every mutation deletes the subject, its subtree and its ancestor chain, durably (`docs/size-cache-design.md` §9) | `session.rs::a_paste_invalidates_the_cached_row_and_its_ancestor_chain_in_mirror_and_store`, `…::a_merge_into_a_walked_directory_removes_the_merged_into_subtree_rows`, `…::a_recursive_chmod_invalidates_nothing` |
 
 Two open items sit *beside* the fifteen and are not verdicts on them: the unterminated-`"` filter
 question (plan §6.2's last row, still undecided, pinned on the port side by
@@ -189,6 +193,8 @@ Goldens: `dir-root`, `dir-subdir`, `dir-empty`, `dir-deep`, `dir-sortcase-asc|de
 
 GET only (`:325`; 405 at `:336`). Query `path`. Map response, therefore **alphabetised**: `files_count`, `path`, `size`, `status`. Side effect: it writes `folder_sizes` rows for every subfolder, which is why a later `/api/dir` on the same tree suddenly gains `files_count`. Golden `dir-size-subdir.json`.
 
+**Port.** The fan-out survives — one walk of a root still gives every directory beneath it a row, so a later listing gains `files_count` (`contract_dirs::walking_a_root_gives_a_count_to_every_directory_beneath_it_on_the_next_listing`) — but the rows live in `sizes.redb` (`docs/size-cache-design.md` §3), not in `folder_sizes`, and two behaviours differ from Go: the walk **prunes** on a child it already measured (Go re-walks the whole subtree on every ask; the numbers are identical, the reads are not — `services/dirs.rs::a_second_walk_reads_only_the_directories_it_has_not_measured`), and rows are **deleted** whenever anything mutates inside them (Go never invalidates, which is how a cached total outlived the folder it described; ledger rows 16-17 below). A directory that cannot be read still gets Go's `0 / 0` row, flagged as a lower bound and never trusted again without a re-read.
+
 ### `/api/search` — live (filesystem) search
 
 GET. Query `q`, `path`, `recursive`, `regex`, `limit` (default **500**; `limit <= 0` becomes **1 000 000**, `api/search.go:67-74`). Response struct: `entries`, `total_matched`, `capped` (set at `:220`). `entries` is **`null`** when empty and is **not** dirs-first (`search-live-empty-q.json` lists `a.txt` before `b`). `SearchEntry` here has no `is_symlink`. Errors: 400 missing `q` (`:46`), 404 (`:53`), 400 bad regex (`:57`, `:85`).
@@ -328,6 +334,8 @@ Evidence of the shadow→live swap: **no `files_shadow` / `files_fts_shadow` tab
 Pragmas on the captured file: `journal_mode = delete`, `page_size = 4096`, `user_version = 0`. Go sets **only** `SetMaxOpenConns(1)` (`api/db.go:49`) and issues `PRAGMA wal_checkpoint(PASSIVE)` (`api/search_index_walker.go:250`), which is a **no-op because WAL was never enabled**. A repo-wide grep for `PRAGMA|busy_timeout|synchronous` finds nothing else. `[UNCERTAIN]` `api/db.go` past `:60` was not read, so "no `busy_timeout` anywhere" rests on that grep rather than a full read. Driver name is `"sqlite"` (`api/db.go:44`), i.e. the modernc pure-Go driver — `rusqlite` uses SQLite C, which is a **behavioural change** (locking granularity, FTS5 availability) that step 5's "open the Go db unchanged" test is the gate for.
 
 Column conventions: `name` is lowercased, `name_orig` keeps the original, `ext` is lowercased without the dot, `mtime` is **seconds**, `parent` is an absolute path.
+
+`folder_sizes` is created by our DDL for schema parity and is **never read or written**: `schema::verify` compares our table set against the captured file, so dropping the table would fail the parity gate, while the port's folder-size rows live in `sizes.redb` beside it (`docs/size-cache-design.md` §3). The 31 rows above are Go's, read by `contract_history.rs` from the golden only.
 
 ## Config and session files
 

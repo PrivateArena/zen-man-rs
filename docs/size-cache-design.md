@@ -1,6 +1,6 @@
-# Folder-size cache — design (rev 2)
+# Folder-size cache — design (rev 2.4)
 
-Status: **designed, reviewed, not built**. Rev 2 answers the adversarial review in §19, which found twelve blocking defects in rev 1; §19 lists what changed. Decisions D1-D13 are settled. §17 lists what is deliberately not built.
+Status: **shipped** (`4e74ffd..HEAD`, §20). Rev 2 answered the design review's twelve blockers (§19); every implementation phase was then reviewed against the code it had just written and its findings applied, so §19 (design-time) and §20 (build-time) together are the list of places where the shipped shape differs from the sketch. §17 lists what is deliberately not built.
 
 ## 1. Feature
 
@@ -19,7 +19,9 @@ Legacy: a cached number may be wrong forever, because nothing ever invalidates a
 
 > **A cache row exists ⟹ this process performed no mutation of the bytes inside that directory since the walk that wrote the row, and no watcher event reported one.**
 
-Presence therefore means "believed", absence means "unknown" (`--`). `--` is always preferred to a stale number, so invalidation is allowed to be blunt (§9.3).
+> Presence means "believed" **in every layer that paints a number** — the store, the mirror, and a pane's resolved page. `--` is always preferred to a stale number, so invalidation is allowed to be blunt (§9.3).
+
+The third layer is the one a review had to catch: `Tab.sizes` (§10.2) is a *copy* of the truth, so a refresh pass has to re-ask the rows it already holds and delete the ones the engine no longer answers — `app.rs::resolve_tab_sizes`, `state.rs::loaded_dir_rows`, pinned by `tests/folder_size.rs::a_mutation_inside_a_directory_row_takes_its_number_back` and `…::a_re_measured_row_lands_its_new_number_instead_of_keeping_its_old_one`. A cache you must not trust is a cache that only ever adds.
 
 What that does *not* cover, stated plainly (this is rev 1's §2/§9.4 correction):
 
@@ -232,9 +234,26 @@ Today: `dock_content.rs:220` builds a closure that calls `Session::cached_dir_si
 1. **Core, at page materialisation.** `DirService::page`/`read_page_flat` slice the row set before building entries (`dirs.rs:776-782`: `cursor::page(rows.as_slice(), …)` then `map(build_entry)`), so the page's directory keys are known there. One `sizes.resolve(&keys)` for the page (≤1 000 keys, `limits.dir_page_max`): one mirror lookup per key, and for misses one read transaction with the missing keys sorted so siblings share leaf pages. `build_entry` fills `FileEntry.files_count` from that batch, which *is* Go's behaviour of answering `files_count` only when a cache row exists. Core resolves the whole page because core has no notion of a viewport; the visible window is a UI concept (`virtual_list::show_list`'s `lo..hi`).
 2. **The UI keeps its own page map, not a new `DirPage` field.** `ZenApp` calls `Session::dir_sizes(&[&AbsPath])` once per page materialisation for the **visible window plus a buffer** and stores `Tab.sizes: BTreeMap<AbsPath, FileSizes>`; the frame reads `tab.sizes.get(abs)`. Rev 1's `DirPage.sizes: Vec<Option<FileSizes>>` "aligned with entries" is unsafe: `DirPage` is built in four places (`app.rs:530` for archive listings, `entry.rs:738` `into_page`, `state.rs:464` `empty_page`, and `state.rs:671` `append_page` which extends `entries` and would silently keep the previous page's sizes), the struct derives `PartialEq` so an added field changes what "the same page" means to `jobs_ui`/`perf_frame.rs:106`, and a mis-alignment is a **wrong number**, not a crash. A separate map keyed by path cannot mis-align and is refreshed by construction.
 3. `PaneModel::sizes` (`file_pane.rs:405`) and `SizeLookup` (`entry_row.rs:143`) keep their shape — a lookup the row calls with the entry — so `size_cell` and its tests are untouched; `dock_content.rs:220`'s per-frame engine call disappears, and the row indexes the page map by `order.entry_ix(ix)` (a `RowOrder` index is a *visual* row, `file_pane.rs:205`, not an entry index).
-4. **A landing walk refreshes what is on screen.** `jobs_ui::route` stops discarding `EngineEvent::DirSizeReady` (`jobs_ui.rs:265-269`) and marks the owning tab `sizes_dirty`; the next frame re-resolves the visible window from the mirror (µs) and requests no directory read.
+4. **A landing walk refreshes what is on screen.** `jobs_ui::route` no longer discards `EngineEvent::DirSizeReady`: it marks every tab that could be showing the walked path (`AppModel::mark_sizes_stale`), and `ZenApp::logic` runs `refresh_stale_sizes` *after* the event drain and *before* any painter, so the number lands in the frame the job finished in. A `DirChanged` marks the same set, because a pane whose listing merely **contains** the changed directory as a row has no reason to re-list itself, and the value it holds is the one that just became false (§10.7).
 5. **Status bar.** `RowOrder::selected_items` (`file_pane.rs:297-323`) currently hard-codes `size: None` for directories with a comment saying it is not worth threading; with the tab's map it is one lookup, so a selection of known directories reports real bytes.
 6. Invalidation is the mirror's job and it is synchronous, so `--` reappears on the next frame without waiting for a disk write.
+
+### 10.7 A resolved page is a copy, and a copy has to be re-asked
+
+`Tab.sizes` is a shell-side copy of cache rows, and §2's rule is about the *row*. A copy that only ever grows
+therefore breaks the rule the moment the engine deletes: the row is `None`, the tab still holds `20 B`, and
+the refresh pass cannot fix it because it never asks about a key it already has. That was the shipped
+behaviour until a review ran it - a paste inside a directory that is a row of another tab left the old number
+on screen indefinitely, and a `Recalculate` landed `5020 B` in the engine behind a `20 B` row. So a
+**refresh** re-asks *every* loaded directory row (`Tab::loaded_dir_rows`) and rebuilds the map from the
+answers, dropping what now answers `None`; a page landing keeps asking only what it lacks
+(`unresolved_dir_rows`), which is the same call when the map is empty because a page swap cleared it.
+Deletion is gated on `size_cache().is_ready()`, so a slow `redb` open blanks nothing.
+
+Measured, not assumed: re-asking 10 000 keys costs 6.2 ms on a cold mirror and 3.1 ms warm
+(`SizeReader::read_many` is one read transaction for the whole batch, not 10 000 - the question a review
+asked before this was believed), and a 1 000-row page is under a millisecond. It is paid on a refresh, never
+per frame.
 
 ## 11. Decision D9 — the gesture, the menu, Properties
 
@@ -242,22 +261,22 @@ Today: `dock_content.rs:220` builds a closure that calls `Session::cached_dir_si
 
 Checked against the pinned fork (`egui` rev `6d518fc`, `crates/egui/src/response.rs`): there is no `pressed`/`pressed_by`/`secondary_pressed`; `Flags::CLICKED` is set only on release, so "arm on press, fire at 1.5 s, swallow the later click" is still realisable, through `response.is_pointer_button_down_on()` (set from the press frame onwards, `response.rs:640-652`) **and** `ui.input(|i| i.pointer.button_down(PointerButton::Secondary))` — the response flag alone is button-agnostic.
 
-* `file_pane::row_event` (`file_pane.rs:878-896`) gains: `hit.response.is_pointer_button_down_on() && button_down(Secondary) && entry.is_dir` → `PaneCommand::SizeHold{ key: RowKey, at: Pos2 }`; `secondary_clicked()` → the existing `Context`.
-* **`RowKey`, not `ix`.** `row_id(slot, ix)` is positional (`file_pane.rs:1036-1038`), so a scroll mid-hold hands the response to a different entry; the repo's own rule for queued commands is "an id and not a strip index" (`file_pane.rs:86-88`). `SizeHold`/`FolderSize` carry the `RowKey` (name+mtime, `state.rs` `row_key`) and the pane resolves it to an index each frame, ignoring the command if the row is gone.
+* **Arm on a press, not on a click.** The pinned fork has no `Response::pressed`/`secondary_pressed`, so arming is `hit.response.is_pointer_button_down_on()` **and** a once-per-pane `ui.input(|i| i.pointer.button_down(PointerButton::Secondary))`; the response flag alone is button-agnostic (`response.rs:640-652`, true from the press frame). `file_pane::hold_sight` records a `HoldSight { key, rect, at, is_dir }` for **every** row the pointer is honestly on, because the *debt* below is owed by any press; only `is_dir` rows arm the timer.
+* **A row key, not an index.** `row_id(slot, ix)` is positional, so a scroll mid-hold would hand the response to a different entry; the repo's rule for queued commands is "an id and not a strip index". `SizeHold`/`FolderSize` carry `Tab::row_key(entry)` — the listing-relative path (`state.rs:561`), *not* name+mtime as rev 2 said, which is why `a_row_that_slides_away_cancels_because_the_hold_is_keyed` pins a *scroll*, the case where a name is unchanged and an index is not — and the pane resolves it to an index each frame (`RowOrder::entry_ix_of_key`), ignoring the command if the row is gone. Two rows can share a relative path only in a flat listing where a name repeats across depths; the key space is the listing's own, and the resolution takes the first match.
 * **A right-drag must not start a file drag.** `drag_started()` is button-agnostic, so today a tremor during a hold fires `RowEvent::DndGrab` (`file_pane.rs:895`). Gate it: `drag_started_by(PointerButton::Secondary) == false`, i.e. `drag_started_by(Primary)` (`response.rs:460`).
-* Armed state lives on the pane (`PaneModel::hold: Option<HoldArmed { key, at, started }>`), disarmed by: the button up before the timer (then the menu opens as usual), the pointer leaving the row's rect by more than `HOLD_SLACK`, a page re-list, or a tab switch. Fired ⇒ `hold_consumed`, which makes the following `secondary_clicked` a no-op, mirroring legacy's `isHoldTriggered` menu suppression (`app.js:150-160`).
-* While armed, `ctx.request_repaint_after(HOLD_DURATION - elapsed)` keeps the animation honest without a busy poll.
-* The ring: a 40 px arc growing amber→green beside the cursor, painted in `ZenApp::ui`'s overlay pass beside the tab-group hover flyout. Its size lives in `theme::Tokens` (or a named `const` in the drawing module) because `geometry_guard`/`colour_guard` reject bare measurements below `MIN_MEASUREMENT` and bare colours outside `theme.rs` (`source_guards.rs:24`, `main.rs:190-244`). Legacy's ring is the only reason anyone found the gesture, so it is not decoration.
+* Armed state lives on the **`Pane`**, not on `PaneModel`: `state::Pane::hold: Hold`, because `PaneModel` is rebuilt every frame (`dock_content.rs:225`) and cannot outlive one. `HoldArmed { key, tab, started }` carries the tab it armed in, so a tab switch cancels. The clock is `ui.input(|i| i.time)`, not an `Instant`: it is the seam the sibling `tick_group_hover` already runs on and the one kittest drives, so 1.5 s is six frames and no test sleeps.), disarmed by: the button up before the timer (then the menu opens as usual), the pointer leaving the row's rect by more than `HOLD_SLACK`, a page re-list, or a tab switch. Fired ⇒ `hold_consumed`, which makes the following `secondary_clicked` a no-op, mirroring legacy's `isHoldTriggered` menu suppression (`app.js:150-160`).
+* While armed, `ctx.request_repaint_after(Hold::remaining(now))` keeps the animation honest without a busy poll (the same trick `jobs_ui::keep_polling` uses), and a disarmed pane asks for nothing: `hold_watch` is once per pane per frame, and the only per-row cost is one `row_key()` clone for the single row the pointer is on.
+* The ring: a 40 px arc growing amber→green beside the cursor, painted in `ZenApp::ui`'s overlay pass beside the tab-group hover flyout (`show_size_ring`, fed by a `SizeRing` mailbox the pane fills when the hold arms and the painter clears each frame: position is a *last-sighted* fact, because the release frame reports no row under the pointer). Its measurements and its two colours are `Tokens` fields in both palettes (`hold_ring_diameter`, `hold_ring_stroke`, `hold_ring_start` `#ffcc00`, `hold_ring_done` `#30fb3d` — `app.js:320-341` — plus `hold_ring_track` and `hold_slack`), because the xtask guards reject a bare colour or a sub-`MIN_MEASUREMENT` literal outside `theme.rs`. `epaint` at this rev has no arc primitive, so the arc is a 96-segment polyline.
 
 ### 11.2 The verb
 
 `Command::FolderSize` (label `Folder size`), added to `Command::ALL` and `keymap.rs` with **no default chord** (`Alt+Enter` → Properties already exists; the gesture is the discoverable path), in `menus::file_menu`/`folder_menu` under a `selection && ctx.on_dir` guard. `menus/mod.rs`'s cross-product label tables (`:1753-1850`) and `tests/menus.rs` gain the row; it is an addition, not a Go item, so `xtask parity` is unaffected and `docs/contracts.md` gets a `deviated (added verb)` ledger row.
 
-`ZenApp::run_command(PaneCommand::FolderSize{key})` → `Session::dir_size(path, origin)`: `Receipt::Done` fills the tab's map now; `Receipt::Running{job}` records `Tab.pending_size = Some(key)` and `job → key` so `JobFinished` clears the right entry. A second hold on the same directory finds the running job and adds nothing. Two holds on nested directories are left to overlap: both walks prune on whatever lands first, worst case duplicate work on one subtree.
+`ZenApp::measure_size` → `Session::dir_size(path, origin)`:
 
 ### 11.3 Properties
 
-`properties.rs:189-214` keeps its shape and gains a `Size: calculating…` row while `warming.is_some()` (today it leaves `--` and polls `cached_dir_sizes` every frame) and a `Recalculate` button: `invalidate` the key, then walk. That is the user's escape hatch for §2's hole.
+The shipped Properties (`properties.rs`) does three things rev 1 only sketched: a clean cached row answers `Receipt::Done` **in the frame the card opens**, with no walk at all (including from a previous run); `Size` reads `calculating…` (`CALCULATING`) while a walk runs and the number is **delivered by the event**, not polled — `warm_size` asks once and returns (`origin.is_some()` is the whole guard), so an open card costs the store nothing per frame; and `Recalculate` routes through the dialogs' existing `Answer` to `Session::dir_size_fresh` (`§8.7`'s `prune: false` walk after `note_ops`'s §9.2 delete), which re-opens the card at `calculating…` because `Dialogs::show` closes the slot for every answer. A failed or cancelled walk gives up back to `--` rather than parking on `calculating…`:
 
 ## 12. Decision D10 — what the Size Tree will call (built and tested now, rendered later)
 
@@ -266,13 +285,15 @@ Checked against the pinned fork (`egui` rev `6d518fc`, `crates/egui/src/response
 | Paint `X` and every directory inside it with sizes, no disk reads | `SizeService::subtree(X, limit)` → pre-order `Vec<(SizeKey, SizeRecord)>` | one `range` scan of a pre-order key space; `SizeKey::decode` gives the name |
 | Is that picture complete, and which children still need a walk | `subtree_known(&root)` + `lookup_many(&[&child])` | one flag, then one batched read (F8) |
 | Fill the gaps without re-reading what is known | `dir_size_cached`'s prune rule | §8.2 |
-| "Biggest 200 cached folders" to start a cleanup | `SizeStore::largest(n)` (crate-internal until step 9 routes it through the service/worker, §7) | §13 |
+| "Biggest 200 cached folders" to start a cleanup | `SizeService::largest(n)`, `Session::size_largest` |
 
 `Session::size_subtree(root, limit)` and `Session::size_largest(n)` facades land in this step with contract tests, because an API nobody has called is how you get a bad API. The tree widget, its interaction, and `Grouped`'s interaction stay future work (§17.1).
 
 ## 13. Decision D11 — analytics without SQL, and when to stop
 
-`largest(n)` is a full range scan with a `BinaryHeap<(bytes, SizeKey)>` capped at `n`; `prune_before(epoch)` is a full scan collecting keys then one batched remove. 500 k rows × 32-byte values plus the key pages is hundreds of ms cold on one thread: right for a user-triggered verb run as a `JobKind`, wrong for anything automatic. A secondary index keyed by `(u64::MAX - bytes, key)` doubles write amplification and forces a read of the old size before every upsert; not until the scan is measured to hurt.
+`largest(n)` is a full range scan of the file, merged **by key** with the mirror (the mirror wins a shared key: it is the newer measurement), through a bounded heap capped at `n`, so a directory cannot appear twice in the answer; `prune_before(epoch)` is a full scan collecting keys to delete and then one batched remove. 500 k rows × 32-byte values plus the key pages is hundreds of ms cold on one thread, which is right for a user-triggered verb and wrong for anything automatic. A secondary index keyed by `(u64::MAX - bytes, key)` doubles write amplification and forces a read of the old size before every upsert; not worth it until the scan is measured to hurt.
+
+Both are exposed on `Session` (`size_largest`, `size_prune_before`), which is where §7's thread rule becomes the caller's job: `largest` is a read scan, safe on a job's thread and not in a frame, and its doc says so; `prune_before` opens a **write** transaction and `begin_write` blocks, so `SizeService::prune_before` hands it to the worker (`SizeMsg::Prune { epoch, ack }`) and waits for the ack rather than freezing a paint. The worker commits first and then prunes, so a queued walk row cannot hide from the scan or be re-published behind the delete. Nothing in the shell calls either yet, and no `JobKind` wraps them: the constraint is carried by the worker routing and the doc comment until a verb needs one.
 
 ## 14. Decision D12 — failure, growth, startup
 
@@ -352,6 +373,7 @@ Two deliberate deviations get ledger rows: **the walk prunes on cached children*
   and `Immediate`-commit an **empty** batch (an fsync per tick, forever); `Worker::commit` now skips an
   empty batch unless a lazy batch is still un-promised (`BatchReport::durable` tells the worker when), so a
   flush pays at most one promotion per lazy batch — `an_idle_flush_promotes_a_lazy_batch_once_and_then_costs_nothing`.
+* **Adversarial review of the two UI phases (rev 2.3 → rev 2.4)** — three blockers, all shipped fixes in `9d07ec4`: `Tab.sizes` was insert-only, so a tab painted a number the engine had already deleted and the refresh pass could not correct it (§10.7, with the re-resolve cost measured at 6.2 ms/3.1 ms for 10 000 keys); `SizeService::largest` merged the file and the mirror without key identity, returning mirrored rows twice; and the `Folder size` row the chip menu gained was refused by `dispatch_folder` with a warning toast - three tests pinned its label and none clicked it, which is the lesson. Five more: the click dead zone is now paid for file rows and the background band too, a fresh press no longer inherits the previous gesture's `consumed` flag, `SizeKey::host_abs` no longer claims a Windows key decodes on unix, and three tests that could not fail were renamed or rewritten. Its eight doc findings are the edits above; the two claims it was asked to check (`Session::open` hard-wiring `OsDirRead`, and `size_cell`'s text being absent from the accessibility tree - which also means `tests/file_pane.rs`'s `undefined` assertion has never asserted anything) are both true and recorded in §17.
 * **Adversarial code review of the walk rewrite (rev 2.2 → rev 2.3)** — no blocker; six fixes, all
   applied. `DirSizeOpts` gained `prune: bool` (default `true`, so every existing caller is unchanged),
   because §8.7's cache-disabled form of the walk did not exist and its absence cost two real things: the
@@ -375,3 +397,30 @@ Two deliberate deviations get ledger rows: **the walk prunes on cached children*
   per-directory map, and the measurement is 63.9 MB for a 1 M-entry root's list plus +144 MB of `child_rows`
   temporaries when its children are all directories (§8.1 now quotes the bound, and §17.8 records the
   cheaper frame that would buy it back, unbuilt).
+
+## 20. What shipped
+
+Six commits, each gated by `cargo xtask ci` (and each reviewed against its own diff before the next):
+
+| Commit | §16 step | What went in |
+|---|---|---|
+| `4e74ffd` | - | this document |
+| `25c41e0` | 1-2 | `store/sizes.rs` (the `redb` seam, `SizeKey`, `SizeRecord`), `services/sizes.rs` (mirror, ring, worker), the four `Limits` fields, `redb` in the workspace and in `cross_target::PLATFORM_DEPS` |
+| `1c1c2e6` | 3 | `SizeService` is the engine's only size cache; the page build resolves `files_count`; the pane reads `Tab.sizes`; the per-frame engine call is gone |
+| `57f0366` | 5 | the `Session::note_index`/`note_index_all` funnel, `claim_mutating` before the change, `note_self_write` for the app's own writes, §9.5's denials |
+| `633a6e5` | 4 | the `SizeFrame` walk, the descendant fan-out, the prune, `F_SUBTREE_KNOWN`/`F_PARTIAL`/`F_FROM_CACHE`, `DirSizeOpts::prune` |
+| `e81b9e1` | 6 | the hold, `Command::FolderSize`, the menu row, the ring, egui's click-dead-zone debt |
+| `ec420d8` | 7, 9 | Properties' `calculating…`/`Recalculate`, the §12 facades, `contract_sizes.rs` |
+| `9d07ec4` | review | §10.7's re-ask, `largest`'s key merge, the chip menu's arm, the debt for a file row and the background band |
+
+Deviations from §16, all reviewed:
+
+1. **Steps 4 and 5 swapped** (see the rev-2.2 note above), so invalidation preceded the fan-out; a fan-out whose rows nothing deleted would have made legacy's permanent-wrong-number durable on purpose.
+2. `dir_size` stayed one function taking `DirSizeOpts` instead of growing a `dir_size_cached` twin; `prune: false` (§8.7) is the knob that makes the cache-disabled walk exist.
+3. The hold's state lives on `state::Pane` and its clock is egui's (`§11.1`), not `PaneModel` + `Instant`.
+4. No `JobKind` wraps `largest`/`prune_before` (§13), because nothing in the shell asks for them yet.
+5. The fan-out is measured, not asserted: 20 721 directories cold in 72 ms, the same tree warm in 73 µs over **one** `read_dir` (`tests/perf_size_walk.rs`, printing rather than timing-asserting).
+6. Three of the review's probes found real defects that are now pinned by tests rather than prose: an insert-only `Tab.sizes` (§10.7), a `largest` that merged without key identity, and a `Folder size` row the dispatcher refused with a toast. The last one is why the chip-menu case in `tests/menus.rs` clicks the row instead of listing labels.
+7. `docs/contracts.md` gained ledger rows 16-17 (the prune, the invalidation) and a paragraph under §*`/api/dir/size`*; §*SQLite storage* now says plainly that `folder_sizes` is created for schema parity and never written.
+
+Still open, in order of likely need: the Size Tree itself (§17.1, and §12 exists for it), archive-member sizes (§17.2, which needs an `ar:` write path, since only `DirService` records rows today), `DirChanged::Modified` from the watcher (§17.5, the one step that would shrink §2's external-write hole), and a Settings panel for the cache (§17.4).
