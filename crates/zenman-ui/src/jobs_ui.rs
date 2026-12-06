@@ -100,6 +100,25 @@ impl JobsUi {
             if matches!(event, EngineEvent::IndexChanged { .. }) {
                 crate::dialogs::search_manager::notify(app);
             }
+            // §11.3: the open Properties card answers its `calculating…` row from these two events,
+            // because the walk's number travels inside them (`DirSizeReady` carries the
+            // `DirSizeStat`; the terminal `JobFinished` says when there will be none). The card
+            // therefore never reads the size cache to find out whether it may stop waiting — the
+            // poll this replaces cost a `redb` read transaction every frame the dialog was open.
+            match &event {
+                EngineEvent::DirSizeReady { path, stat } => {
+                    crate::dialogs::properties::size_answered(app, path, stat);
+                }
+                EngineEvent::JobFinished {
+                    kind: JobKind::DirSize,
+                    origin,
+                    outcome,
+                    ..
+                } if !matches!(outcome.status, JobStatus::Done) => {
+                    crate::dialogs::properties::walk_aborted(app, *origin);
+                }
+                _ => {}
+            }
             let notices = route(&mut app.jobs, &mut app.model, event);
             for (level, text) in notices {
                 app.notices.post(level, text);

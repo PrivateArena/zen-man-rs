@@ -9,10 +9,32 @@
 //! Two rules decide what a row says:
 //!
 //! * **D11 (unknown is not zero).** A field the engine has not answered prints `--`. A directory's
-//!   size is the live case: the walk is a job, so the dialog opens with `--` and rewrites the row when
-//!   the cached [`DirSizeStat`](zenman_core::services::dirs::DirSizeStat) appears. It never guesses `0`.
-//! * **No size arithmetic in the UI.** Every number here came from `Session`; the dialog only formats
-//!   bytes with the one formatter the shell has ([`format_size`](crate::widgets::disk_meter::format_size)).
+//!   size is the live case: the walk is a job, so the dialog opens with `--`, reads
+//!   `calculating…` while the walk runs, and rewrites the row when the answer arrives. It never
+//!   guesses `0`.
+//! * **No size arithmetic in the UI.** Every number here came from `Session`; the dialog only
+//!   formats bytes with the one formatter the shell has ([`format_size`](crate::widgets::disk_meter::format_size)).
+//!
+//! # Who answers the size row (design §11.3)
+//!
+//! The card asks the engine **once** — [`PropertiesDialog::warm_size`], on the first logic pass
+//! after it opens — and never asks again on its own:
+//!
+//! * a **clean cache row answers on the spot** (`Session::dir_size`'s `Receipt::Done`), which
+//!   includes a row written by an earlier run of the program: that is what the folder-size cache
+//!   exists for (§1.2), and it is why the row no longer waits for a walk it does not need;
+//! * a **walk that has to run** puts the row at `calculating…`, and the row is cleared by the
+//!   engine's own event — `EngineEvent::DirSizeReady` (or a `JobFinished` that ended without an
+//!   answer) is delivered to [`size_answered`] / [`walk_aborted`] from [`crate::jobs_ui`], because
+//!   the broadcast carries the `DirSizeStat`. The previous shape polled `cached_dir_sizes` every
+//!   frame while the walk ran, which cost a `redb` read transaction per frame on a row that could
+//!   only repaint the same word;
+//! * **`Recalculate`** is the card's one verb ([`recalculate`], answering `Choice::Recalculate` in
+//!   [`ZenApp::answer`](crate::app::ZenApp::answer)): [`Session::dir_size_fresh`](zenman_core::session::Session::dir_size_fresh)
+//!   forgets the key, its subtree and its ancestor chain (§9.2's shape) and re-walks with
+//!   `prune: false` (§8.7), which is the only walk that can re-measure a directory whose *children*
+//!   have rows. A directory the cache has never seen gets the button too: it is the same verb as
+//!   the hold, and the hold works on an un-cached folder.
 //!
 //! # Archive entries
 //!
@@ -38,6 +60,11 @@ use crate::widgets::disk_meter::format_size;
 
 /// What a `--` means in the as-yet unanswered fields (plan D11, spelled once).
 const UNKNOWN: &str = "--";
+
+/// The `Size` row while the engine is measuring (§11.3). `--` reads as "no size", and a card that
+/// cannot tell "busy" from "unknown" is the reason the row was worth adding: the walk is a job on a
+/// worker thread, and a home directory is not a frame's work.
+const CALCULATING: &str = "calculating…";
 
 /// One label/value line.
 #[derive(Clone, Debug)]
@@ -95,12 +122,16 @@ pub struct PropertiesDialog {
     pub rows: Vec<PropRow>,
     /// Why the rows are missing (a listing/props failure), shown inline — never an empty dialog.
     pub status: Option<String>,
-    /// The directory whose size is still walking, and the row its answer rewrites.
+    /// The directory whose size is still walking, and the row its answer rewrites. Cleared by
+    /// [`Self::apply_size`] (a number arrived) or [`Self::give_up`] (the walk ended without one);
+    /// while it is set the `Size` row reads [`CALCULATING`] (§11.3).
     pub warming: Option<(AbsPath, usize)>,
     /// The warming job, for the shell's job strip.
     #[allow(dead_code)]
     pub job: Option<JobId>,
-    /// The origin the size job answers to (`None` until one is running).
+    /// The origin the size job answers to (`None` until one is running). Doubles as the "already
+    /// asked" marker: [`Self::warm_size`] asks the engine exactly once per card, and the answer
+    /// comes back through [`size_answered`], not through a poll.
     pub origin: Option<Origin>,
 }
 
@@ -108,7 +139,11 @@ impl PropertiesDialog {
     /// A dialog over a filesystem path.
     #[must_use]
     pub fn local(slot: PaneSlot, abs: AbsPath, entry: Option<FileEntry>) -> Self {
-        let is_dir = entry.as_ref().is_some_and(|e| e.is_dir);
+        // A local subject with no row behind it is the directory the pane is *showing*, which
+        // `base_rows` already prints as `Directory`: it is a directory, so it gets a directory's
+        // size question (the walk, the `calculating…` row and the `Recalculate` verb) rather than
+        // a file's `--` forever.
+        let is_dir = entry.as_ref().is_none_or(|e| e.is_dir);
         let mut rows = base_rows(&Subject::Local {
             abs: abs.clone(),
             entry: entry.clone(),
@@ -184,46 +219,87 @@ impl PropertiesDialog {
         }
     }
 
-    /// Ask the engine for a directory's size, and take the answer from the cache afterwards
-    /// (`Session::dir_size` warms the very cache `cached_dir_sizes` reads).
+    /// Ask the engine for a directory's size, **once**, and take the answer from the cache
+    /// afterwards (`Session::dir_size` warms the very cache its own `Receipt::Done` answers from).
+    ///
+    /// The frame after the first this function does nothing at all: `origin` is the "already asked"
+    /// marker, and the number arrives through [`size_answered`] when the walk's broadcast does. The
+    /// version this replaces called `cached_dir_sizes` on every frame while the walk ran, which is a
+    /// store read transaction per frame for a row that could only repaint the same word (§11.3, and
+    /// §10's rule that the read path owns the reads).
     pub fn warm_size(&mut self, app: &mut ZenApp) {
         let Some((path, _)) = self.warming.clone() else {
             return;
         };
-        if self.origin.is_none() {
-            let origin = app.session.next_origin();
-            match app.session.dir_size(&path, origin) {
-                Receipt::Done(stat) => self.apply_size(&stat),
-                Receipt::Running { job, origin: o } => {
-                    if let Some(info) = app.session.job_info(job) {
-                        app.jobs.track(info, Some(self.slot), None);
-                    }
-                    self.job = Some(job);
-                    self.origin = Some(o);
-                }
-            }
+        if self.origin.is_some() {
+            // Asked already, and the answer has not come yet: `calculating…`, and no engine call.
+            return;
         }
-        // A finished walk (this frame's `Done`, or one that completed while the dialog was open)
-        // answers from the cache; `None` keeps the honest `--`.
-        if self.warming.is_some() {
-            let stat = app.session.cached_dir_sizes(&[path]).pop().flatten();
-            if let Some(stat) = stat {
-                self.apply_size(&stat);
+        let origin = app.session.next_origin();
+        match app.session.dir_size(&path, origin) {
+            // A clean row — possibly written by an earlier run of the program, which is the point of
+            // the feature (§1.2) — answers in the frame the card opened.
+            Receipt::Done(stat) => self.apply_size(&stat),
+            Receipt::Running { job, origin } => {
+                if let Some(info) = app.session.job_info(job) {
+                    app.jobs.track(info, Some(self.slot), None);
+                }
+                self.job = Some(job);
+                self.origin = Some(origin);
+                // §11.3's explicit state: the walk is running, and the row says so instead of
+                // leaving the reader to tell "measuring" from "no size".
+                self.set_size_row(CALCULATING, None);
             }
         }
     }
 
     /// Rewrite the size row from a real answer.
     fn apply_size(&mut self, stat: &DirSizeStat) {
-        if let Some((_, ix)) = self.warming {
-            if let Some(row) = self.rows.get_mut(ix) {
-                row.value = format_size(stat.bytes);
-            }
-            if let Some(row) = self.rows.get_mut(ix + 1) {
-                row.value = stat.files_count.to_string();
-            }
-        }
+        self.set_size_row(&format_size(stat.bytes), Some(stat.files_count));
         self.warming = None;
+    }
+
+    /// The walk ended without an answer (failed, or cancelled): the row goes back to the honest
+    /// `--`, because a `calculating…` that will never land is a promise the shell cannot keep —
+    /// and `--` is what D11 says about a number the engine does not have.
+    fn give_up(&mut self) {
+        // The `Files` row was never filled (an answer arrives for both rows together, or not at
+        // all), so only the row that said `calculating…` has to be taken back to `--`.
+        self.set_size_row(UNKNOWN, None);
+        self.warming = None;
+    }
+
+    /// Write the two size rows by index. `files == None` leaves the `Files` row alone — which is the
+    /// `calculating…` and `give_up` case, where there is no count to tell — and `Some(0)` writes a
+    /// real zero, because a walked empty directory has *measured* nothing inside it (D11 cuts both
+    /// ways: unknown is not zero, and a measured zero is not unknown). The one place that knows
+    /// where the rows live.
+    fn set_size_row(&mut self, value: &str, files: Option<u64>) {
+        let Some((_, ix)) = self.warming else {
+            return;
+        };
+        if let Some(row) = self.rows.get_mut(ix) {
+            row.value = value.to_string();
+        }
+        if let Some(files) = files
+            && let Some(row) = self.rows.get_mut(ix + 1)
+        {
+            row.value = files.to_string();
+        }
+    }
+
+    /// The subject a `Recalculate` may re-measure: a local **directory**, whether or not the cache
+    /// has ever seen it (§11.3 — the same verb as the hold, and the hold works on an un-cached
+    /// folder). Not a file (its row already carries its size, §1.7) and not a member (archive sizes
+    /// are §17.2, not built).
+    #[must_use]
+    pub fn recalc_target(&self) -> Option<AbsPath> {
+        match &self.subject {
+            Subject::Local { abs, entry } if entry.as_ref().is_none_or(|e| e.is_dir) => {
+                Some(abs.clone())
+            }
+            _ => None,
+        }
     }
 
     /// Draw it; `Some(answer)` once closed. The size answer arrives through [`tick`], which is the
@@ -231,12 +307,17 @@ impl PropertiesDialog {
     pub fn show(&mut self, ui: &mut Ui, tokens: &Tokens) -> Option<Answer> {
         let escape = consume_key(ui, Key::Escape);
         let mut close = escape;
+        let mut recalculate = false;
         let width = tokens.action_log_width;
         let rows = self.rows.clone();
         let status = self.status.clone();
+        // The card's one verb besides closing: a local directory, whether or not the cache has ever
+        // seen it (§11.3).
+        let target = self.recalc_target();
         let kind = DialogKind::Properties {
             slot: self.slot,
             path: self.subject.display(),
+            subject: target.clone(),
         };
         Area::new(ui.scope_id().with("zenman-properties"))
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -261,14 +342,33 @@ impl PropertiesDialog {
                         ui.label(RichText::new(status).color(tokens.danger));
                     }
                     ui.separator();
-                    if ui
-                        .button(RichText::new("Close").color(tokens.text_main))
-                        .clicked()
-                    {
-                        close = true;
-                    }
+                    // The two-button row of `dialogs::prompt`: the verb the user came for first, the
+                    // dismissal after it, both in the theme's own colours and no measurement here.
+                    ui.horizontal(|ui| {
+                        if target.is_some()
+                            && ui
+                                .button(RichText::new("Recalculate").color(tokens.text_main))
+                                .clicked()
+                        {
+                            recalculate = true;
+                        }
+                        if ui
+                            .button(RichText::new("Close").color(tokens.text_main))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
                 });
             });
+        // The pointer outranks the key it happened to share a frame with: `Recalculate` is a request,
+        // and [`recalculate`] re-opens the same card one frame later, so the user never sees it go.
+        if recalculate {
+            return Some(Answer::Button {
+                kind,
+                choice: Choice::Recalculate,
+            });
+        }
         if close {
             return Some(Answer::Button {
                 kind,
@@ -277,6 +377,89 @@ impl PropertiesDialog {
         }
         None
     }
+}
+
+/// §11.3's `Recalculate`: forget the cached rows, ask for a fresh measurement, and put the card back
+/// on screen with its `Size` row at [`CALCULATING`].
+///
+/// The card is **rebuilt** rather than kept open, because the button's press is an [`Answer`] and an
+/// answer closes the dialog — [`super::Dialogs::show`] has one rule for every card, and a card that
+/// closes the shell's modal slot on the way out cannot also stay in it. The rebuild is the same card
+/// from the user's side (same subject, same rows, same `Area` id, one frame later), and it keeps the
+/// rule that matters: the `Session` call happens in the answer seam, not inside a draw.
+pub fn recalculate(app: &mut ZenApp, slot: PaneSlot, abs: AbsPath) {
+    let origin = app.session.next_origin();
+    let entry = row_for(app, slot, &abs);
+    let mut dialog = PropertiesDialog::local(slot, abs.clone(), entry);
+    match app.session.dir_size_fresh(&abs, origin) {
+        // A fresh walk is a job by construction (§8.7), so `Done` here is the surprise rather than
+        // the plan — but the number is the right one to paint either way.
+        Receipt::Done(stat) => dialog.apply_size(&stat),
+        Receipt::Running { job, origin } => {
+            if let Some(info) = app.session.job_info(job) {
+                app.jobs.track(info, Some(slot), None);
+            }
+            dialog.job = Some(job);
+            dialog.origin = Some(origin);
+            dialog.set_size_row(CALCULATING, None);
+        }
+    }
+    // The slot is free by now (`Dialogs::show` cleared it before the answers were dispatched), so a
+    // refusal here would mean a *different* card opened in the same frame — which is the caller's
+    // business to keep, not this one's to overwrite. Hence the discarded `bool`, not a silent
+    // failure: the walk runs regardless, and the listing's row is the other half of the answer.
+    let _ = app.open_dialog(Dialog::Properties(dialog));
+}
+
+/// Deliver a finished walk to the open card (§11.3). The number arrives **with the event** —
+/// `EngineEvent::DirSizeReady` carries the [`DirSizeStat`] — so the card never reads the cache to
+/// find out whether it may stop waiting, which is what a frame must not do.
+pub fn size_answered(app: &mut ZenApp, path: &AbsPath, stat: &DirSizeStat) {
+    amend(app, |dialog| {
+        if dialog
+            .warming
+            .as_ref()
+            .is_some_and(|(waiting, _)| waiting == path)
+        {
+            dialog.apply_size(stat);
+        }
+    });
+}
+
+/// The walk the card waits for ended without an answer (failed, cancelled): the row goes back to
+/// [`UNKNOWN`], because a `calculating…` that will never land is a promise the shell cannot keep.
+/// The failure itself is the job strip's toast ([`crate::jobs_ui`]), not this card's message.
+pub fn walk_aborted(app: &mut ZenApp, origin: Origin) {
+    amend(app, |dialog| {
+        if dialog.origin == Some(origin) {
+            dialog.give_up();
+        }
+    });
+}
+
+/// Run `f` on the open Properties card, if one is open (the same `take`/`put` rule as [`tick`]: the
+/// frame's owner is [`ZenApp`], and a dialog that needs it must be lifted out between the two).
+fn amend(app: &mut ZenApp, f: impl FnOnce(&mut PropertiesDialog)) {
+    if !matches!(app.dialogs.active(), Some(Dialog::Properties(_))) {
+        return;
+    }
+    let Some(Dialog::Properties(mut dialog)) = app.dialogs.take() else {
+        return;
+    };
+    f(&mut dialog);
+    app.dialogs.put(Dialog::Properties(dialog));
+}
+
+/// The listing's row for `abs`, when the pane still shows one: it is where the card's
+/// Permissions/Modified rows come from, and its absence is the pane's own directory (which
+/// `base_rows` prints as a `Directory` with unknown dates).
+fn row_for(app: &ZenApp, slot: PaneSlot, abs: &AbsPath) -> Option<FileEntry> {
+    let tab = app.model.panes.get(&slot)?.active_tab()?;
+    tab.entries
+        .entries
+        .iter()
+        .find(|entry| tab.row_abs(entry).as_ref() == Some(abs))
+        .cloned()
 }
 
 /// One row, tersely.
@@ -354,8 +537,10 @@ fn push_size_rows(rows: &mut Vec<PropRow>, entry: Option<&FileEntry>, is_dir: bo
 }
 
 /// Poll the open Properties dialog once per frame (the shell's `logic`, next to the job drain):
-/// a directory's size is a job, and this is the half that turns the finished walk into a number on
-/// the row — the drawing half never touches the engine.
+/// the frame that opens the card asks the engine for a directory's size, and **only** that frame —
+/// the answer is delivered by [`size_answered`] from the event drain, because a frame must not read
+/// the size cache to find out whether a walk has finished (§11.3; the drawing half never touches
+/// the engine either).
 pub fn tick(app: &mut ZenApp) {
     // Ask before lifting: `take` removes, and a lifted prompt the caller does not put back is a
     // dialog that vanished on a frame that only meant to look at it.

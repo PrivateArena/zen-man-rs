@@ -39,6 +39,11 @@ pub enum Choice {
     /// rather than a re-used `Ok`, because a card with two affirmative answers must never have to
     /// guess which one the pointer landed on.
     Permanent,
+    /// Properties' `Recalculate` (design §11.3): the same verb as the hold, asked from the card.
+    /// Named rather than re-using `Ok` because the shell must be able to tell "the user wanted a
+    /// fresh measurement" from "the user wanted the card gone" — one closes the dialog, the other
+    /// closes it and re-opens it in the `calculating…` state.
+    Recalculate,
 }
 
 /// One button of a confirm.

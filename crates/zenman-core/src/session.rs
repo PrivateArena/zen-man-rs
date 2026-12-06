@@ -1322,6 +1322,63 @@ impl Session {
         Receipt::Running { job: id, origin }
     }
 
+    /// A **fresh** measurement of one directory: the cached rows are deleted first, and the walk
+    /// that follows re-reads every directory beneath the root (§11.3's `Recalculate`, §8.7's
+    /// `prune: false` — the two halves of §2's manual repair, which is what the design's escape
+    /// hatch has to be made of).
+    ///
+    /// Two steps, in this order, and the order is the point:
+    ///
+    /// 1. **Forget.** [`SizeService::note_ops`] with one [`IndexOp::Refreshed`] for `path` *is*
+    ///    §9.2's delete triple — the key, its whole subtree range, and every strict ancestor — so a
+    ///    reset travels the same road a mutation's invalidation does rather than inventing a second
+    ///    delete path. The mirror drops now (so the row reads `--` on the next frame), the durable
+    ///    deletes are queued `Immediate`, and [`SizeService::flush`] makes them real *before* the
+    ///    walk starts: a number the user has just declared untrustworthy must not be the number a
+    ///    crash resurrects. The op goes to the size cache only, never through [`Self::note_index`]:
+    ///    nothing changed on disk, and the user's search index has no business learning about a
+    ///    measurement (§9.5's `note_self_write` is the same sizes-only note for the same reason).
+    /// 2. **Re-walk.** A [`JobKind::DirSize`] job whose [`DirSizeOpts`] carry `prune: false`: the
+    ///    pruning walk *credits* a child's
+    ///    clean row instead of reading it, which is precisely the behaviour a repair must not have —
+    ///    the one row the caller distrusts would be the one row not re-measured. It is a job for the
+    ///    same reason [`Self::dir_size`]'s walk is: a fresh walk of a home directory is not a
+    ///    frame's work. Every directory it visits gets its row back (§15's fan-out), so this is also
+    ///    the verb that re-seeds the cache after a `size_cache_max_age` expiry.
+    ///
+    /// Because step 1 deleted the row, the answer is always [`Receipt::Running`]; the number arrives
+    /// as [`EngineEvent::DirSizeReady`] like any other walk's, and `Receipt::Done` here is kept in
+    /// the type only so this method stays a drop-in beside [`Self::dir_size`].
+    #[must_use]
+    pub fn dir_size_fresh(&self, path: &AbsPath, origin: Origin) -> Receipt<DirSizeStat> {
+        // Step 1 (§9.2's shape, §9.5's sizes-only note), durable before the walk (§9.3: losing a
+        // delete is the wrong number, so this one is not left in a queue).
+        self.inner
+            .sizes
+            .note_ops(std::slice::from_ref(&IndexOp::Refreshed {
+                path: path.clone(),
+            }));
+        self.inner.sizes.flush();
+        // Step 2 (§8.7's trust walk).
+        let dirs = Arc::clone(&self.inner.dirs);
+        let path = path.clone();
+        let label = format!("Size of {path}");
+        let spec = JobSpec::new(self.inner.jobs.next_id(), JobKind::DirSize, label, origin);
+        let id = spec.id;
+        self.inner.jobs.attach(spec, move |cancel, progress| {
+            let opts = DirSizeOpts {
+                prune: false,
+                ..DirSizeOpts::default()
+            };
+            let stat = dirs.dir_size(&path, &opts, cancel, progress)?;
+            Ok(JobResult::done(
+                stat.clone(),
+                format!("{} file(s), {} B", stat.files_count, stat.bytes),
+            ))
+        });
+        Receipt::Running { job: id, origin }
+    }
+
     /// The synchronous form of the size walk: no cache **lookup of its own root** (the walk runs
     /// now, whatever the root's row says), no job, and the caller's own cancel token and progress
     /// sink. This is what a job body calls, and what `dir_size_matches_go` compares against the
@@ -1386,6 +1443,73 @@ impl Session {
             .into_iter()
             .map(|row| row.map(SizeRecord::sizes))
             .collect()
+    }
+
+    /// §12's Size Tree read: `root` and every directory beneath it that has a row, **pre-order**,
+    /// capped at `limit` rows.
+    ///
+    /// The rows come from the cache alone — one range scan of a pre-order key space (§12's "no disk
+    /// reads" promise: the *filesystem* is never asked, and `DirService`'s page cache is not
+    /// consulted). The service merges its mirror over the file, so a walk that landed a moment ago is
+    /// in the answer before its batch is durable.
+    ///
+    /// Two decisions worth reading twice:
+    ///
+    /// * **The root itself is in the list** when it has a row (§12: "paint `X` and every directory
+    ///   inside it"), and the order is the tree's, not the filesystem's: a parent is followed by its
+    ///   children, so a renderer can indent by counting components of the returned path.
+    /// * **A key that names no host path is dropped**, not guessed at. [`SizeKey::host_abs`] is
+    ///   `None` for an `ar:` row (§1.8: members are not walked, so a host subtree can never contain
+    ///   one, and a foreign key is not this tree's business), for a malformed escape, and for §4
+    ///   rule 7's Windows-spelled-on-unix key. There is no path to paint for such a row, and
+    ///   inventing one is the wrong-number failure mode §2 exists to forbid; the row itself stays in
+    ///   the cache and still prunes (§8.2). `limit` counts the rows **scanned**, so a dropped row
+    ///   costs a slot and the answer can be shorter than `limit`.
+    ///
+    /// Completeness is a different question, and [`Self::size_subtree_known`] is the only honest
+    /// answer to it: a `false` means a child has no row, so the picture below is a forest, not a
+    /// tree.
+    #[must_use]
+    pub fn size_subtree(&self, root: &AbsPath, limit: usize) -> Vec<(AbsPath, SizeRecord)> {
+        self.inner
+            .sizes
+            .subtree(&SizeKey::host(root), limit)
+            .into_iter()
+            .filter_map(|(key, record)| key.host_abs().map(|path| (path, record)))
+            .collect()
+    }
+
+    /// `true` when `root`'s row promises that **every** directory child of it has a row too
+    /// (§6/D6), i.e. one [`Self::size_subtree`] scan is a complete picture. `false` covers both "a
+    /// child has no row" and "there is no row at all", and the caller's next question is
+    /// [`Self::dir_sizes`] for the children it can name (§12's second table row).
+    #[must_use]
+    pub fn size_subtree_known(&self, root: &AbsPath) -> bool {
+        self.inner.sizes.subtree_known(&SizeKey::host(root))
+    }
+
+    /// The `n` biggest directories the cache knows about, descending by bytes, ties in pre-order
+    /// (§13's "biggest 200 cached folders" verb). The answer is the union of the file and the
+    /// mirror, and allocation is per survivor, not per scanned row.
+    ///
+    /// **Call from a job, never from a frame:** this is a full range scan, which §13 measures at
+    /// hundreds of milliseconds cold — right for a user-triggered scan, wrong for anything automatic
+    /// or periodic. It is a *read*, so §7 allows the caller's own thread (no write transaction is
+    /// opened, and no read snapshot escapes the call).
+    #[must_use]
+    pub fn size_largest(&self, n: usize) -> Vec<(SizeKey, SizeRecord)> {
+        self.inner.sizes.largest(n)
+    }
+
+    /// Delete every cached row older than `epoch` (unix seconds, the clock `walked_at` stores) and
+    /// answer with the number of rows the cache lost (§13's other user-triggered verb).
+    ///
+    /// **Call from a job**: unlike [`Self::size_largest`] this deletes, and `redb`'s `begin_write`
+    /// *blocks* (§7), so the write runs on the size cache's own worker thread and this call waits
+    /// for it — one write transaction, one fsync, after whatever the walk had queued. The mirror is
+    /// trimmed synchronously first, so a pruned row reads `--` from the frame that asked.
+    pub fn size_prune_before(&self, epoch: i64) -> usize {
+        self.inner.sizes.prune_before(epoch)
     }
 
     /// The folder-size cache itself (`Session` owns it; `DirService` lists through the same `Arc`).

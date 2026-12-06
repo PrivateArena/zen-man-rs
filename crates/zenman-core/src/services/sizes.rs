@@ -49,7 +49,8 @@ use crate::index::intent::IndexOp;
 use crate::limits::Limits;
 use crate::path::AbsPath;
 use crate::store::sizes::{
-    F_SUBTREE_KNOWN, SizeBatch, SizeKey, SizeOpenOpts, SizeReader, SizeRecord, SizeStore,
+    F_SUBTREE_KNOWN, LargestHeap, SizeBatch, SizeKey, SizeOpenOpts, SizeReader, SizeRecord,
+    SizeStore,
 };
 
 /// The file the persistent mode owns, beside `zen-man.db` (design §14: derived from the data
@@ -200,6 +201,25 @@ impl Memory {
         }
     }
 
+    /// Drop every mirror row older than `epoch` and return how many went (§13's prune, mirror half:
+    /// the layer the UI reads must stop promising a row the prune has decided is gone, which is the
+    /// same "synchronous in memory, queued on disk" split §9.3 draws for an invalidation). No ring
+    /// claim is owed: a pruned row is *old*, and a walk that lands afterwards brings a `walked_at`
+    /// of its own, which is a fresh measurement and not a resurrection.
+    fn prune_mirror(&mut self, epoch: i64) -> usize {
+        let doomed: Vec<SizeKey> = self
+            .mirror
+            .iter()
+            .filter(|(_, entry)| entry.record.walked_at < epoch)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let count = doomed.len();
+        for key in doomed {
+            self.mirror_remove(&key);
+        }
+        count
+    }
+
     /// Evict least-recently-touched rows until the cap holds, by popping the front of the LRU
     /// index. The first version of this copied `BoundedCache`'s `min_by_key` scan, which measured
     /// 30-43 s for one 1024-row `record_walk` into the default 8 MiB mirror (review A3) — and
@@ -312,6 +332,16 @@ enum SizeMsg {
     /// Commit everything queued so far `Immediate` and answer on the channel when the fsync is
     /// done (§9.3: the flush is how a lazy batch becomes durable).
     Flush(Sender<()>),
+    /// Delete every row older than `epoch` and answer with the count (§13's user-triggered
+    /// prune). A message and not a call because the delete opens a **write transaction**, which
+    /// §7 permits only on this thread — `begin_write` blocks, and a frame that blocks is a frozen
+    /// window. See [`SizeService::prune_before`].
+    Prune {
+        /// Rows with `walked_at` strictly below this unix second go.
+        epoch: i64,
+        /// Where the number of durable rows deleted answers.
+        ack: Sender<usize>,
+    },
 }
 
 /// The worker's coalescing state. Later messages win per key — a remove queued before an upsert
@@ -360,6 +390,12 @@ impl Pending {
             }
             SizeMsg::Flush(_) => {
                 // Handled by the worker before the merge; a flush never reaches the batch.
+            }
+            SizeMsg::Prune { .. } => {
+                // As with the flush: the worker answers a prune on the spot, and its write
+                // transaction runs *after* whatever was queued has been committed (§13), so a
+                // prune is never a row in a batch — and a row the prune is about to delete can
+                // never be re-published behind it.
             }
         }
     }
@@ -761,6 +797,83 @@ impl SizeService {
         rows.into_iter().take(limit).collect()
     }
 
+    /// The `n` biggest rows the cache holds, descending by bytes, ties in pre-order (§13's "biggest
+    /// 200 cached folders" question, §12's last table row).
+    ///
+    /// Both layers answer: the file's rows and the mirror's, in one capped heap, so a walk that
+    /// landed a moment ago is in the answer before its batch is durable. The heap compares
+    /// `bytes`-then-key, and the key is the identity in pre-order (§4 rule 1), so the two sources
+    /// merge without a tie that depends on which one was read first. Allocation is per **survivor**,
+    /// never per scanned row — the discipline [`LargestHeap`] exists to keep (§13's 500 k-row scan).
+    ///
+    /// **Call from a job, never from a frame:** this is a full range scan of the file (§13 —
+    /// "hundreds of ms cold", which is right for a user-triggered verb and wrong for anything
+    /// automatic). It is a *read*, so §7 allows the caller's own thread: read transactions are MVCC
+    /// snapshots that never block the writer, and none of them escapes this call.
+    #[must_use]
+    pub fn largest(&self, n: usize) -> Vec<(SizeKey, SizeRecord)> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut heap = LargestHeap::new(n);
+        if let Some(reader) = self.reader() {
+            // A failed scan is "fewer rows than there are", never "a wrong number": the same
+            // degradation every other read in this file answers with. The file's own top-`n` is a
+            // sound seed for the merge: a row outside it already has `n` file rows ahead of it, so
+            // it cannot enter the top-`n` of the two sources together either.
+            if let Ok(rows) = reader.largest(n) {
+                for (raw, record) in rows {
+                    heap.push(&raw, record);
+                }
+            }
+        }
+        let mem = lock(&self.mem);
+        for (key, entry) in &mem.mirror {
+            heap.push(key.bytes(), entry.record);
+        }
+        drop(mem);
+        heap.finish()
+            .into_iter()
+            .map(|(raw, record)| (SizeKey::from_raw(raw), record))
+            .collect()
+    }
+
+    /// Delete every row older than `epoch` (§13), and answer with the number the cache lost.
+    ///
+    /// Why this is a message to the worker and not a call: the delete half opens a **write
+    /// transaction**, and `redb`'s `begin_write` *blocks* (§7) — a prune that ran on the UI thread
+    /// would freeze the window until the worker's batch landed. So the mirror is trimmed here,
+    /// synchronously (that is the layer every frame reads, and §9.3's rule is that the `--` shows up
+    /// before the disk write does), and the durable scan runs on the worker thread, which commits
+    /// what it has queued **first** so a walk's row cannot be re-published over the delete the
+    /// caller just asked for.
+    ///
+    /// The answer is the durable count when there is one, and the mirror's own count when there is
+    /// no file to ask (memory-only mode, or a store that never opened) — in the healthy case the
+    /// mirror is a window on the file, so the two are the same number.
+    ///
+    /// **Call from a job**: this blocks until the worker's commit lands (one write transaction, one
+    /// fsync, §9.3).
+    pub fn prune_before(&self, epoch: i64) -> usize {
+        let mirror_dropped = lock(&self.mem).prune_mirror(epoch);
+        let (ack_tx, ack_rx) = channel();
+        {
+            let guard = lock(&self.work);
+            let Some(sender) = guard.as_ref() else {
+                return mirror_dropped;
+            };
+            if sender.send(SizeMsg::Prune { epoch, ack: ack_tx }).is_err() {
+                return mirror_dropped;
+            }
+        }
+        match ack_rx.recv() {
+            // A healthy file that held nothing old answers `0`, and its mirror held nothing old
+            // either (the mirror is a window on the file): the two branches agree.
+            Ok(durable) if durable > 0 => durable,
+            Ok(_) | Err(_) => mirror_dropped,
+        }
+    }
+
     /// Store a walk's rows, filtered by the proof (§8.4, exactly): equal `seq` ⇒ store; else drop
     /// any row that is an ancestor-or-self of a key claimed mutated since; `proof.seq <
     /// low_water` ⇒ discard the whole batch. §9.5's denied prefixes are refused regardless of the
@@ -1103,6 +1216,37 @@ impl Worker {
         self.shared.ready.store(true, AtomicOrdering::Release);
     }
 
+    /// §13's prune, run on the only thread allowed to open a write transaction (§7). The queued
+    /// rows go to the file **first**: a walk that landed inside the coalescing window is otherwise
+    /// invisible to the scan (so a stale row the caller asked to delete would survive), and the
+    /// same row could then be committed *after* the delete, resurrecting it. Committing first makes
+    /// both orders impossible, and it is the reason this is not folded into the next batch.
+    ///
+    /// A store that never opened, or one whose scan failed, answers `0`: the caller already got its
+    /// mirror trimmed, and a lost prune costs the rows a re-scan of the file, never a wrong number.
+    fn prune(&mut self, epoch: i64) -> usize {
+        self.commit(true);
+        let Some(store) = self.store.as_mut() else {
+            return 0;
+        };
+        match store.prune_before(epoch) {
+            Ok(removed) => {
+                self.failed = false;
+                self.mirror_counters();
+                removed
+            }
+            Err(e) => {
+                // Like a failed batch: the handle stays (a failed scan is not a damaged file), the
+                // reason is noted once, and the caller's number is `0`.
+                self.failed = true;
+                self.retryable = e.is_retryable();
+                note_once(&self.shared, &e.to_string());
+                self.mirror_counters();
+                0
+            }
+        }
+    }
+
     /// Mirror the store's commit counters into [`Shared`], where the service (and its tests) can
     /// still read them after the worker's `Database` is gone.
     fn mirror_counters(&mut self) {
@@ -1232,6 +1376,11 @@ fn worker_main(path: PathBuf, rx: Receiver<SizeMsg>, shared: Arc<Shared>, limits
             Some(SizeMsg::Flush(ack)) => {
                 worker.commit(true);
                 let _ = ack.send(());
+                worker.queued_since = Instant::now();
+            }
+            Some(SizeMsg::Prune { epoch, ack }) => {
+                let removed = worker.prune(epoch);
+                let _ = ack.send(removed);
                 worker.queued_since = Instant::now();
             }
             Some(other) => {

@@ -3904,8 +3904,22 @@ impl ZenApp {
         match kind {
             // The quick-find answer ran above; this arm only keeps the match total.
             DialogKind::QuickFind { .. } => {}
-            // Properties is informational: closing it is the only answer it has, and it changes
-            // nothing (step 13b).
+            // Properties is informational except for one verb: `Recalculate` (§11.3) is the same
+            // measurement the hold asks for, minus the cache's belief — `Session::dir_size_fresh`
+            // forgets the key, its subtree and its ancestor chain, then re-walks with `prune: false`
+            // (§8.7), which is the only walk that can re-measure a directory whose *children* have
+            // rows. Everything else about the card is a dismissal, which changes nothing.
+            DialogKind::Properties {
+                slot,
+                subject: Some(abs),
+                ..
+            } => {
+                if choice == Choice::Recalculate {
+                    crate::dialogs::properties::recalculate(self, slot, abs);
+                }
+            }
+            // A file's or a member's card has no verb to route (archive sizes are §17.2), which is
+            // what `subject: None` means.
             DialogKind::Properties { .. } => {}
             // The Search Manager's answers ran above; its requests are drained by the dialog module.
             DialogKind::SearchManager { .. } => {}

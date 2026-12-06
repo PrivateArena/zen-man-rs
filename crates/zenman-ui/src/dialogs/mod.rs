@@ -162,12 +162,18 @@ pub enum DialogKind {
         /// The group.
         id: GroupId,
     },
-    /// `Properties` (step 13b) — the subject is the path it printed, and the only answer is "close".
+    /// `Properties` (step 13b) — the subject is the path it printed, and its two answers are
+    /// "close" and `Recalculate` (design §11.3).
     Properties {
         /// The pane the dialog was opened from.
         slot: PaneSlot,
         /// What it is about, in display form (a filesystem path, or an archive member path).
         path: String,
+        /// The **host** path the card can re-measure, and `None` for an archive subject: archive
+        /// sizes are §17.2 (not built), so a member's card has no verb, and `DirSize` walks the
+        /// host filesystem. Some for a local *directory* — the one subject `Session::dir_size_fresh`
+        /// can answer for — and `None` for a local file, whose size its row already carries (§1.7).
+        subject: Option<AbsPath>,
     },
 }
 

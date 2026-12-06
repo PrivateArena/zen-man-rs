@@ -231,12 +231,9 @@ impl SizeKey {
         let body = rest.strip_prefix(&[SEP])?;
         let parts: Vec<&[u8]> = body.split(|b| *b == SEP).collect();
         if scheme == b"fs" {
-            let mut path = PathBuf::new();
-            for part in parts {
-                path.push(os_string_from_component(&unescape(part)?));
-            }
-            let abs = AbsPath::from_path(path).ok()?;
-            return Some(FsPath::from_abs(abs));
+            // One hop through the byte-exact form, so the `FsPath`'s lossy `relative` text is never
+            // the thing a caller paints with (see [`host_abs`](Self::host_abs)).
+            return self.host_abs().map(FsPath::from_abs);
         }
         if scheme == b"ar" {
             if parts.len() < 2 {
@@ -258,6 +255,26 @@ impl SizeKey {
             return FsPath::new(store, &inner).ok();
         }
         None
+    }
+
+    /// The host path a `fs:` key names: [`host`](Self::host) run backwards, **byte-exactly** on
+    /// unix (§4 rule 6's guarantee, which [`decode`](Self::decode) cannot offer — its
+    /// `FsPath::relative` is a `String`, so a raw `\xff` in a name arrives there as U+FFFD even
+    /// though the key still holds the byte). This is the form the Size Tree paints, and the reason
+    /// §12's facade does not go through `decode`.
+    ///
+    /// `None` for an `ar:` key (a member is not a host path), for bytes this encoder never produces
+    /// (a malformed escape), and for §4 rule 7's second honest loss: a Windows-spelled host key on
+    /// a unix host, whose joined text is not an absolute unix path.
+    #[must_use]
+    pub fn host_abs(&self) -> Option<AbsPath> {
+        let rest = self.bytes.strip_prefix(SCHEME_FS)?;
+        let body = rest.strip_prefix(&[SEP])?;
+        let mut path = PathBuf::new();
+        for part in body.split(|b| *b == SEP) {
+            path.push(os_string_from_component(&unescape(part)?));
+        }
+        AbsPath::from_path(path).ok()
     }
 
     /// The `ar:` prefix of the store whose host is `abs`: one component, so
@@ -684,20 +701,20 @@ pub struct SizeStoreStats {
 }
 
 /// One survivor of the `largest` scan, ordered so that the entry a full heap evicts is the one
-/// that belongs least: fewest bytes, and on a bytes-tie the *later* scanned key (so the
-/// pre-order-first key wins the slot, §13's stable ties). `Ord` deliberately ignores `key` and
-/// `record`, which is what lets [`SizeStore::largest`] compare before it clones a key.
+/// that belongs least: fewest bytes, and on a bytes-tie the *later* key. The tie-break is the key
+/// itself, not the position it happened to be scanned from, because `SizeKey`'s order **is**
+/// pre-order (§4 rule 1) — which is what makes a row from the file and a row from the mirror
+/// comparable at all, and what keeps the answer stable when the service merges those two sources
+/// (`SizeService::largest`, `services/sizes.rs`, §12).
 struct LargestEntry {
     bytes: u64,
-    /// Pre-order position in the scan, the tie-break.
-    scan: u64,
     key: Vec<u8>,
     record: SizeRecord,
 }
 
 impl PartialEq for LargestEntry {
     fn eq(&self, other: &Self) -> bool {
-        (self.bytes, self.scan) == (other.bytes, other.scan)
+        (self.bytes, &self.key) == (other.bytes, &other.key)
     }
 }
 
@@ -711,18 +728,71 @@ impl PartialOrd for LargestEntry {
 
 impl Ord for LargestEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // More bytes is greater; on a tie the *earlier* scan is greater, so the heap's minimum —
-        // the eviction candidate under `Reverse` — is the later of two equal-sized rows.
+        // More bytes is greater; on a tie the pre-order-*earlier* key is greater, so the heap's
+        // minimum — the eviction candidate under `Reverse` — is the later of two equal-sized rows.
         self.bytes
             .cmp(&other.bytes)
-            .then(other.scan.cmp(&self.scan))
+            .then_with(|| other.key.cmp(&self.key))
     }
 }
 
-/// `true` when `(bytes, scan)` `a` belongs in the top-`n` ahead of `b` — [`LargestEntry`]'s `Ord`
-/// written as a free comparison, so the scan can test a row before copying its key.
-fn outranks(a: (u64, u64), b: (u64, u64)) -> bool {
-    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+/// The bounded top-`n` accumulator of §13: a min-heap of at most `n` [`LargestEntry`], so a 500 k-row
+/// scan costs `n` key clones and not 500 k. The eviction decision is `bytes`-then-key, both of which
+/// are decidable from the **borrowed** key, which is why [`push`](Self::push) takes `&[u8]` and
+/// clones only a row that survives. Crate-internal because the seam above it is
+/// [`SizeService::largest`](crate::services::sizes::SizeService::largest), not a store handle (§12).
+pub(crate) struct LargestHeap {
+    cap: usize,
+    heap: BinaryHeap<std::cmp::Reverse<LargestEntry>>,
+}
+
+impl LargestHeap {
+    /// A heap that keeps `cap` rows (`cap == 0` swallows every push, which is what §13's "no rows"
+    /// answer is).
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            heap: BinaryHeap::with_capacity(cap),
+        }
+    }
+
+    /// Offer one row. A row that cannot beat the current worst survivor is dropped without copying
+    /// its key — the allocation discipline the whole type exists for.
+    pub(crate) fn push(&mut self, key: &[u8], record: SizeRecord) {
+        if self.cap == 0 {
+            return;
+        }
+        let full = self.heap.len() >= self.cap;
+        if full && !self.beyond_worst(key, record.bytes) {
+            return;
+        }
+        if full {
+            self.heap.pop();
+        }
+        self.heap.push(std::cmp::Reverse(LargestEntry {
+            bytes: record.bytes,
+            key: key.to_vec(),
+            record,
+        }));
+    }
+
+    /// `true` when `(bytes, key)` belongs in the top-`n` ahead of the heap's minimum.
+    fn beyond_worst(&self, key: &[u8], bytes: u64) -> bool {
+        self.heap.peek().is_some_and(|std::cmp::Reverse(top)| {
+            bytes > top.bytes || (bytes == top.bytes && key < top.key.as_slice())
+        })
+    }
+
+    /// The survivors, descending by bytes, ties in pre-order.
+    pub(crate) fn finish(self) -> Vec<(Vec<u8>, SizeRecord)> {
+        let mut kept: Vec<LargestEntry> = self
+            .heap
+            .into_iter()
+            .map(|std::cmp::Reverse(e)| e)
+            .collect();
+        kept.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+        kept.into_iter().map(|e| (e.key, e.record)).collect()
+    }
 }
 
 /// The owner of the `Database` (§7: one writer; readers get a [`SizeReader`]).
@@ -927,79 +997,17 @@ impl SizeStore {
         Ok(())
     }
 
-    /// The `n` largest cached directories, descending by bytes, ties in pre-order (§13: a full
-    /// scan with a `BinaryHeap` capped at `n` — right for a user-triggered verb, wrong for
-    /// anything automatic).
-    ///
-    /// Crate-internal for the same reason as [`prune_before`](Self::prune_before): §12 gives the
-    /// Size Tree a `SizeService`/`Session` facade (step 9), not a store handle.
-    ///
-    /// # Errors
-    ///
-    /// A storage failure; a missing table answers empty.
-    // §12's Size Tree question, whose `Session::size_largest` facade is step 9: the seam is
-    // built and tested now so the API is not invented later.
-    #[allow(dead_code)]
-    pub(crate) fn largest(&self, n: usize) -> Result<Vec<(Vec<u8>, SizeRecord)>, SizeStoreError> {
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let shown = self.path.display().to_string();
-        let tx = self.db.begin_read().map_err(|e| map_txn_error(&shown, e))?;
-        let table = match tx.open_table(SIZES) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(map_table_error(&shown, e)),
-        };
-        // A bounded min-heap (`Reverse` over `LargestEntry`'s `(bytes, scan)` order): a row is
-        // compared against the current worst survivor *before* its key is copied, so the
-        // allocations are one per survivor, not one per scanned row (§13's 500 k-row scan).
-        let mut heap: BinaryHeap<std::cmp::Reverse<LargestEntry>> = BinaryHeap::with_capacity(n);
-        for (scan, item) in table
-            .range(..)
-            .map_err(|e| map_storage_error(&shown, e))?
-            .enumerate()
-        {
-            let (key, value) = item.map_err(|e| map_storage_error(&shown, e))?;
-            let record = value.value();
-            let here = (record.bytes, scan as u64);
-            let full = heap.len() >= n;
-            // The heap's front is the eviction candidate: skip a row that would only be evicted
-            // again immediately (and a row already at the cap when the heap is not full yet).
-            if full
-                && heap
-                    .peek()
-                    .is_some_and(|std::cmp::Reverse(top)| !outranks(here, (top.bytes, top.scan)))
-            {
-                continue;
-            }
-            if full {
-                heap.pop();
-            }
-            heap.push(std::cmp::Reverse(LargestEntry {
-                bytes: record.bytes,
-                scan: scan as u64,
-                key: key.value().to_vec(),
-                record,
-            }));
-        }
-        let mut kept: Vec<LargestEntry> = heap.into_iter().map(|std::cmp::Reverse(e)| e).collect();
-        kept.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then(a.scan.cmp(&b.scan)));
-        Ok(kept.into_iter().map(|e| (e.key, e.record)).collect())
-    }
-
     /// Delete every row whose `walked_at` is strictly older than `epoch_secs` (§13). Returns the
     /// number of rows deleted; the delete is one batched, durable commit.
     ///
     /// Crate-internal because it opens a **write transaction on the caller's thread**, which §7
     /// forbids: `begin_write` blocks, so this must reach the UI only through the service's worker
-    /// (steps 5/9). The read snapshot still closes before that write opens (§7).
+    /// (`SizeService::prune_before`, §12/§13). The read snapshot still closes before that write
+    /// opens (§7).
     ///
     /// # Errors
     ///
     /// Any [`SizeStoreError`].
-    // §13's user-triggered prune, whose service/worker route is step 9.
-    #[allow(dead_code)]
     pub(crate) fn prune_before(&self, epoch_secs: i64) -> Result<usize, SizeStoreError> {
         let shown = self.path.display().to_string();
         let doomed: Vec<Vec<u8>> = {
@@ -1161,6 +1169,48 @@ impl SizeReader {
         }
         drop(tx);
         Ok(out)
+    }
+
+    /// Every row in the table, pre-order, offered to `heap` (§13's full scan). The bound belongs to
+    /// the caller, and the keys are handed over **borrowed**, so the scan allocates per
+    /// **survivor**, never per row — the discipline [`LargestHeap`] exists to keep.
+    ///
+    /// Private because the seam above it is [`largest`](Self::largest) and, past that,
+    /// [`SizeService::largest`](crate::services::sizes::SizeService::largest): a full scan belongs to
+    /// a user-triggered verb on a job thread, never to a frame (§13).
+    ///
+    /// # Errors
+    ///
+    /// As [`read_many`](Self::read_many): a missing table is the empty success.
+    fn scan_into(&self, heap: &mut LargestHeap) -> Result<(), SizeStoreError> {
+        let shown = &self.shown;
+        let tx = self.db.begin_read().map_err(|e| map_txn_error(shown, e))?;
+        let table = match tx.open_table(SIZES) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(map_table_error(shown, e)),
+        };
+        for item in table.range(..).map_err(|e| map_storage_error(shown, e))? {
+            let (key, value) = item.map_err(|e| map_storage_error(shown, e))?;
+            heap.push(key.value(), value.value());
+        }
+        drop(tx);
+        Ok(())
+    }
+
+    /// The `n` largest cached directories, descending by bytes, ties in pre-order (§13). The
+    /// mirror-free form of [`SizeService::largest`](crate::services::sizes::SizeService::largest),
+    /// which is what the store's own tests drive — and the form the service seeds its merge with,
+    /// which is sound because a row outside the file's own top-`n` can never be in the top-`n` of
+    /// the file *and* the mirror together.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_many`](Self::read_many).
+    pub(crate) fn largest(&self, n: usize) -> Result<Vec<(Vec<u8>, SizeRecord)>, SizeStoreError> {
+        let mut heap = LargestHeap::new(n);
+        self.scan_into(&mut heap)?;
+        Ok(heap.finish())
     }
 
     /// The file this handle reads (a log line, not a user-facing string).
@@ -1958,13 +2008,16 @@ mod tests {
     fn largest_returns_descending_bytes_with_ties_in_pre_order() {
         let dir = tmp_dir("sizes-largest");
         let store = open_store(dir.path());
-        // Two 500-byte ties (`/b`, `/b/a` — the tie-break is scan order, i.e. pre-order) and one
+        // Two 500-byte ties (`/b`, `/b/a` — the tie-break is the key, i.e. pre-order) and one
         // bigger, plus noise below the cut.
         put(&store, &fs_key("/b"), record(500, 1, 0));
         put(&store, &fs_key("/b/a"), record(500, 1, 0));
         put(&store, &fs_key("/c"), record(900, 1, 0));
         put(&store, &fs_key("/d"), record(1, 1, 0));
-        let top = store.largest(2).expect("largest");
+        // The read seam, not the writer: §12's scan belongs to the published reader handle, and a
+        // `SizeStore` method would tempt a caller on the UI thread to open a second read snapshot.
+        let reader = store.reader();
+        let top = reader.largest(2).expect("largest");
         let values: Vec<u64> = top.iter().map(|(_, r)| r.bytes).collect();
         assert_eq!(values, [900, 500], "descending by bytes");
         assert_eq!(
@@ -1975,8 +2028,8 @@ mod tests {
             "/b",
             "the first tie in pre-order wins the slot"
         );
-        assert_eq!(store.largest(0).expect("zero").len(), 0);
-        assert_eq!(store.largest(99).expect("all").len(), 4);
+        assert_eq!(reader.largest(0).expect("zero").len(), 0);
+        assert_eq!(reader.largest(99).expect("all").len(), 4);
     }
 
     #[test]

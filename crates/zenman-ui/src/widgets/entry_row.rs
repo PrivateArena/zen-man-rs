@@ -668,6 +668,45 @@ mod tests {
         assert_eq!(size_cell(&dir, Some(one)), "10 B (1 file)");
     }
 
+    /// The case design §19 rev 2.2 item 2 owes: since step 3 the two halves of a directory cell are
+    /// resolved at **different moments**. The count arrives on the engine's page (a row's
+    /// `files_count` is filled from the cache when the page is materialised, §10.1); the bytes
+    /// arrive in [`crate::state::Tab::sizes`], which only a landing walk or a page resolve fills
+    /// (§10.2). A row whose page is cached but whose bytes are not therefore reaches
+    /// `size_cell`'s `(bytes: None, files: Some(_))` arm for the first time in the port's history —
+    /// and it must read `-- (N files)`, never `0 B (N files)`.
+    ///
+    /// That is D11 in its second direction. The legacy bug this file exists to fix printed
+    /// `40 B (undefined files)` by believing the *inode* size was a content total (`file-list.js:159-165`,
+    /// plan §2.4); a `0 B` here would be the same mistake wearing the opposite face — a byte count
+    /// nobody measured, painted as a fact. The `40` in the row below is the tmpfs inode's `st_size`,
+    /// which the cell must keep refusing to print for a directory.
+    #[test]
+    fn a_directory_count_without_bytes_is_dashes_and_never_zero_bytes() {
+        // The engine's page knows the count; the tab's size map does not (yet) know the bytes.
+        let counted = entry("docs", true, 40, Some(3));
+        let cell = size_cell(&counted, None);
+        assert_eq!(cell, "-- (3 files)", "{cell}");
+        assert!(
+            !cell.starts_with("0 B"),
+            "an un-measured total is not a total of zero: {cell}"
+        );
+        assert!(!cell.contains("undefined"), "{cell}");
+        // The mirror-image arm, so the two cannot be confused for each other: bytes known, count
+        // known from *neither* place. (`Some(measured)` on the row above would still read the page's
+        // count — the fallback in `size_cell` is `sizes.files.or(entry.files_count)`, which is why
+        // the arm below needs a row with no count of its own.)
+        let measured = FileSizes {
+            bytes: 4096,
+            files: None,
+        };
+        assert_eq!(size_cell(&counted, Some(measured)), "4.0 KiB (3 files)");
+        assert_eq!(
+            size_cell(&entry("d", true, 0, None), Some(measured)),
+            "4.0 KiB (-- files)"
+        );
+    }
+
     #[test]
     fn a_size_without_a_count_is_dashes_for_the_count_not_zero() {
         // Decision D11: `FileSizes{bytes:4096, files:None}` is "bytes known, count unknown", and the

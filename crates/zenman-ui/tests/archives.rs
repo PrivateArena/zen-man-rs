@@ -29,7 +29,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 
+use zenman_core::jobs::JobKind;
 use zenman_core::ops::ConflictPolicy;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{LayoutMode, PaneSlot};
@@ -219,6 +221,38 @@ fn prop<'a>(dialog: &'a PropertiesDialog, label: &str) -> &'a str {
         .find(|row| row.label == label)
         .map(|row| row.value.as_str())
         .unwrap_or_else(|| panic!("no {label:?} row in {:?}", dialog.rows))
+}
+
+/// The size walks the shell has started this session, live or not. The job list is the durable
+/// record of the ask (`Tab::pending_size` is cleared by the terminal event, which can beat the frame
+/// that reads it), so "did the card ask again?" is a question about the jobs.
+fn walks(harness: &Harness<'static, ZenApp>) -> usize {
+    harness
+        .state()
+        .jobs
+        .foreground
+        .iter()
+        .filter(|job| job.kind == JobKind::DirSize)
+        .count()
+}
+
+/// The open card's `Size` row, as the settle loops want it.
+fn size_row(harness: &Harness<'static, ZenApp>) -> String {
+    let dialog = properties(harness);
+    prop(&dialog, "Size").to_string()
+}
+
+/// Open Properties for `name` and stop on the frame that asked the engine. The card is created by
+/// `dispatch`, *outside* the frame loop, and the next `logic` pass is the one that asks — and it
+/// asks after the event drain, so a walk started in that frame cannot be answered before the frame
+/// after it. That is what makes §11.3's `calculating…` state assertable without a sleep.
+fn open_props(harness: &mut Harness<'static, ZenApp>, slot: PaneSlot, name: &str) {
+    select(harness, slot, name);
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .dispatch(slot, Command::Properties, &ctx);
+    harness.step();
 }
 
 // ------------------------------------------------------------------------------- VFS browsing
@@ -852,7 +886,7 @@ fn alt_enter_on_a_local_file_opens_properties_with_real_fields() {
         "the listing carries an mtime"
     );
 
-    // A *directory* is the D11 case: `--` while the walk runs, the real number when it answers.
+    // A *directory* is the D11 case: `--` until the card asks, the walk's number when it answers.
     harness.state_mut().dialogs.close();
     settle(&mut harness);
     select(&mut harness, slot, "sub");
@@ -866,7 +900,7 @@ fn alt_enter_on_a_local_file_opens_properties_with_real_fields() {
             Some(Dialog::Properties(dialog)) => dialog
                 .rows
                 .iter()
-                .any(|r| r.label == "Size" && r.value != "--"),
+                .any(|r| r.label == "Size" && r.value != "--" && r.value != "calculating…"),
             _ => false,
         },
     );
@@ -910,6 +944,183 @@ fn alt_enter_on_an_archive_member_opens_the_archive_payload() {
         "the container's own size is on the card"
     );
     assert_eq!(prop(&dialog, "Encrypted members"), "0");
+}
+
+/// The three states of a directory's `Size` row, and the two engine calls behind them (§11.3).
+///
+/// The middle state is asserted on the frame it is decided, which is a *deterministic* frame: the
+/// card is created by `dispatch`, outside the frame loop, and the next `logic` pass is the one that
+/// asks — *after* the event drain. So the walk whose answer would replace the word has not been
+/// polled yet, and cannot have been: it did not exist when the drain ran.
+#[test]
+fn a_directory_size_row_says_calculating_while_the_walk_runs_and_a_cached_one_answers_without_it() {
+    let root = clean("props-states");
+    std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+    std::fs::write(root.join("sub/inner.txt"), b"abc").expect("write");
+    let mut harness = pane_harness("props-states", &root);
+    let slot = PaneSlot::Left;
+
+    open_props(&mut harness, slot, "sub");
+    let asked = properties(&harness);
+    assert_eq!(
+        prop(&asked, "Size"),
+        "calculating…",
+        "the walk is running, and the row says so instead of leaving `--` (§11.3)"
+    );
+    assert_eq!(
+        prop(&asked, "Files"),
+        "--",
+        "the count waits for the same answer: one event fills both rows or neither (D11)"
+    );
+    assert!(
+        asked.origin.is_some(),
+        "the card asked once, and the answer comes to it (`size_answered`)"
+    );
+    assert_eq!(walks(&harness), 1, "one card, one walk");
+
+    common::settle_until(&mut harness, "the walk's answer arriving", |h| {
+        size_row(h) == "3 B"
+    });
+    assert_eq!(
+        walks(&harness),
+        1,
+        "and still one: the waiting frames ask nothing, they only listen (§11.3)"
+    );
+
+    // Close and reopen the same directory. The cache row — written by the walk above, and in the
+    // real program by a walk in an earlier *run* (§1.2) — answers in the frame the card opens.
+    harness.state_mut().dialogs.close();
+    settle(&mut harness);
+    open_props(&mut harness, slot, "sub");
+    let again = properties(&harness);
+    assert_eq!(
+        prop(&again, "Size"),
+        "3 B",
+        "answered from the cache, in the frame the card opened"
+    );
+    assert_eq!(prop(&again, "Files"), "1");
+    assert!(
+        again.origin.is_none(),
+        "and no walk was asked for: `Session::dir_size` answered `Done`"
+    );
+    assert_eq!(walks(&harness), 1, "the second card started no job at all");
+}
+
+/// §11.3's `Recalculate`, end to end: the foreign write the cache cannot see (§2's admitted hole),
+/// the verb that repairs it, and the card that stays on screen while the fresh number is measured.
+///
+/// A *pruning* walk could not do this — it credits `nested`'s clean row instead of reading it, which
+/// is exactly what §8.7 says, and `zenman-core/tests/contract_sizes.rs::
+/// a_fresh_walk_measures_the_children_a_pruning_walk_would_have_credited` pins that difference by
+/// number. What this test owns is the shell half: the button, the `Answer`, the row going back to
+/// `calculating…`, and the card being there afterwards.
+#[test]
+fn recalculate_re_measures_a_directory_the_cache_believes_and_the_card_stays_open() {
+    let root = clean("props-recalc");
+    std::fs::create_dir_all(root.join("sub/nested")).expect("mkdir");
+    std::fs::write(root.join("sub/inner.txt"), b"abc").expect("write");
+    std::fs::write(root.join("sub/nested/deep.bin"), vec![b'x'; 5]).expect("write");
+    let mut harness = pane_harness("props-recalc", &root);
+    let slot = PaneSlot::Left;
+
+    open_props(&mut harness, slot, "sub");
+    common::settle_until(&mut harness, "the first walk landing", |h| {
+        size_row(h) == "8 B"
+    });
+    assert_eq!(prop(&properties(&harness), "Files"), "2");
+
+    // A foreign write, reported by nobody: the card still shows what the cache believes, because
+    // nothing in this program may invent a change the engine never saw.
+    std::fs::write(root.join("sub/nested/deep.bin"), vec![b'x'; 505]).expect("foreign write");
+    settle(&mut harness);
+    assert_eq!(
+        prop(&properties(&harness), "Size"),
+        "8 B",
+        "the stale number stands until somebody says otherwise (§2)"
+    );
+
+    // The verb. Its press *is* an answer, and an answer closes the card — so the shell answers by
+    // re-opening the same subject on the fresh walk's job (§11.3), which is the one place a `Session`
+    // call is allowed to happen (plan §4.1: a dialog never touches the engine).
+    harness.get_by_label("Recalculate").click();
+    harness.step();
+    let card = properties(&harness);
+    assert_eq!(
+        prop(&card, "Size"),
+        "calculating…",
+        "the row went back to waiting, on the card the user never closed"
+    );
+    assert_eq!(
+        walks(&harness),
+        2,
+        "`dir_size_fresh` asked for a walk of its own (the first card's is the other)"
+    );
+    common::settle_until(&mut harness, "the fresh measurement landing", |h| {
+        size_row(h) == "508 B"
+    });
+    assert_eq!(
+        prop(&properties(&harness), "Files"),
+        "2",
+        "3 + 505, re-read: the child whose row the cache believed was measured again"
+    );
+}
+
+/// Who gets the verb: a local directory (cached or never seen — the same verb as the hold), and
+/// nobody else. A file's own row already carries its size (§1.7), and a member's card has nothing
+/// to re-measure because archive sizes are §17.2, deliberately not built.
+#[test]
+fn recalculate_is_a_directories_verb_and_nobody_elses() {
+    let root = clean("props-verb");
+    std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+    std::fs::write(root.join("sub/inner.txt"), b"abc").expect("write");
+    write_zip(&root.join("pack.zip"), &[("a.txt", b"member bytes\n")]);
+    let mut harness = pane_harness("props-verb", &root);
+    let slot = PaneSlot::Left;
+
+    // A directory the cache has never seen.
+    select(&mut harness, slot, "sub");
+    dispatch(&mut harness, slot, Command::Properties);
+    let card = properties(&harness);
+    assert!(
+        card.recalc_target().is_some(),
+        "an un-cached directory gets the verb too: it is the same question as the hold"
+    );
+    assert!(
+        harness.query_by_label("Recalculate").is_some(),
+        "and the button is really on the card"
+    );
+    harness.state_mut().dialogs.close();
+    settle(&mut harness);
+
+    // A file.
+    select(&mut harness, slot, "pack.zip");
+    dispatch(&mut harness, slot, Command::Properties);
+    assert!(
+        properties(&harness).recalc_target().is_none(),
+        "a file's size is its `lstat`, not a walk"
+    );
+    assert!(
+        harness.query_by_label("Recalculate").is_none(),
+        "so there is nothing on the card to ask with"
+    );
+    harness.state_mut().dialogs.close();
+    settle(&mut harness);
+
+    // A member of an archive.
+    activate(&mut harness, slot, "pack.zip");
+    select(&mut harness, slot, "a.txt");
+    dispatch(&mut harness, slot, Command::Properties);
+    let member = properties(&harness);
+    assert!(
+        member.subject.is_archive() && member.recalc_target().is_none(),
+        "archive sizes are §17.2: the member's card keeps showing what it showed before this step"
+    );
+    assert!(
+        !member.rows.iter().any(|row| row.label == "Size"),
+        "and it has no `Size` row to lie with: an archive subject answers with the container's own \
+         numbers (`archive_props`), unchanged by this step"
+    );
+    assert!(harness.query_by_label("Recalculate").is_none());
 }
 
 // ------------------------------------------------------------- extract progress + cancellation
