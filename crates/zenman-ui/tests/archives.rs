@@ -678,6 +678,19 @@ fn copying_a_member_queues_the_member_and_the_chip_names_the_member() {
     );
     assert!(!status.items[0].is_dir);
 
+    // …and the queue reaches the **system** clipboard, which is the only thing that makes a
+    // <kbd>Ctrl</kbd>+<kbd>V</kbd> outside the store visible to this app at all: `egui-winit` retires
+    // the key press and answers with `Event::Paste` solely from what the system clipboard holds. The
+    // member's own spelling (`host.zip/a.txt`) is what `Copy Path` writes too, so the two verbs agree
+    // about what a member is called — and the reported bug, a Copy in a store whose Paste only the
+    // menu answered, is the bug this assertion pins.
+    let want = clip.items[0].path.to_string();
+    assert_eq!(
+        copied(&mut harness, slot, Command::Copy).as_deref(),
+        Some(want.as_str()),
+        "a Copy inside a store arms the paste chord"
+    );
+
     // A *cut* in the same pane is still refused (rule 3) and leaves the copy queue as it was.
     dispatch(&mut harness, slot, Command::Cut);
     assert!(

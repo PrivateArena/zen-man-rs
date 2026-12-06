@@ -447,6 +447,8 @@ fn the_clipboard_events_copy_and_paste_across_the_panes() {
     harness.state_mut().model.active_pane = PaneSlot::Right;
     // The payload is egui's own clipboard text; the shell's clipboard is the engine's, so the string
     // is ignored — which is exactly what makes this the file manager's Paste and not a text field's.
+    // In a real window that string is the queue this very chord wrote to the system clipboard: see
+    // `a_copy_hands_its_queue_to_the_system_clipboard`, because nothing else delivers this keystroke.
     push(
         &mut harness,
         clipboard_chord(CTRL, egui::Event::Paste("keep.txt".to_string())),
@@ -460,6 +462,82 @@ fn the_clipboard_events_copy_and_paste_across_the_panes() {
         src.join("keep.txt").is_file(),
         "a copy leaves the source alone"
     );
+}
+
+/// The keystroke egui-winit swallows: a <kbd>Ctrl</kbd>+<kbd>V</kbd> press is **retired** and an
+/// [`egui::Event::Paste`] is pushed only when the system clipboard yielded text
+/// (`egui-winit/src/lib.rs:1515-1580,3126-3140`), so a shell that keeps its clipboard inside the
+/// engine hears nothing at all over an empty system clipboard — and the context menu's Paste quietly
+/// becomes the only way to paste. The fix is to make that keystroke exist: a Copy or Cut hands its
+/// queue to the system clipboard, so the chord arrives in exactly the situation the user means by it.
+/// The string is a carrier, never an input (`Command::Paste` pastes the engine's queue and ignores
+/// it), so this cannot let an external clipboard write change what gets pasted.
+///
+/// Asserted through [`ZenApp::dispatch`] because the harness reports the *last* frame's output and a
+/// `CopyText` sent from the logic pass is gone by the time it can be read — the same limitation
+/// `tests/menus.rs:1084` documents for Copy Path. The chord reaching this command is what
+/// `the_clipboard_events_copy_and_paste_across_the_panes` above pins.
+#[test]
+fn a_copy_hands_its_queue_to_the_system_clipboard() {
+    let src = tree("keymap-echo-src", &["keep.txt", "second.txt"]);
+    let dst = tree("keymap-echo-dst", &[]);
+    let mut harness = split_harness("keymap-echo", &src, &dst);
+    let ctx = harness.ctx.clone();
+
+    // One row: the queue's own path, not the pane's directory.
+    select(&mut harness, "keep.txt");
+    harness
+        .state_mut()
+        .dispatch(PaneSlot::Left, Command::Copy, &ctx);
+    harness.step();
+    assert_eq!(
+        copied(&harness),
+        Some(src.join("keep.txt").display().to_string()),
+        "one clipboard write, naming the queued file"
+    );
+
+    // Two rows: one block, newline-separated, in listing order — the spelling `Copy Path` writes.
+    press_command(&mut harness, Command::SelectAll);
+    harness
+        .state_mut()
+        .dispatch(PaneSlot::Left, Command::Copy, &ctx);
+    harness.step();
+    assert_eq!(
+        copied(&harness),
+        Some(format!(
+            "{}\n{}",
+            src.join("keep.txt").display(),
+            src.join("second.txt").display()
+        )),
+        "the whole queue, not just its first row"
+    );
+
+    // The queue itself is the engine's and is untouched by the echo.
+    assert_eq!(
+        harness
+            .state()
+            .session
+            .clipboard()
+            .expect("a queue")
+            .items
+            .len(),
+        2,
+        "the echo is a second answer to one command, not a second command"
+    );
+    let _ = dst;
+}
+
+/// The last frame's `CopyText`, which is where egui says what it put on the system clipboard.
+fn copied(harness: &Harness<'static, ZenApp>) -> Option<String> {
+    harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
 }
 
 #[test]

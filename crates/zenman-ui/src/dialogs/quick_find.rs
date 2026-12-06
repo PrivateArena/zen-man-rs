@@ -1016,8 +1016,8 @@ pub fn drain(app: &mut ZenApp, ctx: &egui::Context) {
     if let Some(batch) = batch {
         for request in &batch.requests {
             match request {
-                QuickRequest::CopyFound => app.found_clipboard(&batch.paths, ClipOp::Copy),
-                QuickRequest::CutFound => app.found_clipboard(&batch.paths, ClipOp::Cut),
+                QuickRequest::CopyFound => app.found_clipboard(&batch.paths, ClipOp::Copy, ctx),
+                QuickRequest::CutFound => app.found_clipboard(&batch.paths, ClipOp::Cut, ctx),
                 QuickRequest::CopyPaths => app.found_copy_text(&batch.paths, false, ctx),
                 QuickRequest::CopyNames => app.found_copy_text(&batch.paths, true, ctx),
             }

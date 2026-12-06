@@ -73,6 +73,15 @@
 //! <kbd>V</kbd> over an *empty* system clipboard arrives as no event at all, and `eframe` exposes no
 //! raw-event hook to catch it upstream. Cut and Copy are therefore the reliable half of the trio —
 //! their events are pushed before the clipboard is ever read.
+//!
+//! Which is why this shell does not keep its clipboard to itself: every Copy/Cut writes the queued
+//! paths to the system clipboard as text (`ZenApp::echo_queue_to_clipboard`), so the chord is visible in exactly the
+//! situation the user means by it — something has been queued. The Go original needed no such trick:
+//! its paste was a browser `keydown` handler that never consulted the clipboard either
+//! (`zen-man/frontend/js/keyboard.js:223`). The text is a *carrier*, never an input — `Command::Paste`
+//! pastes the engine's queue and ignores the string — and the one case left invisible is a
+//! <kbd>Ctrl</kbd>+<kbd>V</kbd> with nothing queued and an empty system clipboard, which has nothing
+//! to paste either way.
 
 use egui::{Event, Key, Modifiers, Ui};
 

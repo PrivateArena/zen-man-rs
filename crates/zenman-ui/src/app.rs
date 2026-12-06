@@ -2754,10 +2754,10 @@ impl ZenApp {
             | Command::MoveBottom
             | Command::PageUp
             | Command::PageDown => self.move_cursor(slot, command),
-            Command::Copy => self.clipboard_store(slot, ClipOp::Copy, ClipScope::Selected),
-            Command::Cut => self.clipboard_store(slot, ClipOp::Cut, ClipScope::Selected),
-            Command::CopyInside => self.clipboard_store(slot, ClipOp::Copy, ClipScope::Inside),
-            Command::CutInside => self.clipboard_store(slot, ClipOp::Cut, ClipScope::Inside),
+            Command::Copy => self.clipboard_store(slot, ClipOp::Copy, ClipScope::Selected, ctx),
+            Command::Cut => self.clipboard_store(slot, ClipOp::Cut, ClipScope::Selected, ctx),
+            Command::CopyInside => self.clipboard_store(slot, ClipOp::Copy, ClipScope::Inside, ctx),
+            Command::CutInside => self.clipboard_store(slot, ClipOp::Cut, ClipScope::Inside, ctx),
             Command::CopyPath | Command::CopyName => {
                 let named = command == Command::CopyName;
                 // The row's own spelling, not the container's: the menu offers Copy path/Copy name
@@ -2988,6 +2988,38 @@ impl ZenApp {
     pub(crate) fn nothing_selected(&mut self, what: &str) {
         self.notices
             .post(toast::Level::Warning, format!("{what}: nothing selected"));
+    }
+
+    /// Hand the engine's queue to the **system** clipboard as one block of paths.
+    ///
+    /// This is not a convenience feature, it is the only way the paste chord exists. `egui-winit`
+    /// translates <kbd>Ctrl</kbd>+<kbd>V</kbd> into [`egui::Event::Paste`] *and retires the key press*,
+    /// but pushes the event only when its own read of the system clipboard yielded text
+    /// (`egui-winit/src/lib.rs:1515-1580,3126-3140`) — so a shell that keeps its clipboard inside the
+    /// engine, as this one does, gets <kbd>Ctrl</kbd>+<kbd>C</kbd> (pushed unconditionally) and a
+    /// <kbd>Ctrl</kbd>+<kbd>V</kbd> that arrives as *nothing at all* over an empty system clipboard. The
+    /// browser original never had the problem: its paste was a `keydown` handler
+    /// (`zen-man/frontend/js/keyboard.js:223`, `'paste': () => triggerPaste()`) that never looked at the
+    /// clipboard either. Writing the queue here is what closes that gap — a queue this shell can paste is
+    /// a queue the system clipboard carries, so the chord always arrives whenever there is anything to
+    /// paste.
+    ///
+    /// The payload is the queue the *engine* holds (`ClipScope::Inside` has already expanded a
+    /// directory into its children, an archive row is spelled `host.zip/member`), which is both what
+    /// `Clipboard::items` documents and the same block [`Self::copy_lines`] writes for
+    /// <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd>. Nothing reads it back: `Command::Paste` pastes the
+    /// engine's queue and ignores the string (see `tests/keymap.rs`), so a later external write to the
+    /// clipboard cannot change what this shell pastes.
+    fn echo_queue_to_clipboard(&self, ctx: &egui::Context) {
+        let lines = self.session.clipboard_with(|clip| {
+            clip.items
+                .iter()
+                .map(|item| item.path.to_string())
+                .collect::<Vec<_>>()
+        });
+        if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
+            ctx.copy_text(lines.join("\n"));
+        }
     }
 
     /// Put `lines` on the clipboard as one block — Go's `navigator.clipboard.writeText`
@@ -4772,7 +4804,13 @@ impl ZenApp {
 
     /// The clipboard chords: `Copy`/`Cut` queue the selection, `CopyInside`/`CutInside` queue a
     /// directory's children (`ClipScope::Inside`, Go's `copy_inside`/`cut_inside`).
-    fn clipboard_store(&mut self, slot: PaneSlot, op: ClipOp, scope: ClipScope) {
+    fn clipboard_store(
+        &mut self,
+        slot: PaneSlot,
+        op: ClipOp,
+        scope: ClipScope,
+        ctx: &egui::Context,
+    ) {
         // The queue speaks `FsPath`: an archive row queues the *member*, not the container.
         let sources = self.selection_fs(slot);
         if sources.is_empty() {
@@ -4783,8 +4821,11 @@ impl ZenApp {
             return;
         }
         let req = ClipboardStore { op, sources, scope };
-        if let Err(e) = self.session.clipboard_store(&req) {
-            self.toast_error("clipboard", e);
+        match self.session.clipboard_store(&req) {
+            // A queue the shell owns is a queue <kbd>Ctrl</kbd>+<kbd>V</kbd> can only be seen through
+            // the system clipboard, so hand it over (`Self::echo_queue_to_clipboard`).
+            Ok(_) => self.echo_queue_to_clipboard(ctx),
+            Err(e) => self.toast_error("clipboard", e),
         }
     }
 
@@ -4792,7 +4833,7 @@ impl ZenApp {
     /// live search, not the pane's selection — hence its own front end, with the paths handed in by
     /// the dialog. Go closed its overlay and wrote to the pane's status line; the dialog stays up so
     /// one opening can chain verbs, so the confirmation is a toast.
-    pub(crate) fn found_clipboard(&mut self, paths: &[AbsPath], op: ClipOp) {
+    pub(crate) fn found_clipboard(&mut self, paths: &[AbsPath], op: ClipOp, ctx: &egui::Context) {
         let what = match op {
             ClipOp::Copy => "copy found",
             ClipOp::Cut => "cut found",
@@ -4809,17 +4850,21 @@ impl ZenApp {
             scope: ClipScope::Selected,
         };
         match self.session.clipboard_store(&req) {
-            Ok(clip) => self.notices.post(
-                toast::Level::Success,
-                format!(
-                    "{} {} found item(s) to the clipboard",
-                    match op {
-                        ClipOp::Copy => "copied",
-                        ClipOp::Cut => "cut",
-                    },
-                    clip.items.len()
-                ),
-            ),
+            Ok(clip) => {
+                self.notices.post(
+                    toast::Level::Success,
+                    format!(
+                        "{} {} found item(s) to the clipboard",
+                        match op {
+                            ClipOp::Copy => "copied",
+                            ClipOp::Cut => "cut",
+                        },
+                        clip.items.len()
+                    ),
+                );
+                // The same chord-visibility rule as a pane's Copy: the found set is now the queue.
+                self.echo_queue_to_clipboard(ctx);
+            }
             Err(e) => self.toast_error(what, e),
         };
     }
