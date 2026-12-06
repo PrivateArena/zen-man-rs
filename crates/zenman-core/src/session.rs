@@ -61,7 +61,7 @@ use crate::services::dirs::{
 use crate::services::search_live::{SearchAdmission, SearchLane, SearchQuery, SearchService};
 use crate::services::sizes::SizeService;
 use crate::store::config::ZenConfig;
-use crate::store::sizes::{SizeKey, SizeRecord};
+use crate::store::sizes::{F_PARTIAL, SizeKey, SizeRecord};
 
 // ------------------------------------------------------------------------------------- correlation
 
@@ -1281,25 +1281,31 @@ impl Session {
         Ok(Receipt::Done(self.inner.dirs.page(req)?))
     }
 
-    /// The recursive size of one directory: cached when it can be, a job when it cannot (plan §4.1's
-    /// `dir_size`, §6.1 F1 — the walk that froze Go's request thread is exactly what must not freeze a
-    /// window).
+    /// The recursive size of one directory: answered from the cache when it has a **clean** row, a
+    /// job when it has none or a partial one (plan §4.1's `dir_size`, §6.1 F1 — the walk that froze
+    /// Go's request thread is exactly what must not freeze a window).
+    ///
+    /// A row carrying [`F_PARTIAL`](crate::store::sizes::F_PARTIAL) is a lower bound, so it does not
+    /// answer the question: the walk runs again, because the child that could not be read when the
+    /// row was written may be readable now (§8.2, §19 rev 2.2 item 1).
     ///
     /// The walk is uncapped by default (see [`DirSizeOpts`]); cancellation is at item boundaries
     /// ([`CancelToken::check`]) and a cancelled walk emits its one terminal event like any other job.
     #[must_use]
     pub fn dir_size(&self, path: &AbsPath, origin: Origin) -> Receipt<DirSizeStat> {
-        // step 5 (§8.2, §19 rev 2.2 item 1): this shortcut answers through `cached_dir_sizes`,
-        // which projects away `flags` — so a `F_PARTIAL` row (a lower bound) currently stops the
-        // walk. The fan-out step must decide here through `SizeService::lookup` and treat a
-        // partial row as not-done; §9's invalidation (this step) deliberately does not touch it.
-        if let Some(cached) = self
-            .cached_dir_sizes(std::slice::from_ref(path))
-            .into_iter()
-            .next()
-            .flatten()
+        // §8.2, §19 rev 2.2 item 1: the shortcut decides through `SizeService::lookup`, which hands
+        // back the *row*, flags included — a `F_PARTIAL` row is a lower bound, so it must not stop
+        // the walk (the answer used to come from `cached_dir_sizes`, whose `DirSizeStat` projection
+        // has no room for flags and therefore believed a partial total forever). A clean row still
+        // answers `Done`, which is the whole point of the cache.
+        if let Some(record) = self.inner.sizes.lookup(&SizeKey::host(path))
+            && !record.has_flag(F_PARTIAL)
         {
-            return Receipt::Done(cached);
+            return Receipt::Done(DirSizeStat {
+                path: path.clone(),
+                bytes: record.bytes,
+                files_count: record.files,
+            });
         }
         let dirs = Arc::clone(&self.inner.dirs);
         let path = path.clone();
@@ -1316,10 +1322,16 @@ impl Session {
         Receipt::Running { job: id, origin }
     }
 
-    /// The synchronous form of the size walk: no cache **lookup** (the walk runs now, whatever the
-    /// cache says), no job, and the caller's own cancel token and progress sink. This is what a job
-    /// body calls, and what `dir_size_matches_go` compares against the frozen payloads. Its answer
-    /// does go *into* the cache — [`DirService::dir_size`] records the root row like any other walk.
+    /// The synchronous form of the size walk: no cache **lookup of its own root** (the walk runs
+    /// now, whatever the root's row says), no job, and the caller's own cancel token and progress
+    /// sink. This is what a job body calls, and what `dir_size_matches_go` compares against the
+    /// frozen payloads. Its answer does go *into* the cache — and since §16 step 4
+    /// [`DirService::dir_size`] records a row for **every directory it visited**, not one for the
+    /// root alone (§15's widened fan-out, which is what Go's `SaveCachedDirSizesBatch` did). The
+    /// walk also *prunes* on the clean rows its children already have (§8.2: a prune cannot change
+    /// the answer, only the reads that produce it) unless the caller passed
+    /// [`DirSizeOpts::prune`]` = false`, which is the fresh measurement §8.7 gives the parity gate
+    /// and, from step 7, `Recalculate`.
     ///
     /// # Errors
     /// See [`DirService::dir_size`].
@@ -5050,8 +5062,8 @@ mod tests {
     // The wiring phase: every mutation path runs through `note_index`/`note_index_all`, so the size
     // cache must lose the rows the op lies about — mirror AND file — and the pre-mutation claim
     // (§9.4) must expire a racing walk's proof. These tests walk with `dir_size_walk` (the
-    // phase-3 root-row walk, §8.7), mutate through the real Session verbs, and read the cache
-    // back through `SizeService` and, after a clean shutdown, through `SizeStore`/`SizeReader`.
+    // frame walk of §8), mutate through the real Session verbs, and read the cache back through
+    // `SizeService` and, after a clean shutdown, through `SizeStore`/`SizeReader`.
 
     // The persistent cache's own seam, for the durability assertions (§7's two files).
     use crate::store::sizes::{SizeOpenOpts, SizeStore};
@@ -5060,7 +5072,7 @@ mod tests {
         AbsPath::try_from(p).expect("an absolute temp path")
     }
 
-    /// Run the size walk now and let it record its row (§8.7's root-only walk).
+    /// Run the size walk now and let it record its rows (§8's frame walk: one per directory).
     fn walk_size(session: &Session, p: &Path) {
         session
             .dir_size_walk(
@@ -5133,7 +5145,13 @@ mod tests {
 
         walk_size(&session, &a);
         walk_size(&session, &dest);
-        assert_eq!(session.size_cache().mirror_len(), 2, "two walked rows");
+        // The fan-out (§16 step 4) wrote `a`, `a/dest` and `a/src` on the first walk; the second
+        // walk of `a/dest` rewrites a row that is already there, so three rows, not two.
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            3,
+            "the walked root and the two directories beneath it"
+        );
         session.flush_sizes();
         assert!(
             session.size_cache().durable_commits() >= 1,
@@ -5152,12 +5170,21 @@ mod tests {
         wait_job(&mut session, job, Duration::from_secs(30));
         assert!(dest.join("n.txt").is_file(), "the copy landed");
 
-        // The mirror is the layer the UI reads: both rows must be gone *synchronously*, before
-        // any flush (§9.3, §10.6).
+        // The mirror is the layer the UI reads: the rows the op lies about must be gone
+        // *synchronously*, before any flush (§9.3, §10.6). The fan-out's third row is the one that
+        // must SURVIVE: a *copy* into `dest` changed nothing inside `src`, so `a/src`'s total is
+        // still true, and §9.2's rule is subject + subtree + ancestors, not "the whole tree".
         assert_eq!(
             session.size_cache().mirror_len(),
-            0,
-            "the walked row and its walked ancestor both dropped"
+            1,
+            "the walked row and its walked ancestor dropped; the untouched sibling did not"
+        );
+        assert!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&src)))
+                .is_some(),
+            "the one survivor is `a/src`, which the copy left alone"
         );
         session.flush_sizes();
         assert!(

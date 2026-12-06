@@ -533,14 +533,38 @@ impl SizeService {
         service
     }
 
-    /// Keys at or under `key` are never cached (§9.5: the app writes there through paths that
-    /// report no ops — config saves, `install_icon`, the `.corrupt` copy — so their totals could
-    /// not be kept honest). `persistent` denies the data directory already; `Session` adds its
-    /// scratch paths here when a later step wires it.
+    /// §9.5: is `key` under a prefix the cache refuses? The size walk asks once per child
+    /// directory, because a directory whose row will be refused cannot be claimed by its parent's
+    /// [`crate::store::sizes::F_SUBTREE_KNOWN`] — that flag's promise (§6) is "every child directory
+    /// has a row", and a refused row is no row. Measurement is unaffected: the denial is about
+    /// caching, not about counting bytes.
+    #[must_use]
+    pub fn is_denied(&self, key: &SizeKey) -> bool {
+        let denied = lock(&self.denied);
+        denied.iter().any(|p| p.is_ancestor_or_self(key))
+    }
+
+    /// Refuse to cache `key` or anything under it, from now on (§9.5: the app writes there through
+    /// paths that report no ops — config saves, `install_icon`, the `.corrupt` copy — so a total
+    /// that counted those bytes could never be kept honest). `persistent` denies the data directory
+    /// on its own; `Session` adds its scratch paths here (`session.rs:624-634`).
+    ///
+    /// A refusal is also a **cleanup**: the rows the prefix already has are dropped from the mirror
+    /// and queued for deletion from the store, because a row that survives the denial is still
+    /// believed — a later walk would prune on it (§8.2 asks nothing but "clean row"), the parent
+    /// would then promise a complete scan over a subtree the cache refuses to refresh (§6), and the
+    /// row ages silently, which is the exact residual §9.5 exists to close. Deleting is also the
+    /// only honest answer to a re-used data directory or a moved scratch path: the rows on disk may
+    /// predate this process's denials entirely. The delete is queued like [`note_ops`]'s (§9.3: a
+    /// batch containing a remove commits `Immediate`), so the mirror forgets synchronously and the
+    /// file catches up on the worker's window — and, like `note_ops`, the drop is also a *claim*
+    /// (F2), so no store read revives a row while that window is still open.
     ///
     /// The bare scheme is refused: `fs:` as a prefix would deny the whole host space, which §4
     /// rule 3 forbids as a *row* and §9.5 has no intention of forbidding as a *cache*. No key
     /// entry point produces such a value (F1); the guard is for [`SizeKey::from_raw`] bytes.
+    ///
+    /// [`note_ops`]: Self::note_ops
     pub fn add_denied(&self, key: &SizeKey) {
         if key.is_bare_scheme() {
             // Refused, silently: the entry points cannot produce such a key (F1), so the only way
@@ -548,10 +572,29 @@ impl SizeService {
             // the whole `fs:` space" is no, not a panic in a debug build.
             return;
         }
-        let mut denied = lock(&self.denied);
-        if !denied.iter().any(|p| p.bytes() == key.bytes()) {
-            denied.push(key.clone());
+        // `mem` before `denied`, the order `record_walk` takes them in: one walk holding the memory
+        // lock cannot then be told "denied" and still be inserting its rows.
+        let mut mem = lock(&self.mem);
+        {
+            let mut denied = lock(&self.denied);
+            if !denied.iter().any(|p| p.bytes() == key.bytes()) {
+                denied.push(key.clone());
+            }
         }
+        // (a) the mirror, self-and-subtree in one range (`[key, key+\1)`, §4 rule 2), then (b) the
+        // durable queue. An *ancestor* row is left alone: the denial changes nothing about the bytes
+        // under it, so the ancestor's total is still what its own walk measured.
+        let (lo, hi) = key.self_or_subtree_bounds();
+        mem.mirror_remove_range(&lo, &hi);
+        // The claim that makes the drop stick (F2's lesson, applied to a refusal): until the queued
+        // delete lands, the *file* still hands these rows back, and without a claim in the ring a
+        // plain `lookup` would re-mirror the corpse of a delete in flight
+        // (`invalidated_after`, which is exactly the guard `note_ops` relies on).
+        let keys = [key.clone()];
+        mem.claim(&keys, now_epoch_secs());
+        let cap = self.limits.size_cache_proof_ring.max(1);
+        mem.trim_ring(cap);
+        let _ = self.send(SizeMsg::SubtreeRemove { lo, hi });
     }
 
     /// Snapshot the mutation sequence for a walk about to start (§8.4: the proof is captured at
@@ -1816,6 +1859,71 @@ mod tests {
         assert!(has(&svc, "/z"), "the whole `fs:` space is still cacheable");
     }
 
+    /// A refusal is a **cleanup**, not only a filter (rev 2.3/C2): a row written *before* the denial
+    /// appeared would otherwise be pruned on forever — §8.2 asks nothing of a prune but "clean row",
+    /// and a row under a refused prefix can never be rewritten, so it would age in silence inside a
+    /// parent that keeps promising a complete scan (§6). That is the residual §9.5 was written to
+    /// prevent, so `add_denied` deletes what it denies: mirror now, durable store on the worker's
+    /// window (§9.3: a batch with a remove commits `Immediate`).
+    #[test]
+    fn add_denied_deletes_the_rows_the_refused_prefix_already_had() {
+        let dir = Scratch::new("sizes-denied-sweep");
+        {
+            let svc = SizeService::persistent(dir.path(), &limits(|_| {}));
+            wait_ready(&svc);
+            let proof = proof_for(&svc, "/");
+            svc.record_walk(
+                &proof,
+                vec![
+                    row("/data/app", rec(7, 1, 0)),
+                    row("/data/app/logs", rec(5, 1, 0)),
+                    row("/data/elsewhere", rec(3, 1, 0)),
+                ],
+            );
+            assert!(
+                svc.lookup(&key("/data/app")).is_some()
+                    && svc.lookup(&key("/data/app/logs")).is_some(),
+                "the rows exist before the denial does (the re-used data dir, the moved scratch path)"
+            );
+            svc.flush();
+            svc.add_denied(&key("/data/app"));
+            assert!(
+                svc.lookup(&key("/data/app")).is_none(),
+                "§9.5: the denied prefix's own row is gone from the mirror"
+            );
+            assert!(
+                svc.lookup(&key("/data/app/logs")).is_none(),
+                "and every row under it, in one prefix range (§4 rule 2)"
+            );
+            assert!(
+                svc.lookup(&key("/data/elsewhere")).is_some(),
+                "a sibling of the refused prefix keeps its row: this is a prefix rule, not a switch"
+            );
+            let after = proof_for(&svc, "/");
+            svc.record_walk(&after, vec![row("/data/app", rec(9, 2, 0))]);
+            assert!(
+                svc.lookup(&key("/data/app")).is_none(),
+                "and a later walk still refuses to write it back (§9.5)"
+            );
+            svc.flush();
+        }
+        let store = reopen(dir.path());
+        let got = store
+            .reader()
+            .read_many(&[
+                &key("/data/app"),
+                &key("/data/app/logs"),
+                &key("/data/elsewhere"),
+            ])
+            .expect("read");
+        assert_eq!(
+            got[0], None,
+            "the denied row is gone from the file, not only from this process"
+        );
+        assert_eq!(got[1], None, "so is its descendant");
+        assert_eq!(got[2], Some(rec(3, 1, 0)), "the sibling was never touched");
+    }
+
     // --------------------------------------------------------------------------------  the store path
 
     #[test]
@@ -1986,8 +2094,10 @@ mod tests {
     // F3, the shape that used to be quadratic: one batch into a mirror that cannot hold it, so
     // every row is both an insert and an eviction. The old `min_by_key` scan cost 30-43 s per
     // 1 024-row batch (review A3, measured against the default 8 MiB cap); with the LRU index the
-    // same work is a few milliseconds, and this bound is deliberately 100 ms — generous enough to
-    // survive a loaded CI box, tight enough to fail loudly if an O(n) scan per victim returns.
+    // same work is a few milliseconds. The bound is 1 s rather than the ~20 ms the work costs, and
+    // that is deliberate: the 20 000-directory tree in `tests/perf_size_walk.rs` runs in the same
+    // process pool and starves this one of a core, and a 100 ms bound turned a scheduling accident
+    // into a red suite. Still 30× under the pathology this exists to catch.
     #[test]
     fn one_giant_batch_into_a_tiny_mirror_is_not_quadratic() {
         let svc = SizeService::memory_only(&limits(|l| l.size_cache_mirror_bytes = 256));
@@ -2004,7 +2114,7 @@ mod tests {
             svc.mirror_len()
         );
         assert!(
-            elapsed < Duration::from_millis(100),
+            elapsed < Duration::from_secs(1),
             "40 000 inserts+evictions took {elapsed:?}; the scan this replaces took 30 s"
         );
     }

@@ -37,10 +37,10 @@ use crate::jobs::CancelToken;
 use crate::limits::{DEFAULT_PAGE_SIZE, DirCacheTier, Limits, PROGRESS_THROTTLE};
 use crate::metrics::GO_ZERO_TIME_UNIX;
 use crate::path::{AbsPath, FsPath};
-use crate::services::sizes::{SizeService, now_epoch_secs};
+use crate::services::sizes::{SizeService, WalkProof, now_epoch_secs};
 use crate::session::Origin;
 use crate::store::config::{SortColumn, SortSpec};
-use crate::store::sizes::{SizeKey, SizeRecord};
+use crate::store::sizes::{F_FROM_CACHE, F_PARTIAL, F_SUBTREE_KNOWN, SizeKey, SizeRecord};
 
 // ------------------------------------------------------------------------------------------- the seam
 
@@ -467,6 +467,24 @@ pub struct DirSizeOpts {
     pub walk_cap: Option<usize>,
     /// Report progress every this many items (the walk's throttle, on top of [`Progress`]'s).
     pub progress_every: u64,
+    /// Credit a child directory that already has a clean row instead of reading it (§8.2).
+    ///
+    /// Both values are wanted, which is why this is a flag and not a policy. `true` (the default,
+    /// and what every caller in the app uses) is the *cached* measurement: the fast path the feature
+    /// exists for, and safe — a clean row is a subtree this process measured and has not mutated
+    /// since (§2), so the total is the same number the walk would compute from disk: a prune changes
+    /// the *reads*, never the answer. `false` is the *fresh* measurement: every directory beneath
+    /// the root is re-read and re-`lstat`ed, and no row is believed. That is what a repair needs —
+    /// `Folder size ▸ Recalculate` (§2's manual repair, §16 step 7) and the `dir-size-*.json` parity
+    /// gate must be able to re-measure a directory whose *children* have rows, and a pruning walk
+    /// cannot: a child row would be credited rather than read, so the one row the caller distrusts is
+    /// exactly the one that would not be re-measured.
+    ///
+    /// The flag is about **trust**, not correctness. The arithmetic, the fan-out, the flags written
+    /// and §8.2's "never prune on a `F_PARTIAL` row" rule are the same either way; a walk with this
+    /// `false` writes exactly the rows a cold walk writes, `F_FROM_CACHE` included (§8.2 says the
+    /// flag marks a total that took a shortcut, and this walk takes none).
+    pub prune: bool,
 }
 
 impl Default for DirSizeOpts {
@@ -474,6 +492,8 @@ impl Default for DirSizeOpts {
         Self {
             walk_cap: None,
             progress_every: 256,
+            // The cached walk: every current caller's behaviour, unchanged by adding the field.
+            prune: true,
         }
     }
 }
@@ -947,17 +967,40 @@ impl DirService {
 
     // --------------------------------------------------------------------------------------- sizes
 
-    /// Walk one directory tree and cache the answer.
+    /// Walk one directory tree, **fan out one row per directory, and prune on the rows that are
+    /// already there** — design §8's frame walk, the thing §16 step 4 calls `dir_size_cached`.
     ///
-    /// Cancellation is checked at **item boundaries**: before each directory read and between every two
-    /// entries, so a cancelled walk stops on a whole-item edge, never mid-item (plan §7 step 6). On
-    /// `Err(`[`CoreError::Cancelled`]`)` the cache is left untouched, and the job wrapper still emits
-    /// its one terminal event.
+    /// This is the same function the parity gate calls: the signature, the returned root total and
+    /// the arithmetic are unchanged (§8.7 — `dir-size-*.json` still pins it, and the gate now asks
+    /// for `prune: false` so those goldens are compared against a *fresh* disk measurement), and the
+    /// frame stack is an implementation detail below the return value.
     ///
-    /// The total is stored through [`SizeService`] as one row for `path` itself (the fan-out to every
-    /// descendant directory is §8's frame walk, a later step); the arithmetic is the one
-    /// `dir-size-*.json` pins and this function's signature is what `Session::dir_size` and the
-    /// parity gate call, so both are unchanged by the cache move.
+    /// * **Post-order emit (§8.1).** A [`SizeFrame`] owns its own `(bytes, files, dirs)`; when its
+    ///   children are exhausted those numbers are final, so it writes its row and credits its
+    ///   parent. Every row that reaches [`SizeService::record_walk`] is therefore a *complete*
+    ///   subtree: a walk that is cancelled or capped mid-way leaves the finished rows behind (they
+    ///   are true) and no half-frame, because a frame that has not finished is never emitted.
+    ///   Rows travel in batches of [`SIZE_ROW_BATCH`] and the stack is the only other state — no
+    ///   `map[string]DirSizeInfo` over the whole tree (`api/dir.go:375` is the thing not copied), so
+    ///   **nothing is proportional to the number of directories**. What the stack *does* hold is one
+    ///   `Vec<DirEntryLike>` plus one `Option<SizeRecord>` per **open** frame — the walk's frontier,
+    ///   and the root's entry list is open until the root retires — so the bound is the depth plus
+    ///   the widths along the open chain, at ~64 B per entry (measured: a 1 M-entry root holds a
+    ///   63.9 MB deep copy for the walk's whole life, and a 1 M-*child-directory* root adds +144 MB
+    ///   of `child_rows` temporaries and retained `cached` rows; a 100 k-entry folder, ~20 MB).
+    ///   Bounded, not constant — the cheaper shape that would make it near-constant is named in
+    ///   design §17.
+    /// * **Prune (§8.2).** With [`DirSizeOpts::prune`] (the default) a child directory whose row is
+    ///   present and *clean* is credited without being read; a row carrying [`F_PARTIAL`] is a lower
+    ///   bound and is re-read (pruning on it would make one transient `EACCES` permanent). The
+    ///   question for a frame's whole child list is one [`SizeService::lookup_many`], never one per
+    ///   child (rev 2.1/F8). With the flag `false` neither the question nor the credit happens: the
+    ///   walk re-measures everything, which is what a repair (`Recalculate`, §2) and the parity gate
+    ///   need in order to distrust a *child* row rather than only their own root's.
+    /// * **Cancellation** is checked at the flat walk's own boundaries: per item, and before each
+    ///   directory read.
+    /// * **§8.3**: nothing above the root is written — the root's own frame is the last one emitted
+    ///   and `record_walk` drops anything outside `proof.root`'s subtree regardless.
     ///
     /// # Errors
     /// [`CoreError::NotFound`], [`CoreError::NotADir`], [`CoreError::Cancelled`],
@@ -983,78 +1026,211 @@ impl DirService {
         }
         // §8.4: the proof is captured *before* the first readdir, so a mutation that lands while
         // this walk is running costs the walk its rows instead of buying the cache a lie.
-        let key = SizeKey::host(path);
-        let proof = self.sizes.proof(&key);
-        let mut stack = vec![path.clone()];
-        let mut bytes: u64 = 0;
-        let mut files: u64 = 0;
-        let mut dirs: u32 = 0;
+        let proof = self.sizes.proof(&SizeKey::host(path));
+        // One timestamp for the whole fan-out: every row of one walk says when that walk ran.
+        let walked_at = now_epoch_secs();
+        let mut stack: Vec<SizeFrame> = vec![self.open_size_frame(path.clone(), opts.prune)];
+        let mut rows: Vec<(SizeKey, SizeRecord)> = Vec::new();
         let mut visited: u64 = 0;
+        // Files this walk *read*, which is the clock the progress throttle keeps. A pruned file is
+        // not visited and must not move it: the throttle measures the work the walk is doing.
+        let mut counted: u64 = 0;
         let mut last = String::new();
-        while let Some(dir) = stack.pop() {
-            cancel.check()?;
-            let entries = match self.source.read_dir(&dir) {
-                Ok(entries) => entries,
-                // Go skips a subtree it cannot read (`api/dir.go:375-380`: the walk callback returns
-                // nil on error), so an unreadable directory contributes nothing but is not an error.
-                Err(_) => continue,
-            };
-            for entry in entries {
-                cancel.check()?;
-                visited += 1;
-                if let Some(cap) = opts.walk_cap
-                    && usize::try_from(visited).unwrap_or(usize::MAX) > cap
-                {
-                    return Err(CoreError::CapacityExceeded {
-                        what: "dir_size walk",
-                        limit: cap,
-                    });
-                }
-                last = entry.file_name().to_string();
-                let Ok(child) = dir.join(entry.file_name()) else {
-                    continue;
+        // The root's answer, written the moment the root frame retires. A walk always ends that
+        // way (the stack starts with the root and only empties when it pops), so the `0/0`
+        // starting value is a formality the loop below overwrites.
+        let mut root = DirSizeStat {
+            path: path.clone(),
+            bytes: 0,
+            files_count: 0,
+        };
+        'walk: loop {
+            // §8.1's post-order moment: retire every frame whose children are done, deepest first,
+            // before taking another item. Chains of empty directories retire in one pass.
+            while stack
+                .last()
+                .is_some_and(|frame| frame.next >= frame.entries.len())
+            {
+                // `last()` just said a frame is there; `pop` cannot disagree.
+                let Some(frame) = stack.pop() else {
+                    break 'walk;
                 };
-                if entry.kind().is_dir() {
-                    dirs = dirs.saturating_add(1);
-                    stack.push(child);
-                    continue;
+                let (record, was_root) = retire_size_frame(frame, &mut stack, walked_at, &mut rows);
+                if rows.len() >= SIZE_ROW_BATCH {
+                    self.flush_size_rows(&proof, &mut rows);
                 }
-                // A file that will not stat is skipped entirely — no bytes, no count — as
-                // `api/dir.go:388-392` does, rather than becoming a phantom zero.
-                let Ok(info) = self.source.lstat(child.as_path()) else {
-                    continue;
-                };
-                bytes = bytes.saturating_add(u64::try_from(info.size()).unwrap_or(u64::MAX));
-                files += 1;
-                if files.is_multiple_of(opts.progress_every.max(1)) {
-                    progress.report(visited, bytes, &last);
+                if was_root {
+                    // The frame that just retired was the root's: its totals are the answer.
+                    root.bytes = record.bytes;
+                    root.files_count = record.files;
+                    break 'walk;
                 }
             }
+            // One item of the top frame (the loop above guarantees it has one left).
+            let Some(step) = stack.last_mut().and_then(SizeFrame::next_step) else {
+                break 'walk;
+            };
+            // The flat walk's boundaries, unchanged: per item, before the item is looked at.
+            if let Err(err) = cancel.check() {
+                self.flush_size_rows(&proof, &mut rows);
+                return Err(err);
+            }
+            visited += 1;
+            if let Some(cap) = opts.walk_cap
+                && usize::try_from(visited).unwrap_or(usize::MAX) > cap
+            {
+                self.flush_size_rows(&proof, &mut rows);
+                return Err(CoreError::CapacityExceeded {
+                    what: "dir_size walk",
+                    limit: cap,
+                });
+            }
+            last = step.name.clone();
+            let Some(child) = step.child else {
+                // A name the path layer refuses: lost, exactly as the flat walk lost it, and now
+                // the row says so instead of silently losing the bytes (§2's "we lose it and say
+                // so"). A lost *directory* also means a directory with no row, so not "known".
+                if let Some(frame) = stack.last_mut() {
+                    frame.lost_entry(step.is_dir);
+                }
+                continue;
+            };
+            if step.is_dir {
+                // §8.2: a clean cached child is credited, not re-read — when the caller wants the
+                // cached measurement at all (`DirSizeOpts::prune`). A `F_PARTIAL` row is a lower
+                // bound, so it is re-walked even here — and if it is still unreadable its row is
+                // rewritten with `F_PARTIAL` by the child frame itself.
+                if opts.prune
+                    && let Some(row) = step.hit.filter(|row| !row.has_flag(F_PARTIAL))
+                {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.prune_child(&row);
+                    }
+                    continue;
+                }
+                // The per-directory boundary the flat walk had before its `read_dir`.
+                if let Err(err) = cancel.check() {
+                    self.flush_size_rows(&proof, &mut rows);
+                    return Err(err);
+                }
+                // §9.5: a child under a refused prefix gets no row, so promising "every child
+                // directory has a row" (§6) would lie about it — a Size Tree scanning this frame
+                // would silently miss that subtree. Its bytes are still counted: the refusal is about
+                // caching, not about measuring.
+                if self.sizes.is_denied(&SizeKey::host(&child))
+                    && let Some(frame) = stack.last_mut()
+                {
+                    frame.known = false;
+                }
+                stack.push(self.open_size_frame(child, opts.prune));
+                continue;
+            }
+            // A file: Go's `d.Info()` is an `lstat` (`api/dir.go:388-392`), and a refusal
+            // contributes nothing to bytes *or* count — but it marks the frame partial, which is
+            // the difference between a lower bound and a lie.
+            let Ok(info) = self.source.lstat(child.as_path()) else {
+                if let Some(frame) = stack.last_mut() {
+                    frame.lost_entry(false);
+                }
+                continue;
+            };
+            if let Some(frame) = stack.last_mut() {
+                frame.credit_file(u64::try_from(info.size()).unwrap_or(u64::MAX));
+            }
+            counted += 1;
+            if counted.is_multiple_of(opts.progress_every.max(1)) {
+                // The ROOT's running total, which a frame stack holds as the sum of its open
+                // frames: every frame owns a disjoint slice of the root's subtree (its own files,
+                // plus the children that already popped into it), so the sum is the root's total at
+                // that instant — the same number the single-accumulator walk held after seeing the
+                // same items. (The *sequence* of reports is not the old walk's: a LIFO stack of
+                // pending directories visited the siblings in reverse, and this one goes depth-first
+                // in readdir order. The value of `items` and of `bytes` at a given visited item is
+                // the walk's own, as it always was; what is preserved is the contract of the two
+                // fields.) Reporting only `stack[0].bytes` would lag every open child frame and print
+                // `0 B` for a deep tree's whole first descent. `set`, not `add` — see
+                // [`DirSizeSink`].
+                let bytes = stack
+                    .iter()
+                    .fold(0u64, |sum, frame| sum.saturating_add(frame.bytes));
+                progress.report(visited, bytes, &last);
+            }
         }
-        progress.report(visited, bytes, &last);
-        let stat = DirSizeStat {
-            path: path.clone(),
-            bytes,
-            files_count: files,
+        progress.report(visited, root.bytes, &last);
+        // Whatever is left in the batch is complete and goes with the rest (§8.1: the last flush
+        // is the root's own row).
+        self.flush_size_rows(&proof, &mut rows);
+        Ok(root)
+    }
+
+    /// Hand the accumulated rows to the size cache and reset the accumulator (§8.1's batch).
+    ///
+    /// Called on the normal end, every [`SIZE_ROW_BATCH`] rows, and on the cancel/cap error paths:
+    /// a row is only ever handed over once its frame finished, so an abandoned walk still publishes
+    /// the subtrees it truly measured and nothing else.
+    fn flush_size_rows(&self, proof: &WalkProof, rows: &mut Vec<(SizeKey, SizeRecord)>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.sizes.record_walk(proof, std::mem::take(rows));
+    }
+
+    /// Open one directory of the walk: its names, plus the cache's answer for its child
+    /// directories (§8.2's one batched question per directory).
+    ///
+    /// `prune` is [`DirSizeOpts::prune`], and it decides whether the question is asked at all: a
+    /// fresh-measurement walk (`false`) credits no row, so it does not go and read the cache either
+    /// — one less batched lookup per directory, and no store transaction for an answer that would
+    /// be thrown away.
+    ///
+    /// A directory that will not read opens empty and **partial**: it still gets its `0/0` row
+    /// (§8.5, the golden database's `tree/noread-dir 0 0`), and it cannot claim
+    /// [`F_SUBTREE_KNOWN`] because it never enumerated the children it would have to prove.
+    fn open_size_frame(&self, dir: AbsPath, prune: bool) -> SizeFrame {
+        let (entries, unreadable) = match self.source.read_dir(&dir) {
+            // Go skips a subtree it cannot read (`api/dir.go:375-380`: the walk callback returns
+            // nil on error), so an unreadable directory contributes nothing but is not an error.
+            Ok(entries) => (entries, false),
+            Err(_) => (Vec::new(), true),
         };
-        // The walk's answer goes into the size cache and nowhere else (§7). The row is the root's
-        // and only the root's: it carries **no `F_SUBTREE_KNOWN`**, because this walk totals the
-        // root without proving that every child directory has a row of its own — that promise is
-        // the frame walk's (§8.1-8.2), and a root-only row must not make it.
-        self.sizes.record_walk(
-            &proof,
-            vec![(
-                key,
-                SizeRecord {
-                    bytes,
-                    files,
-                    dirs,
-                    walked_at: now_epoch_secs(),
-                    flags: 0,
-                },
-            )],
-        );
-        Ok(stat)
+        let cached = if prune {
+            self.child_rows(&dir, &entries)
+        } else {
+            Vec::new()
+        };
+        SizeFrame::open(dir, entries, cached, unreadable)
+    }
+
+    /// The cached rows of `entries`' directories, aligned with `entries` — **one**
+    /// [`SizeService::lookup_many`] for the whole child list, so a cold 100 000-directory walk pays
+    /// per *directory*, not per child (rev 2.1/F8). A directory with no child directory returns
+    /// without asking at all, the same guard [`DirService::page_sizes`] uses for a page of files.
+    fn child_rows(&self, dir: &AbsPath, entries: &[DirEntryLike]) -> Vec<Option<SizeRecord>> {
+        let keys: Vec<Option<SizeKey>> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .kind()
+                    .is_dir()
+                    .then(|| dir.join(&entry.name).ok())
+                    .flatten()
+                    .map(|child| SizeKey::host(&child))
+            })
+            .collect();
+        let asked: Vec<&SizeKey> = keys.iter().flatten().collect();
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let answered = self.sizes.lookup_many(&asked);
+        // `lookup_many` answers in order over the keys it was given, so the zip is the stitch back
+        // into the child list (file rows take a `None`, directory rows consume one answer).
+        let mut answered = answered.into_iter();
+        keys.into_iter()
+            .map(|key| match key {
+                Some(_) => answered.next().flatten(),
+                None => None,
+            })
+            .collect()
     }
 
     // -------------------------------------------------------------------------------- invalidation
@@ -1278,6 +1454,216 @@ impl Frame {
             idx: 0,
         }
     }
+}
+
+/// How many rows [`DirService::dir_size`] hands [`SizeService::record_walk`] at a time (§8.1:
+/// batched writes, one service lock and one queue push per 1 024 directories, not per directory).
+const SIZE_ROW_BATCH: usize = 1_024;
+
+/// One open directory of the size walk (design §8's `SizeFrame`), the shape [`Frame`] has for the
+/// flat listing walk.
+///
+/// A frame owns its own totals, which is the whole point: the flat stack the walk replaced had one
+/// accumulator for the root, so no directory but the root ever had a number that was *its* own, and
+/// there was no moment at which a directory's total was final. There is one now — when `next` passes
+/// `entries`.
+struct SizeFrame {
+    /// The directory. Its row's key, and the parent of every child name.
+    dir: AbsPath,
+    /// Σ `lstat().st_size` credited *here*: the frame's own files, plus every child frame that has
+    /// retired or pruned into it. Directories add no bytes of their own (Go's rule, §15).
+    bytes: u64,
+    /// Non-directory entries credited, same ownership.
+    files: u64,
+    /// Descendant directories in this subtree, the pruned ones included with their own descendants
+    /// (§8.2's `dirs` is what the Size Tree reads to answer "fully cached?").
+    dirs: u32,
+    /// The `readdir` answer, in the order the source gave it (the size walk never sorts: order
+    /// decides nothing the goldens pin, and `Frame`'s sort exists only because truncation depends
+    /// on it there).
+    entries: Vec<DirEntryLike>,
+    /// The cache's answer for each child directory, aligned with `entries` (empty when the
+    /// directory has no child directory, which is the common case and costs no lookup).
+    cached: Vec<Option<SizeRecord>>,
+    /// The next `entries` index to handle.
+    next: usize,
+    /// Something was lost on the way into `bytes`: this frame's own `read_dir` failed, a file would
+    /// not `lstat`, or a name the path layer refused — so `bytes` is a **lower bound** (§8.2). The
+    /// fourth case §8.2 lists, a total credited from a child's *partial* row, cannot happen: a
+    /// partial row is re-read rather than pruned on, which is the whole point of the flag.
+    partial: bool,
+    /// Every descendant directory of this frame has a row of its own — the children read here, and
+    /// each of *them* known (§6's "recursively"; see [`SizeFrame::credit_child`] for why that is
+    /// the honest reading and not the local one). Two things clear it rather than assume it: a child
+    /// the walk could not enumerate (its own children therefore have no rows), and a child under a
+    /// §9.5 refused prefix, whose row `SizeService::record_walk` is about to drop — the walk asks
+    /// [`SizeService::is_denied`] before it descends precisely so this flag stays true to its name.
+    known: bool,
+    /// This frame's own total took at least one shortcut (§8.2 pruned a child instead of reading
+    /// it).
+    from_cache: bool,
+}
+
+/// One entry of a frame, taken *out* of the frame so the stack is free to grow or shrink while the
+/// entry is being handled.
+struct SizeStep {
+    /// The entry's name, for the progress line.
+    name: String,
+    /// The readdir kind's answer (`EntryKind::Dir` only: a link to a directory is a file at its
+    /// link size, `api/dir.go:388-397`).
+    is_dir: bool,
+    /// The child path, or `None` when the path layer refused the name (a lost entry).
+    child: Option<AbsPath>,
+    /// The cache's row for this child directory, if it had one (`F_PARTIAL` included: the caller
+    /// decides, §8.2).
+    hit: Option<SizeRecord>,
+}
+
+impl SizeFrame {
+    /// A frame over `dir`'s names. `unreadable` is the `read_dir` failure that leaves the frame
+    /// empty: it still gets a row, and that row says it is not the whole story (§8.5).
+    fn open(
+        dir: AbsPath,
+        entries: Vec<DirEntryLike>,
+        cached: Vec<Option<SizeRecord>>,
+        unreadable: bool,
+    ) -> Self {
+        Self {
+            dir,
+            bytes: 0,
+            files: 0,
+            dirs: 0,
+            entries,
+            cached,
+            next: 0,
+            partial: unreadable,
+            known: !unreadable,
+            from_cache: false,
+        }
+    }
+
+    /// The next entry to handle, or `None` when the frame has none left — which is exactly the
+    /// condition for retiring it (§8.1).
+    fn next_step(&mut self) -> Option<SizeStep> {
+        let entry = self.entries.get(self.next)?;
+        let name = entry.name.clone();
+        let is_dir = entry.kind().is_dir();
+        let hit = self.cached.get(self.next).copied().flatten();
+        let child = self.dir.join(&name).ok();
+        self.next += 1;
+        Some(SizeStep {
+            name,
+            is_dir,
+            child,
+            hit,
+        })
+    }
+
+    /// An entry the walk could not use: a file Go would lose silently (`api/dir.go:388-392`,
+    /// `d.Info()` failed) or a name the path layer refused. The total loses it and the row says so —
+    /// but only a lost *directory* breaks the promise that every descendant has a row, because a
+    /// lost file is not a directory, and `F_SUBTREE_KNOWN` is about directories. (An unreadable
+    /// child *directory* is not this path: it opens its own frame, and that frame says it is
+    /// partial and not known.)
+    fn lost_entry(&mut self, is_dir: bool) {
+        self.partial = true;
+        if is_dir {
+            self.known = false;
+        }
+    }
+
+    /// One file this frame read (§15: bytes from the `lstat`, and the count goes up with it).
+    fn credit_file(&mut self, size: u64) {
+        self.bytes = self.bytes.saturating_add(size);
+        self.files = self.files.saturating_add(1);
+    }
+
+    /// §8.2's prune: a child directory that already has a **clean** row is credited without being
+    /// read. `row.dirs` is that child's descendants, so this frame gains the child itself plus what
+    /// the child's row counted under it.
+    ///
+    /// A row carrying `F_PARTIAL` never reaches here (the caller re-reads it), which is why the
+    /// credit does not have to propagate `partial` — and the reason it must never be pruned on is
+    /// that a partial row is a lower bound: believing it once would make a transient `EACCES`
+    /// permanent.
+    fn prune_child(&mut self, row: &SizeRecord) {
+        self.bytes = self.bytes.saturating_add(row.bytes);
+        self.files = self.files.saturating_add(row.files);
+        // `1 + row.dirs` as two saturating steps: a row whose `dirs` is `u32::MAX` (a corrupt or
+        // hand-written one) must not panic the walk on an addition overflow.
+        self.dirs = self.dirs.saturating_add(1).saturating_add(row.dirs);
+        // The child's subtree is only as complete as its own row claims (§6).
+        self.known &= row.has_flag(F_SUBTREE_KNOWN);
+        self.from_cache = true;
+    }
+
+    /// A retired child frame, credited into its parent. The child is a descendant directory and got
+    /// its row, so it counts in `dirs` even when it could not be read (§8.5's `0/0` row).
+    fn credit_child(&mut self, child: &SizeFrame) {
+        self.bytes = self.bytes.saturating_add(child.bytes);
+        self.files = self.files.saturating_add(child.files);
+        self.dirs = self.dirs.saturating_add(1).saturating_add(child.dirs);
+        // §8.2: `F_PARTIAL` propagates upward into *every* ancestor, so a total that lost a child is
+        // never believed as exact anywhere above the loss.
+        self.partial |= child.partial;
+        // §6 read literally — "every child directory has a row, **recursively**". A child that
+        // could not be read is *handled* in §8.6's sense (it has a row saying so, so the parent
+        // need not walk it), but its own children have no rows, so a prefix scan of the parent is
+        // not a complete picture and the parent cannot promise one. `known` therefore ANDs rather
+        // than merely asking "did I get a row for each child".
+        self.known &= child.known;
+    }
+
+    /// The row's flags. `F_FROM_CACHE` is **not** propagated upward on purpose: it says which
+    /// directory took a shortcut, so a scan of a walked tree can tell the skipped directories apart
+    /// from the re-read ones; the ancestors of a shortcut took their own decision, and a flag that
+    /// smeared upward would say "this total is assembled" for a directory that was read whole.
+    /// Nothing prunes or invalidates on `F_FROM_CACHE` (§8.2 prunes on the *absence* of
+    /// `F_PARTIAL`), so keeping it local costs nothing and buys provenance.
+    const fn flags(&self) -> u16 {
+        let mut flags = 0u16;
+        if self.partial {
+            flags |= F_PARTIAL;
+        }
+        if self.known {
+            flags |= F_SUBTREE_KNOWN;
+        }
+        if self.from_cache {
+            flags |= F_FROM_CACHE;
+        }
+        flags
+    }
+}
+
+/// §8.1's emit: the frame's children are exhausted, so its numbers are final. Write its row, credit
+/// the parent, and say whether this was the root (which ends the walk).
+///
+/// This is the only place a row is produced, and it is reached only from a finished frame — which
+/// is what makes "a cancelled walk leaves no half-measured row" a property of the shape rather than
+/// of a cleanup path: a frame that did not finish is simply never retired, so it never gets a row
+/// and never sets `F_SUBTREE_KNOWN`.
+fn retire_size_frame(
+    frame: SizeFrame,
+    stack: &mut [SizeFrame],
+    walked_at: i64,
+    rows: &mut Vec<(SizeKey, SizeRecord)>,
+) -> (SizeRecord, bool) {
+    let record = SizeRecord {
+        bytes: frame.bytes,
+        files: frame.files,
+        dirs: frame.dirs,
+        walked_at,
+        flags: frame.flags(),
+    };
+    let was_root = match stack.last_mut() {
+        Some(parent) => {
+            parent.credit_child(&frame);
+            false
+        }
+        None => true,
+    };
+    rows.push((SizeKey::host(&frame.dir), record));
+    (record, was_root)
 }
 
 impl Row {
@@ -1725,16 +2111,28 @@ mod tests {
         // 10 (a) + 3 (l, counted by its *link* size: Go's `d.Info()` is lstat) + 5 (c); `gone` skipped.
         assert_eq!(stat.bytes, 18);
         assert_eq!(stat.files_count, 3);
-        // …and the walk's answer is now in the size cache, as one row for the root (§7 replaced
-        // the listing's own cache with the service, so that is what the assertion goes through).
-        // `F_SUBTREE_KNOWN` is deliberately *not* set: `sub` has no row of its own yet.
+        // …and the walk's answer is now in the size cache (the frame walk writes a row per
+        // directory, so `/r/sub` has one too), and the root's own row is the walk's answer.
         let row = svc
             .sizes()
             .lookup(&SizeKey::host(&abs("/r")))
             .expect("the walk recorded its root row");
         assert_eq!((row.bytes, row.files), (18, 3));
         assert_eq!(row.dirs, 1, "/r/sub is the walk's one descendant directory");
-        assert_eq!(row.flags, 0, "a root-only row proves no subtree");
+        // `F_SUBTREE_KNOWN`: `sub` was descended and got its own row. `F_PARTIAL`: `gone` would not
+        // `lstat`, so 18 is the number Go computed and a lower bound at once (§8.2). A lost *file*
+        // does not unset `known` — the promise is about directories having rows.
+        assert_eq!(
+            row.flags,
+            F_SUBTREE_KNOWN | F_PARTIAL,
+            "a walk that finished, whose total is a lower bound"
+        );
+        let sub = svc
+            .sizes()
+            .lookup(&SizeKey::host(&abs("/r/sub")))
+            .expect("the fan-out wrote the descendant row");
+        assert_eq!((sub.bytes, sub.files, sub.dirs), (5, 1, 0));
+        assert_eq!(sub.flags, F_SUBTREE_KNOWN, "a leaf read whole");
     }
 
     /// §10.1's read path, which is also Go's `/api/dir` behaviour (`api/dir.go:249-257`): a
@@ -1893,6 +2291,7 @@ mod tests {
         let opts = DirSizeOpts {
             walk_cap: None,
             progress_every: 32,
+            ..DirSizeOpts::default()
         };
         let err = svc
             .dir_size(&abs("/r"), &opts, &token, &sink)
@@ -1908,9 +2307,12 @@ mod tests {
             !sink.reports.lock().map(|g| g.is_empty()).unwrap_or(true),
             "progress was reported before the cancellation"
         );
+        // A cancelled walk writes no row for a frame it did not finish (§8.1). This tree's only
+        // frame is the root's, so it writes nothing at all; the subtrees a cancelled walk *did*
+        // finish are `a_cancelled_walk_leaves_no_half_measured_row`.
         assert!(
             svc.sizes().lookup(&SizeKey::host(&abs("/r"))).is_none(),
-            "a cancelled walk caches nothing"
+            "the root's frame never retired"
         );
     }
 
@@ -1950,6 +2352,695 @@ mod tests {
             )
             .expect("uncapped");
         assert_eq!((stat.bytes, stat.files_count), (10, 10));
+    }
+
+    /// The same as [`abs`], for a tree this test built under `crate::scratch`.
+    fn abs_path(p: &std::path::Path) -> AbsPath {
+        AbsPath::try_from(p).expect("a scratch path is absolute")
+    }
+
+    /// §8.1's fan-out: one walk of a root writes a row for **every** directory it visited, not one
+    /// for the root. The numbers are the frame's own, so a parent's total is the sum of the rows
+    /// under it plus its own files — which is what lets a later walk prune on any of them.
+    #[test]
+    fn walking_a_directory_caches_every_directory_beneath_it() {
+        let (svc, fake) = svc();
+        // /r: top.txt(2), a/, c/ · /r/a: a.txt(3), b/ · /r/a/b: deep.txt(5) · /r/c: empty.
+        fake.add_tree("/r", vec![file("top", 2, 1).0, dir("a"), dir("c")]);
+        fake.add_stat("/r/top", file("top", 2, 1).1);
+        fake.add_tree("/r/a", vec![file("a", 3, 2).0, dir("b")]);
+        fake.add_stat("/r/a/a", file("a", 3, 2).1);
+        fake.add_tree("/r/a/b", vec![file("deep", 5, 3).0]);
+        fake.add_stat("/r/a/b/deep", file("deep", 5, 3).1);
+        fake.add_tree("/r/c", vec![]);
+        let stat = svc
+            .dir_size(
+                &abs("/r"),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk");
+        assert_eq!((stat.bytes, stat.files_count), (10, 3), "the root's total");
+        // One row per directory, each with the subtree total *under that directory*.
+        for (path, bytes, files, dirs) in [
+            ("/r", 10u64, 3u64, 3u32),
+            ("/r/a", 8, 2, 1),
+            ("/r/a/b", 5, 1, 0),
+            // An empty directory gets a row too (§8.5, the golden database's `tree/empty-dir 0 0`).
+            ("/r/c", 0, 0, 0),
+        ] {
+            let row = svc
+                .sizes()
+                .lookup(&SizeKey::host(&abs(path)))
+                .unwrap_or_else(|| panic!("{path} has a row after one walk of /r"));
+            assert_eq!(
+                (row.bytes, row.files, row.dirs),
+                (bytes, files, dirs),
+                "{path}"
+            );
+            assert_eq!(
+                row.flags, F_SUBTREE_KNOWN,
+                "{path}: every child directory was descended, so the row promises a complete scan"
+            );
+        }
+        assert!(
+            svc.sizes().subtree_known(&SizeKey::host(&abs("/r"))),
+            "§6: one flag answers 'is this subtree already measured?'"
+        );
+    }
+
+    /// §9.5 x §6: a directory the cache refuses is still *measured* into its parent's total, but the
+    /// parent may not then claim a complete scan — a Size Tree that trusted the flag would never see
+    /// the refused subtree at all.
+    #[test]
+    fn a_refused_directory_is_counted_but_breaks_the_complete_scan_promise() {
+        let (svc, fake) = svc();
+        // /r: keep.txt(2), app/(refused), data/(NOT refused) · /r/app: bytes(4) · /r/data: fine(1).
+        // `data` is the control: without it, "the root does not promise" would also be satisfied by
+        // a walk that never sets `F_SUBTREE_KNOWN` anywhere (rev 2.3/B5).
+        fake.add_tree("/r", vec![file("keep", 2, 1).0, dir("app"), dir("data")]);
+        fake.add_stat("/r/keep", file("keep", 2, 1).1);
+        fake.add_tree("/r/app", vec![file("bytes", 4, 2).0]);
+        fake.add_stat("/r/app/bytes", file("bytes", 4, 2).1);
+        fake.add_tree("/r/data", vec![file("fine", 1, 3).0]);
+        fake.add_stat("/r/data/fine", file("fine", 1, 3).1);
+        svc.sizes().add_denied(&SizeKey::host(&abs("/r/app")));
+        let stat = svc
+            .dir_size(
+                &abs("/r"),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk");
+        assert_eq!(
+            (stat.bytes, stat.files_count),
+            (7, 3),
+            "the refusal is about caching, so the refused subtree is still counted"
+        );
+        assert!(
+            svc.sizes().lookup(&SizeKey::host(&abs("/r/app"))).is_none(),
+            "§9.5: nothing under a refused prefix gets a row"
+        );
+        let data = svc
+            .sizes()
+            .lookup(&SizeKey::host(&abs("/r/data")))
+            .expect("the walked child that is *not* refused has its row");
+        assert!(
+            data.has_flag(F_SUBTREE_KNOWN),
+            "the control: the flag IS settable in this walk, so its absence above is the refusal's \
+             doing and not a walk that never sets it (§6)"
+        );
+        assert!(
+            !svc.sizes().subtree_known(&SizeKey::host(&abs("/r"))),
+            "§6: the parent cannot promise a scan that is missing a child",
+        );
+    }
+
+    /// §6's "recursively", and the reason `known` is **ANDed upward** rather than asked locally
+    /// ([`SizeFrame::credit_child`]): a refusal two levels down must clear the promise all the way to
+    /// the root, because the root's row is the one a Size Tree scan starts from — a root that
+    /// promised "complete" would never descend into `/r/mid` and would never see that
+    /// `/r/mid/app/deeper` has no row at all.
+    #[test]
+    fn a_denied_grandchild_clears_the_promise_all_the_way_to_the_root() {
+        let (svc, fake) = svc();
+        // /r: keep(1), mid/ · /r/mid: app/(refused), o(2) · /r/mid/app: x(4) and a child directory.
+        fake.add_tree("/r", vec![file("keep", 1, 1).0, dir("mid")]);
+        fake.add_stat("/r/keep", file("keep", 1, 1).1);
+        fake.add_tree("/r/mid", vec![dir("app"), file("o", 2, 2).0]);
+        fake.add_stat("/r/mid/o", file("o", 2, 2).1);
+        fake.add_tree("/r/mid/app", vec![file("x", 4, 3).0]);
+        fake.add_stat("/r/mid/app/x", file("x", 4, 3).1);
+        fake.add_tree("/r/mid/app/deeper", vec![]);
+        svc.sizes().add_denied(&SizeKey::host(&abs("/r/mid/app")));
+        let stat = svc
+            .dir_size(
+                &abs("/r"),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk");
+        assert_eq!(
+            (stat.bytes, stat.files_count),
+            (7, 3),
+            "the refused subtree is measured into the root's total (§9.5)"
+        );
+        assert!(
+            svc.sizes()
+                .lookup(&SizeKey::host(&abs("/r/mid/app")))
+                .is_none(),
+            "no row under the refusal, at any depth"
+        );
+        let mid = svc
+            .sizes()
+            .lookup(&SizeKey::host(&abs("/r/mid")))
+            .expect("`mid` was walked, so it has a row");
+        assert!(
+            !mid.has_flag(F_SUBTREE_KNOWN),
+            "the parent of the refused prefix loses the promise: its child's rows do not exist"
+        );
+        assert!(
+            !svc.sizes().subtree_known(&SizeKey::host(&abs("/r"))),
+            "…and it clears upward with the retired frames, so the ROOT does not promise either"
+        );
+    }
+
+    /// §8.2's prune, measured: the second walk of the same tree reads **one** directory (its own
+    /// root, which it never prunes on itself) and credits the rest off the rows the first walk
+    /// wrote — and the answer is identical, which is the only reason pruning is allowed at all.
+    #[test]
+    fn a_second_walk_reads_only_the_directories_it_has_not_measured() {
+        let fake = Arc::new(Fake::new());
+        fake.add_tree("/r", vec![file("top", 2, 1).0, dir("a"), dir("c")]);
+        fake.add_stat("/r/top", file("top", 2, 1).1);
+        fake.add_tree("/r/a", vec![file("a", 3, 2).0, dir("b")]);
+        fake.add_stat("/r/a/a", file("a", 3, 2).1);
+        fake.add_tree("/r/a/b", vec![file("deep", 5, 3).0]);
+        fake.add_stat("/r/a/b/deep", file("deep", 5, 3).1);
+        fake.add_tree("/r/c", vec![]);
+        let limits = Arc::new(Limits::default());
+        let counter = Arc::new(CountingSource::new(Arc::clone(&fake) as Arc<dyn FsSource>));
+        let svc = DirService::new(
+            Arc::clone(&counter) as Arc<dyn FsSource>,
+            Arc::clone(&limits),
+            SizeService::memory_only(&limits),
+        );
+        let walk = || {
+            svc.dir_size(
+                &abs("/r"),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk")
+        };
+
+        let first = walk();
+        let first_reads = counter.reads();
+        let first_stats = counter.stats();
+        // Cold: the walk read all four directories and stat'ed the three files, plus the root gate.
+        assert_eq!(first_reads, 4, "one readdir per directory of the tree");
+        assert_eq!(
+            first_stats, 4,
+            "three files plus the root's own `lstat` gate"
+        );
+
+        let second = walk();
+        assert_eq!(
+            (second.bytes, second.files_count),
+            (first.bytes, first.files_count),
+            "a prune must never change an answer"
+        );
+        assert_eq!(
+            counter.reads() - first_reads,
+            1,
+            "the warm walk re-read its own root and pruned all three children"
+        );
+        // Two, not one: the root's own `lstat` gate, and the root's own file, which is re-read
+        // because a prune is about child *directories* — the frame the walk starts in is always
+        // walked. No file under a pruned child is touched, which is what the 4 → 2 split shows.
+        assert_eq!(
+            counter.stats() - first_stats,
+            2,
+            "the root gate plus the root's own file, and nothing inside a pruned child"
+        );
+    }
+
+    /// The other half of §8.2's promise, measured the same way: `DirSizeOpts::prune: false` is the
+    /// **fresh** measurement (rev 2.3/B3), so on a tree every directory of which already has a clean
+    /// row the walk reads them all again — exactly the readdir count a cold walk paid — and the rows
+    /// it writes say so: no [`F_FROM_CACHE`] anywhere, because this walk took no shortcut. That is
+    /// what `Folder size ▸ Recalculate` (§2's manual repair, §16 step 7) and the `dir-size-*.json`
+    /// gate need: a pruning walk cannot re-measure the child row it is being asked to distrust, since
+    /// a clean child row is *credited* rather than read.
+    #[test]
+    fn a_walk_that_declines_to_prune_re_reads_a_warm_tree_in_full() {
+        let fake = Arc::new(Fake::new());
+        // The tree of `a_second_walk_reads_only_the_directories_it_has_not_measured`, same counts.
+        fake.add_tree("/r", vec![file("top", 2, 1).0, dir("a"), dir("c")]);
+        fake.add_stat("/r/top", file("top", 2, 1).1);
+        fake.add_tree("/r/a", vec![file("a", 3, 2).0, dir("b")]);
+        fake.add_stat("/r/a/a", file("a", 3, 2).1);
+        fake.add_tree("/r/a/b", vec![file("deep", 5, 3).0]);
+        fake.add_stat("/r/a/b/deep", file("deep", 5, 3).1);
+        fake.add_tree("/r/c", vec![]);
+        let limits = Arc::new(Limits::default());
+        let counter = Arc::new(CountingSource::new(Arc::clone(&fake) as Arc<dyn FsSource>));
+        let svc = DirService::new(
+            Arc::clone(&counter) as Arc<dyn FsSource>,
+            Arc::clone(&limits),
+            SizeService::memory_only(&limits),
+        );
+        let walk = |prune: bool| {
+            svc.dir_size(
+                &abs("/r"),
+                &DirSizeOpts {
+                    prune,
+                    ..DirSizeOpts::default()
+                },
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk")
+        };
+
+        let cold = walk(true);
+        let cold_reads = counter.reads();
+        let cold_stats = counter.stats();
+        assert_eq!(cold_reads, 4, "cold: one readdir per directory");
+        assert_eq!(
+            cold_stats, 4,
+            "cold: the root gate plus the tree's three files"
+        );
+
+        // Fully warm now: every child has a clean row, so the pruning walk reads its own root only.
+        let warm = walk(true);
+        assert_eq!(
+            (warm.bytes, warm.files_count),
+            (cold.bytes, cold.files_count),
+            "§8.2: a prune changes the reads, never the answer"
+        );
+        assert_eq!(
+            counter.reads() - cold_reads,
+            1,
+            "the warm walk pruned all three children"
+        );
+        let warm_reads = counter.reads();
+        let warm_stats = counter.stats();
+
+        // …and the same walk with the flag off pays the cold walk's readdir count again.
+        let fresh = walk(false);
+        assert_eq!(
+            (fresh.bytes, fresh.files_count),
+            (cold.bytes, cold.files_count),
+            "a fresh walk agrees with the cached one to the byte, which is what makes pruning safe"
+        );
+        assert_eq!(
+            counter.reads() - warm_reads,
+            4,
+            "prune: false re-read every directory of a fully warm tree, root and children alike"
+        );
+        assert_eq!(
+            counter.stats() - warm_stats,
+            4,
+            "and re-`lstat`ed all three files plus its own root gate, the cold walk's number"
+        );
+        for path in ["/r", "/r/a", "/r/a/b", "/r/c"] {
+            let row = svc
+                .sizes()
+                .lookup(&SizeKey::host(&abs(path)))
+                .unwrap_or_else(|| panic!("{path}: the fresh walk still fans out (§8.1)"));
+            assert_eq!(
+                row.flags & F_FROM_CACHE,
+                0,
+                "{path}: nothing was credited from a row, so the row must not claim it was (§8.2)"
+            );
+        }
+    }
+
+    /// §8.1's post-order walk with §8.2's prune in the SAME entry list — the shape nothing else in
+    /// here covers. `child_rows` answers positionally and `SizeFrame::next_step` stitches by index,
+    /// so a one-slot shift either re-reads a child that had a row or skips a file, and only a frame
+    /// that interleaves prunes, misses and files can tell which happened. Here: `/r`'s children are
+    /// `f1, cached, f2, miss, f3, last`, with `cached` and `last` (the LAST slot, the off-by-one
+    /// magnet) already walked and `miss` not (rev 2.3/B6).
+    #[test]
+    fn an_interleaved_frame_of_prunes_and_misses_walks_like_a_cold_one() {
+        // (a helper, because the cold reference needs the same tree in its own source).
+        fn build(fake: &Fake) {
+            fake.add_tree(
+                "/r",
+                vec![
+                    file("f1", 1, 1).0,
+                    dir("cached"),
+                    file("f2", 2, 1).0,
+                    dir("miss"),
+                    file("f3", 3, 1).0,
+                    dir("last"),
+                ],
+            );
+            for (name, size) in [("f1", 1), ("f2", 2), ("f3", 3)] {
+                fake.add_stat(&format!("/r/{name}"), file(name, size, 1).1);
+            }
+            fake.add_tree("/r/cached", vec![file("a", 7, 2).0]);
+            fake.add_stat("/r/cached/a", file("a", 7, 2).1);
+            fake.add_tree("/r/miss", vec![file("b", 11, 3).0]);
+            fake.add_stat("/r/miss/b", file("b", 11, 3).1);
+            fake.add_tree("/r/last", vec![file("z", 13, 4).0]);
+            fake.add_stat("/r/last/z", file("z", 13, 4).1);
+        }
+        let walk_of = |svc: &DirService, path: &str| {
+            svc.dir_size(
+                &abs(path),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk")
+        };
+
+        // The reference: the same tree, the same walk, an empty cache.
+        let (cold_svc, cold_fake) = svc();
+        build(&cold_fake);
+        let cold = walk_of(&cold_svc, "/r");
+
+        let (svc, fake) = svc();
+        build(&fake);
+        // Seed: two of the three children were walked on their own, so the root's frame sees
+        // `cached` = hit, `miss` = miss, `last` = hit, interleaved with three files.
+        walk_of(&svc, "/r/cached");
+        walk_of(&svc, "/r/last");
+        let counter = Arc::new(CountingSource::new(Arc::clone(&fake) as Arc<dyn FsSource>));
+        let warm_svc = DirService::new(
+            Arc::clone(&counter) as Arc<dyn FsSource>,
+            Arc::new(Limits::default()),
+            Arc::clone(svc.sizes()),
+        );
+        let reads_before = counter.reads();
+        let stats_before = counter.stats();
+        let warm = walk_of(&warm_svc, "/r");
+        let reads = counter.reads() - reads_before;
+        let stats = counter.stats() - stats_before;
+
+        assert_eq!(
+            (warm.bytes, warm.files_count),
+            (cold.bytes, cold.files_count),
+            "§8.2: 37 B / 6 files, once each, whether a child was credited or read"
+        );
+        assert_eq!(
+            reads, 2,
+            "`/r` and `/r/miss` only: both cached children were credited, not re-read (§8.2)"
+        );
+        assert_eq!(
+            stats, 5,
+            "the root's gate, the root's three files, and `miss`'s file — a pruned child's files \
+             are never touched (§8.2's credit, not a re-`lstat`)"
+        );
+        // Every row of the pruned walk is byte-identical to the cold walk's, descendants included:
+        // the prune must be invisible in the cache, not just in the root's total. `F_FROM_CACHE` is
+        // the one flag that legitimately differs — it *means* "this total took a shortcut".
+        for path in ["/r", "/r/cached", "/r/miss", "/r/last"] {
+            let key = SizeKey::host(&abs(path));
+            let cold_row = cold_svc
+                .sizes()
+                .lookup(&key)
+                .unwrap_or_else(|| panic!("{path}: the cold walk wrote a row (§8.1)"));
+            let warm_row = warm_svc
+                .sizes()
+                .lookup(&key)
+                .unwrap_or_else(|| panic!("{path}: the pruned walk wrote a row (§8.1)"));
+            assert_eq!(
+                (
+                    warm_row.bytes,
+                    warm_row.files,
+                    warm_row.dirs,
+                    warm_row.flags & !F_FROM_CACHE
+                ),
+                (
+                    cold_row.bytes,
+                    cold_row.files,
+                    cold_row.dirs,
+                    cold_row.flags & !F_FROM_CACHE
+                ),
+                "{path}: a pruned child and a read child must produce the same row"
+            );
+        }
+    }
+
+    /// The off-by-one guard for `SizeFrame::next_step`: a frame whose ONLY directory slot is at the
+    /// head of the entry list, and one whose only directory is at the tail. A `next` that led the
+    /// `cached` index by one, or a `cached` built one slot short, would drop the prune in one of
+    /// these two and the readdir count says which (rev 2.3/B6, with the interleaved frame above).
+    #[test]
+    fn a_lone_cached_child_at_the_head_or_the_tail_of_a_frame_is_the_one_pruned() {
+        for head in [true, false] {
+            let name = if head { "head" } else { "tail" };
+            let fake = Arc::new(Fake::new());
+            let entries = if head {
+                vec![dir("head"), file("a", 1, 1).0, file("b", 2, 1).0]
+            } else {
+                vec![file("a", 1, 1).0, file("b", 2, 1).0, dir("tail")]
+            };
+            fake.add_tree("/r", entries);
+            fake.add_stat("/r/a", file("a", 1, 1).1);
+            fake.add_stat("/r/b", file("b", 2, 1).1);
+            fake.add_tree(&format!("/r/{name}"), vec![file("deep", 4, 2).0]);
+            fake.add_stat(&format!("/r/{name}/deep"), file("deep", 4, 2).1);
+            let limits = Arc::new(Limits::default());
+            let counter = Arc::new(CountingSource::new(Arc::clone(&fake) as Arc<dyn FsSource>));
+            let svc = DirService::new(
+                Arc::clone(&counter) as Arc<dyn FsSource>,
+                Arc::clone(&limits),
+                SizeService::memory_only(&limits),
+            );
+            // Warm the child alone: the frame's `cached` then has exactly one Some slot, the one
+            // under test, at index 0 or at index 2.
+            svc.dir_size(
+                &abs(&format!("/r/{name}")),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("child walk");
+            let before = counter.reads();
+            let stat = svc
+                .dir_size(
+                    &abs("/r"),
+                    &DirSizeOpts::default(),
+                    &CancelToken::new(),
+                    &SilentSink,
+                )
+                .expect("walk");
+            assert_eq!(
+                (stat.bytes, stat.files_count),
+                (7, 3),
+                "the {name} child's bytes came from its row, and no file was skipped for it"
+            );
+            assert_eq!(
+                counter.reads() - before,
+                1,
+                "the {name} slot was the pruned one: `/r` was the only directory read (§8.2)"
+            );
+        }
+    }
+
+    /// §8.2's correction of rev 1: a row carrying `F_PARTIAL` is a **lower bound**, so it is never a
+    /// prune — one transient `EACCES` must not become a permanent wrong number. The unreadable
+    /// child still gets its `0/0` row (§8.5, the golden's `tree/noread-dir`), and the flag climbs
+    /// into every ancestor of the walk.
+    #[test]
+    #[cfg(unix)]
+    fn a_directory_that_could_not_be_read_is_never_pruned_on() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::scratch::Scratch::new("core-size-noread");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(tree.join("dark")).expect("dark dir");
+        std::fs::create_dir_all(tree.join("lit")).expect("lit dir");
+        std::fs::write(tree.join("top.txt"), b"12345").expect("top file");
+        std::fs::write(tree.join("dark/inner.txt"), b"678").expect("inner file");
+        std::fs::write(tree.join("lit/ok.txt"), b"9").expect("lit file");
+        std::fs::set_permissions(tree.join("dark"), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let limits = Arc::new(Limits::default());
+        let svc = DirService::new(
+            Arc::new(OsDirRead),
+            Arc::clone(&limits),
+            SizeService::memory_only(&limits),
+        );
+        let walk = || {
+            svc.dir_size(
+                &abs_path(&tree),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk")
+        };
+        let row = |p: &std::path::Path| {
+            svc.sizes()
+                .lookup(&SizeKey::host(&abs_path(p)))
+                .expect("the walk wrote this row")
+        };
+
+        let cold = walk();
+        assert_eq!(
+            (cold.bytes, cold.files_count),
+            (6, 2),
+            "the unreadable directory contributes nothing (Go's skip, `api/dir.go:375-380`)"
+        );
+        let dark = row(&tree.join("dark"));
+        assert_eq!(
+            (dark.bytes, dark.files),
+            (0, 0),
+            "an unreadable directory still gets a row (the golden's `tree/noread-dir 0 0`)"
+        );
+        assert!(
+            dark.has_flag(F_PARTIAL),
+            "and the row says it is a lower bound"
+        );
+        assert!(
+            !dark.has_flag(F_SUBTREE_KNOWN),
+            "it never enumerated its children, so it cannot promise they have rows"
+        );
+        let top = row(&tree);
+        assert!(
+            top.has_flag(F_PARTIAL),
+            "§8.2: the flag propagates upward into every ancestor"
+        );
+        assert!(
+            !top.has_flag(F_SUBTREE_KNOWN),
+            "…and so does the missing promise: `dark`'s own children have no rows"
+        );
+        assert!(
+            !row(&tree.join("lit")).has_flag(F_PARTIAL),
+            "the directory that read fine is not marked because its sibling failed"
+        );
+
+        // The mode comes back. The next walk must re-read the child — its row is partial, and a
+        // partial row is never a prune — and the bytes it had to leave out appear.
+        std::fs::set_permissions(tree.join("dark"), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        let warm = walk();
+        assert_eq!(
+            (warm.bytes, warm.files_count),
+            (9, 3),
+            "the child's file is counted this time, so the child was walked and not pruned"
+        );
+        let dark = row(&tree.join("dark"));
+        assert_eq!(
+            (dark.bytes, dark.files),
+            (3, 1),
+            "the child's own row was rewritten"
+        );
+        assert!(
+            !dark.has_flag(F_PARTIAL),
+            "and the lower-bound flag is gone now that the row is honest"
+        );
+        let top = row(&tree);
+        assert_eq!((top.bytes, top.files), (9, 3));
+        assert!(
+            top.has_flag(F_SUBTREE_KNOWN),
+            "with every descendant finally read, the root can promise a complete scan"
+        );
+        assert!(
+            top.has_flag(F_FROM_CACHE),
+            "`lit` was pruned on its clean row, so the root's total is partly assembled"
+        );
+    }
+
+    /// A source that asks for cancellation itself, mid-tree: the walk stops inside `d2`, so `d0`
+    /// and `d1` finished and `d2`…`d4` and the root did not.
+    struct CancellingTree {
+        token: CancelToken,
+        /// After how many file `lstat`s the cancellation is requested.
+        after: u64,
+        stats: std::sync::atomic::AtomicU64,
+    }
+
+    impl FsSource for CancellingTree {
+        fn read_dir(&self, path: &AbsPath) -> Result<Vec<DirEntryLike>, CoreError> {
+            let text = path.to_string_lossy();
+            if text == "/r" {
+                return Ok((0..5)
+                    .map(|i| DirEntryLike::new(format!("d{i}"), EntryKind::Dir))
+                    .collect());
+            }
+            if let Some(dir) = text.strip_prefix("/r/") {
+                return Ok((0..10)
+                    .map(|i| DirEntryLike::new(format!("{dir}-f{i}"), EntryKind::File))
+                    .collect());
+            }
+            Err(CoreError::NotFound {
+                path: text,
+                source_path: None,
+            })
+        }
+
+        fn lstat(&self, path: &Path) -> Result<InfoEntry, CoreError> {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let n = self.stats.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            // The root's own gate is the first `lstat`; from file number `after` on, the walk is
+            // cancelled on the way in.
+            if name == "r" {
+                return Ok(InfoEntry::new(
+                    "r",
+                    EntryKind::Dir,
+                    40,
+                    Some(1),
+                    Some(0o040755),
+                ));
+            }
+            if n >= self.after {
+                self.token.cancel();
+            }
+            Ok(InfoEntry::new(
+                name,
+                EntryKind::File,
+                1,
+                Some(1),
+                Some(0o100644),
+            ))
+        }
+    }
+
+    /// §8.1's promise, pinned: the walk only ever emits a *finished* frame, so a cancelled walk
+    /// leaves real rows behind (the subtrees it completed) and no half-measured ones — the
+    /// directories it stopped inside have **no** row, which renders `--`, never a wrong number.
+    #[test]
+    fn a_cancelled_walk_leaves_no_half_measured_row() {
+        let token = CancelToken::new();
+        // `r`'s gate is stat 1, `d0`'s ten files are 2..=11, `d1`'s are 12..=21: the cancellation
+        // lands part-way into `d2`, so exactly `d0` and `d1` retire.
+        let walk = Arc::new(CancellingTree {
+            token: token.clone(),
+            after: 24,
+            stats: std::sync::atomic::AtomicU64::new(0),
+        });
+        let limits = Arc::new(Limits::default());
+        let svc = DirService::new(
+            Arc::clone(&walk) as Arc<dyn FsSource>,
+            Arc::clone(&limits),
+            SizeService::memory_only(&limits),
+        );
+        let err = svc
+            .dir_size(&abs("/r"), &DirSizeOpts::default(), &token, &SilentSink)
+            .expect_err("cancelled");
+        assert!(matches!(err, CoreError::Cancelled), "{err:?}");
+        // The two directories that finished have their full, correct rows…
+        for name in ["d0", "d1"] {
+            let row = svc
+                .sizes()
+                .lookup(&SizeKey::host(&abs(&format!("/r/{name}"))))
+                .unwrap_or_else(|| panic!("/r/{name} finished, so it has a row"));
+            assert_eq!(
+                (row.bytes, row.files, row.dirs),
+                (10, 10, 0),
+                "a row for a finished frame is the whole subtree, not the part walked so far"
+            );
+            assert_eq!(
+                row.flags, F_SUBTREE_KNOWN,
+                "a leaf read whole is a known leaf"
+            );
+        }
+        // …and everything that did not finish has nothing at all.
+        for name in ["/r", "/r/d2", "/r/d3", "/r/d4"] {
+            assert!(
+                svc.sizes().lookup(&SizeKey::host(&abs(name))).is_none(),
+                "{name} did not retire, so it wrote no row and set no flag"
+            );
+        }
+        assert_eq!(
+            svc.sizes().subtree(&SizeKey::host(&abs("/r")), 100).len(),
+            2,
+            "the fan-out flushed exactly the finished frames"
+        );
     }
 
     #[test]

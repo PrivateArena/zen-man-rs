@@ -53,6 +53,7 @@ use zenman_core::platform::env_probe::ProbeReport;
 use zenman_core::services::dirs::{DirSizeOpts, FlatMode, ListDir, SilentSink};
 use zenman_core::session::{Receipt, Session, SessionPaths};
 use zenman_core::store::config::{SortSpec, ZenConfig};
+use zenman_core::store::sizes::{F_PARTIAL, SizeKey};
 
 const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/golden");
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -345,65 +346,157 @@ fn substitute_directory_sizes(want: &Value, got: &Value) -> Value {
 struct SizeCase {
     golden: &'static str,
     sub: &'static str,
+    /// What the *fixture* says the walk's own row must look like: `true` when the directory's
+    /// subtree holds one of `scripts/make-fixtures.py`'s hostile modes, whose contents the walk
+    /// cannot read and therefore loses (`--hostile`: `tree/noread-dir` is `000` and `tree/noexec-dir`
+    /// is `0444`, each with an `inner.txt` inside, `make-fixtures.py:172-177` and `:194-198`), so the total
+    /// is a lower bound and carries [`F_PARTIAL`] (§8.5, §15). `tree/subdir` and `tree/many` hold no
+    /// hostile mode, so their rows are clean. The branch below follows *this* field and never the
+    /// row, so a regression that marked every row partial — or a host that can read a `000`
+    /// directory — retires a branch loudly instead of silently (rev 2.3/B4).
+    want_partial: bool,
 }
 
 const SIZE_CASES: &[SizeCase] = &[
     SizeCase {
         golden: "dir-size-root",
         sub: "tree",
+        // `noread-dir` (000) and `noexec-dir` (0444) are inside `tree`: its total is a lower bound.
+        want_partial: true,
     },
     SizeCase {
         golden: "dir-size-subdir",
         sub: "tree/subdir",
+        want_partial: false,
     },
     SizeCase {
         golden: "dir-size-many",
         sub: "tree/many",
+        want_partial: false,
     },
 ];
+
+/// One `SIZE_CASES` row: walk it, pin the golden, pin the row's flag, pin the cached answer.
+///
+/// A function rather than the loop body because the three checks below are the point of the case,
+/// and `clippy::cognitive_complexity` rightly says one function should not hold a walk, a row, a
+/// receipt and three goldens at once.
+fn size_case_matches_golden(session: &Session, fix: &Fixtures, case: &SizeCase) {
+    let path = abs(&fix.root.join(case.sub));
+    let want = golden(case.golden);
+    let stat = session
+        .dir_size_walk(
+            &path,
+            // `prune: false` (§8.7, rev 2.3): the golden is compared against a *fresh* disk
+            // measurement. The walk would return the same total either way (§8.2), but pruning
+            // on a child row an earlier case wrote would make this gate believe the cache it is
+            // supposed to be checking.
+            &DirSizeOpts {
+                prune: false,
+                ..DirSizeOpts::default()
+            },
+            &zenman_core::jobs::CancelToken::new(),
+            &SilentSink,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", case.golden));
+    assert_eq!(
+        stat.bytes,
+        want["size"].as_u64().expect("size in the capture"),
+        "{}: total bytes",
+        case.golden
+    );
+    assert_eq!(
+        stat.files_count,
+        want["files_count"]
+            .as_u64()
+            .expect("files_count in the capture"),
+        "{}: file count",
+        case.golden
+    );
+    assert_eq!(want["status"], "success", "the capture is a success case");
+    // …and now the walk is cached, so the public entry point answers without a job — *unless*
+    // the row says it is a lower bound. `tree/` holds the fixture's `noread-dir` (000) and
+    // `noexec-dir` (444), so its total is `F_PARTIAL` and §8.2 / §19 rev 2.2 item 1 make the
+    // shortcut re-walk rather than believe a number that is missing bytes. A clean row
+    // (`tree/subdir`, `tree/many`) still answers `Done`, which is the feature's whole point.
+    let row = session
+        .size_cache()
+        .lookup(&SizeKey::host(&path))
+        .expect("the walk wrote the root's own row");
+    assert_eq!(
+        (row.bytes, row.files),
+        (stat.bytes, stat.files_count),
+        "{}: the row is the answer the walk returned",
+        case.golden
+    );
+    // (a) Which branch this case is in is a property of the FIXTURE, so the row is checked
+    // against the table rather than the branch being read off the row (rev 2.3/B4): a walk that
+    // suddenly marked everything partial, or a host that can read a `000` directory (root, or a
+    // mode-ignoring filesystem), fails here instead of retiring one branch quietly.
+    assert_eq!(
+        row.has_flag(F_PARTIAL),
+        case.want_partial,
+        "{}: `F_PARTIAL` must be {} — this run can read a `000` directory (running as root? on \
+         a mode-ignoring filesystem?), or the walk stopped marking lower bounds",
+        case.golden,
+        case.want_partial
+    );
+    let cached = session.dir_size(&path, session.next_origin());
+    // (b) The branch follows `case.want_partial`, never `row`.
+    if case.want_partial {
+        assert!(
+            cached.is_running(),
+            "{}: a partial row must not short-circuit the walk ({cached:?})",
+            case.golden
+        );
+        // Stop the job this assertion just started: the walk it would redo is the one the
+        // assertion above already measured, and a cancelled walk only ever flushes the rows of
+        // frames that finished (§8.1), so what it leaves behind is correct, not merely harmless.
+        if let Receipt::Running { job, .. } = cached {
+            session.cancel(job);
+        }
+    } else {
+        // (c) The `Done` *value*, pinned to the frozen number — not just the shape of the
+        // receipt, which a wrong-but-cached total would satisfy.
+        let Receipt::Done(stat2) = cached else {
+            panic!(
+                "{}: a walked, clean directory answers from the cache, got {cached:?}",
+                case.golden
+            )
+        };
+        assert_eq!(
+            (stat2.bytes, stat2.files_count),
+            (stat.bytes, stat.files_count),
+            "{}: the cached answer is the number the walk measured",
+            case.golden
+        );
+        assert_eq!(
+            stat2.bytes,
+            want["size"].as_u64().expect("size in the capture"),
+            "{}: the `Done` total is the golden's bytes",
+            case.golden
+        );
+        assert_eq!(
+            stat2.files_count,
+            want["files_count"]
+                .as_u64()
+                .expect("files_count in the capture"),
+            "{}: the `Done` total is the golden's file count",
+            case.golden
+        );
+    }
+}
 
 #[test]
 fn dir_size_matches_go() {
     // `/api/dir/size` (`api/dir.go:324-369`), whose payload is `{status, path, size, files_count}`.
-    // Uncapped walk (`DirSizeOpts::default()`), no cancellation, the session's own source — and the
-    // numbers are the frozen ones, including the 11 235 files that are more than the flat-listing cap.
+    // Uncapped walk, no cancellation, the session's own source — and the numbers are the frozen
+    // ones, including the 11 235 files that are more than the flat-listing cap.
     let fix = fixtures();
     let session = open_session(fix, "size", real_env());
     for case in SIZE_CASES {
-        let path = abs(&fix.root.join(case.sub));
-        let want = golden(case.golden);
-        let stat = session
-            .dir_size_walk(
-                &path,
-                &DirSizeOpts::default(),
-                &zenman_core::jobs::CancelToken::new(),
-                &SilentSink,
-            )
-            .unwrap_or_else(|e| panic!("{}: {e}", case.golden));
-        assert_eq!(
-            stat.bytes,
-            want["size"].as_u64().expect("size in the capture"),
-            "{}: total bytes",
-            case.golden
-        );
-        assert_eq!(
-            stat.files_count,
-            want["files_count"]
-                .as_u64()
-                .expect("files_count in the capture"),
-            "{}: file count",
-            case.golden
-        );
-        assert_eq!(want["status"], "success", "the capture is a success case");
-        // …and now the walk is cached, so the public entry point answers without a job.
-        let cached = session.dir_size(&path, session.next_origin());
-        assert!(
-            cached.is_done(),
-            "{}: a walked directory is cached ({cached:?})",
-            case.golden
-        );
+        size_case_matches_golden(&session, fix, case);
     }
-
     // `err-dir-size-nonexistent.json`: Go's 404, which `CoreError::NotFound` carries.
     let missing = abs(&fix.root.join("does-not-exist"));
     let err = session
@@ -591,6 +684,84 @@ fn a_walked_size_survives_the_session_and_fills_the_next_listing() {
         row.files_count,
         Some(2),
         "a directory walked in an earlier process lists with its count, read off the disk"
+    );
+}
+
+/// §15's widened fan-out, at the contract level: Go's `CalculateDirSize` cached **every** subfolder
+/// (`api/dir.go:406-410` → `SaveCachedDirSizesBatch`), which is why `docs/contracts.md` says a later
+/// `/api/dir` on the same tree "suddenly gains `files_count`" for the folders *inside* it (§
+/// */api/dir/size*). A root-only row can only ever light up the walked directory's own row in its parent's
+/// listing, so before the fan-out the port could not produce this shape at all.
+#[test]
+fn walking_a_root_gives_a_count_to_every_directory_beneath_it_on_the_next_listing() {
+    let fix = fixtures();
+    let session = open_session(fix, "fanout", real_env());
+    let tree = abs(&fix.root.join("tree"));
+    let listing = |dir: &AbsPath, names: &[&str]| -> Vec<(String, Option<u64>)> {
+        let receipt = session
+            .page_dir(
+                &ListDir {
+                    path: FsPath::from_abs(dir.clone()),
+                    cursor: None,
+                    limit: 200,
+                    sort: SortSpec::DEFAULT_SORT,
+                    flat: FlatMode::Off,
+                },
+                session.next_origin(),
+            )
+            .expect("the listing");
+        let page = receipt.done().expect("a plain listing is synchronous");
+        names
+            .iter()
+            .map(|name| {
+                let entry = page
+                    .entries
+                    .iter()
+                    .find(|e| e.name == *name)
+                    .unwrap_or_else(|| panic!("{name} is not a row of {dir}"));
+                (entry.name.clone(), entry.files_count)
+            })
+            .collect()
+    };
+    let children = ["subdir", "many", "empty-dir", "link-to-dir"];
+
+    // Cold: no row, so no count — and never an honest-looking `Some(0)` (`contract.rs::d01`).
+    for (_, count) in listing(&tree, &children) {
+        assert_eq!(count, None, "nobody has walked any of these yet");
+    }
+
+    session
+        .dir_size_walk(
+            &tree,
+            &DirSizeOpts::default(),
+            &zenman_core::jobs::CancelToken::new(),
+            &SilentSink,
+        )
+        .expect("walk the root, once");
+    // The engine's page cache is not the size cache (§19 rev 2.2 item 3: a walk changes no
+    // directory's *contents*, so it evicts nothing); drop the page the cold listing left behind.
+    session.dirs().expire_pages();
+
+    // One walk of the root, and each of its child directories answers with its own count.
+    assert_eq!(
+        listing(&tree, &children),
+        vec![
+            // `subdir` holds `a.txt` and `b/c.txt`; `many` is the 1 200-file pagination probe;
+            // `empty-dir` is the honest zero that a walk proves, as opposed to the unknown above;
+            // and `link-to-dir` is a *link*, which Go counts as a file and never gives a row (§1.7).
+            ("subdir".into(), Some(2)),
+            ("many".into(), Some(1_200)),
+            ("empty-dir".into(), Some(0)),
+            ("link-to-dir".into(), None),
+        ]
+    );
+    // The part the root-only row could never do: a *grandchild* of the walked root, listed by name,
+    // has a count too — the fan-out wrote a row for every directory under the root, not one for the
+    // root alone.
+    assert_eq!(
+        listing(&abs(&fix.root.join("tree/subdir")), &["b"]),
+        vec![("b".into(), Some(1))],
+        "`tree/subdir/b` was measured as a side effect of walking `tree`"
     );
 }
 
