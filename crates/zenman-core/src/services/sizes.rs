@@ -437,8 +437,8 @@ struct Shared {
     readers: Mutex<Option<Arc<SizeReader>>>,
     /// Set once the open attempt finished, successfully or not: "the worker is serving".
     ready: AtomicBool,
-    /// The one note the degrade path writes (§14's `StartupNote::SizeCacheDisabled(reason)` text,
-    /// which a later step forwards when it wires the service into `Session`).
+    /// The one note the degrade path writes: §14's `StartupNote::SizeCacheDisabled(reason)` text,
+    /// which `Session::announce_size_note` reads once the worker has settled.
     note: Mutex<Option<String>>,
     /// §9.3 observability, mirrored from the store after every commit so the numbers outlive the
     /// worker (and its `Database`) — the durability tests read these.
@@ -858,11 +858,16 @@ impl SizeService {
         }
     }
 
-    /// Commit everything queued, durably, before returning (§9.3: the exit path, a `Recalculate`,
-    /// and the tests). Memory-only mode answers immediately — there is nothing to make durable.
-    /// A store that failed with a retryable reason is re-opened here, which is §14's "retrying the
-    /// open later is a plain second open" and the only caller of
+    /// Make the cache durable before returning: the exit path, a `Recalculate`, the tests (§9.3).
+    /// Memory-only mode answers immediately — there is nothing to make durable. A store that failed
+    /// with a retryable reason is re-opened here, which is §14's "retrying the open later is a
+    /// plain second open" and the only caller of
     /// [`crate::store::sizes::SizeStoreError::is_retryable`].
+    ///
+    /// A queue with rows commits them `Immediate`; an empty queue commits only when a previous lazy
+    /// batch has not been promised a durable follow-up yet (`Worker::promote_lazy`), which is what
+    /// lets the shell's autosave tick call this without paying a syscall every time. Rows a power
+    /// cut would lose anyway cost a re-walk, never a wrong number (§9.3).
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = channel();
         {
@@ -902,8 +907,9 @@ impl SizeService {
     }
 
     /// The one-sentence reason the cache is not durable (`SizeStoreError`'s text, or the spawn
-    /// failure), `None` while the file is healthy. §14's `StartupNote::SizeCacheDisabled` payload
-    /// for the step that wires the notes channel.
+    /// failure), `None` while the file is healthy. §14's `StartupNote::SizeCacheDisabled` payload:
+    /// `Session::open` takes it when the failure was synchronous (the spawn), and
+    /// `Session::announce_size_note` takes it from the first poll after the worker reports.
     #[must_use]
     pub fn failure_note(&self) -> Option<String> {
         lock(&self.shared.note).clone()
@@ -1003,6 +1009,11 @@ struct Worker {
     retryable: bool,
     pending: Pending,
     queued_since: Instant,
+    /// A [`crate::store::sizes::BatchReport`] was committed `Durability::None` and has not been
+    /// followed by a durable one yet, so the cache holds bytes that a power cut would cost a
+    /// re-walk of. `flush()` owes those a promotion (§9.3), and it is the only reason an
+    /// *empty* batch is ever worth a transaction.
+    promote_lazy: bool,
 }
 
 impl Worker {
@@ -1021,6 +1032,7 @@ impl Worker {
             retryable: false,
             pending: Pending::default(),
             queued_since: Instant::now(),
+            promote_lazy: false,
         }
     }
 
@@ -1094,7 +1106,11 @@ impl Worker {
         let nothing_to_do = batch.removes.is_empty()
             && batch.subtree_removes.is_empty()
             && batch.upserts.is_empty();
-        if nothing_to_do && !batch.force_durable {
+        // An empty batch is a transaction, and a transaction is an fsync when forced — so an idle
+        // `flush()` on a save tick would pay a syscall for nothing. It is worth paying only when a
+        // lazy batch is still un-promised (§9.3's asymmetry: that data is a re-walk, not a wrong
+        // number, so it waits for a *reason* to be written); a delete is never in an empty batch.
+        if nothing_to_do && !(batch.force_durable && self.promote_lazy) {
             return;
         }
         let written = match self.store.as_mut() {
@@ -1110,6 +1126,7 @@ impl Worker {
         match written {
             Ok(report) => {
                 self.failed = false;
+                self.promote_lazy = !report.durable;
                 self.shared
                     .removed_keys
                     .fetch_add(report.removed_total() as u64, AtomicOrdering::AcqRel);
@@ -1149,6 +1166,10 @@ fn worker_main(path: PathBuf, rx: Receiver<SizeMsg>, shared: Arc<Shared>, limits
                 // `Immediate` commit here is what makes earlier `Durability::None` batches real
                 // (§9.3), so it runs even when there is nothing queued.
                 Err(_) => {
+                    // The shutdown path: commit whatever is queued, and promote a lazy batch that
+                    // never got its durable follow-up. `Worker` owns the store's handle, but the
+                    // published reader keeps the `Database` alive past this point, so redb's own
+                    // drop-promotion cannot be relied on here (§9.3).
                     worker.commit(true);
                     break 'worker;
                 }
@@ -1222,7 +1243,7 @@ fn new_shared() -> Shared {
 }
 
 /// The current unix seconds, the same clock `walked_at` stores.
-fn now_epoch_secs() -> i64 {
+pub(crate) fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2168,6 +2189,47 @@ mod tests {
             1,
             "`/a` is the one row the chain delete hit (`/` has none)"
         );
+    }
+
+    #[test]
+    fn an_idle_flush_promotes_a_lazy_batch_once_and_then_costs_nothing() {
+        // The shell's save path calls `flush()` on its autosave tick (`apps/zenman/src/app.rs`),
+        // so an idle queue must not pay an fsync per tick; a lazy batch that has never been
+        // followed by a durable commit does, exactly once (review of step 3, item 5).
+        let dir = Scratch::new("sizes-idle-flush");
+        let svc = SizeService::persistent(dir.path(), &limits(|_| {}));
+        wait_ready(&svc);
+        svc.flush();
+        assert_eq!(
+            svc.durable_commits(),
+            0,
+            "nothing queued and nothing owed: no transaction"
+        );
+
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(&proof, vec![row("/a", rec(9, 5_000, 0))]);
+        wait_until("the coalesced upsert batch committed lazily", || {
+            svc.lazy_commits() >= 1
+        });
+        assert_eq!(svc.durable_commits(), 0, "an upsert-only batch is lazy");
+
+        svc.flush();
+        assert_eq!(
+            svc.durable_commits(),
+            1,
+            "the flush promoted the lazy batch"
+        );
+
+        let lazy = svc.lazy_commits();
+        svc.flush();
+        svc.flush();
+        assert_eq!(
+            svc.durable_commits(),
+            1,
+            "and the next ticks have nothing to promote"
+        );
+        assert_eq!(svc.lazy_commits(), lazy, "and invent no new lazy batch");
+        drop(svc);
     }
 
     // --------------------------------------------------------------------------------  the tree view

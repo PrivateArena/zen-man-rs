@@ -135,10 +135,11 @@ pub enum RowFill {
 }
 
 /// The size answers the rows paint from (plan row: `SizeLookup … backed by
-/// DirService::cached_sizes`; rows repaint on `EngineEvent::DirSizeReady`).
+/// `Session::dir_sizes`; rows repaint on `EngineEvent::DirSizeReady`).
 ///
-/// A lookup rather than a map so the pane answers from the engine's cache per row and the widget
-/// crate never learns that cache's shape.
+/// A lookup rather than a map so the widget crate never learns where the answers came from. Since
+/// design §10.2 the closure behind it is a read of [`crate::state::Tab::sizes`] — the tab's own
+/// page map, refreshed once per landing by the shell — and not an engine call per row per frame.
 #[derive(Clone, Copy)]
 pub struct SizeLookup<'a>(pub &'a dyn Fn(&AbsPath) -> Option<FileSizes>);
 

@@ -204,7 +204,6 @@ impl PaneDock<'_> {
     /// The listing half of the pane (plan §5.8 `file_pane.rs`).
     fn listing(&mut self, ui: &mut Ui, slot: PaneSlot) {
         let tokens = self.tokens;
-        let session = self.session;
         let jobs: Vec<crate::jobs_ui::JobSlot> = self
             .jobs
             .foreground
@@ -217,14 +216,6 @@ impl PaneDock<'_> {
         };
         let loading = !pane.loading.is_empty();
         let active = pane.active.min(pane.tabs.len().saturating_sub(1));
-        let sizes = |path: &zenman_core::path::AbsPath| {
-            session
-                .cached_dir_sizes(std::slice::from_ref(path))
-                .into_iter()
-                .next()
-                .flatten()
-                .map(|stat| stat.sizes())
-        };
         let Pane { tabs, .. } = pane;
         let Some(tab) = tabs.get_mut(active) else {
             return;
@@ -236,7 +227,6 @@ impl PaneDock<'_> {
             tab,
             loading,
             jobs: &jobs,
-            sizes: &sizes,
             visible_rows: 0,
             drag: self.drag.clone(),
             cut: cut.as_deref(),

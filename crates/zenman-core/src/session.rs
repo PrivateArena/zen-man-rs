@@ -24,7 +24,7 @@
 //! and a test can inject temp dirs".
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -59,7 +59,9 @@ use crate::services::dirs::{
     DirService, DirSizeOpts, DirSizeSink, DirSizeStat, FsSource, ListDir, OsDirRead,
 };
 use crate::services::search_live::{SearchAdmission, SearchLane, SearchQuery, SearchService};
+use crate::services::sizes::SizeService;
 use crate::store::config::ZenConfig;
+use crate::store::sizes::{SizeKey, SizeRecord};
 
 // ------------------------------------------------------------------------------------- correlation
 
@@ -334,6 +336,22 @@ impl SessionPaths {
             .unwrap_or(std::path::Path::new("."))
             .join("icons")
     }
+
+    /// The file the folder-size cache owns: `sizes.redb` next to `zen-man.db`
+    /// (`docs/size-cache-design.md` §14), or `None` when the session has no database path — which is
+    /// what `StoreMode::Ephemeral` and `NoDb` mean for this cache: nothing is written.
+    ///
+    /// The same "derived, not a fourth argument" shape as [`Self::icons_dir`], and for the same
+    /// reason: the file has to follow the data directory the caller chose (`Layout::Portable`,
+    /// `--data-dir`), and `SessionPaths::new`'s argument list stays the three files the caller
+    /// names. `SizeService::persistent` takes the **directory** and joins
+    /// [`crate::services::sizes::SIZES_FILE_NAME`] itself, so this is the path the service produces
+    /// and the path a test asserts is *absent*.
+    #[must_use]
+    pub fn sizes_db(&self) -> Option<PathBuf> {
+        let dir = self.database.as_ref()?.parent()?;
+        Some(dir.join(crate::services::sizes::SIZES_FILE_NAME))
+    }
 }
 
 /// What [`Session::open`] had to repair or give up on. Every variant is a *user-visible* fact: the
@@ -366,6 +384,19 @@ pub enum StartupNote {
         /// Where its bytes went.
         copied_to: PathBuf,
     },
+    /// The folder-size cache could not be made durable, so it remembers nothing across restarts
+    /// (`docs/size-cache-design.md` §14: degrade, keep the file, say so). The listing and Properties
+    /// keep working — an un-cached directory simply renders `--` until a walk lands — so this is a
+    /// note and never an error.
+    ///
+    /// The size cache opens on its own thread (§14: startup must not be slowed by it), so this note
+    /// is **not always available at [`Session::open`]'s return**: when it is not, the session emits
+    /// the same text as an [`EngineEvent::Notice`] on the first poll after the worker reports it
+    /// (see [`Session::poll_at`]).
+    SizeCacheDisabled {
+        /// The store's or the OS's words, already rendered.
+        reason: String,
+    },
 }
 
 impl StartupNote {
@@ -388,6 +419,9 @@ impl StartupNote {
                 path.display(),
                 copied_to.display()
             ),
+            Self::SizeCacheDisabled { reason } => {
+                format!("folder-size cache disabled: {reason}")
+            }
         }
     }
 
@@ -430,6 +464,14 @@ struct Inner {
     limits: Arc<Limits>,
     env: Arc<dyn Env>,
     dirs: Arc<DirService>,
+    /// The folder-size cache (`docs/size-cache-design.md` §7): the one answer to "how big is this
+    /// directory", shared by the listing (which fills `files_count` from it), `Session::dir_size`
+    /// (which is its writer) and the UI's per-tab size column.
+    sizes: Arc<SizeService>,
+    /// `true` while the size cache's open outcome is still unknown, i.e. the worker thread has not
+    /// reported yet, so the next [`Session::announce_size_note`] is the one that asks (§14's note
+    /// cannot be a `Session::open` return value: the open is not on this thread).
+    size_note_pending: AtomicBool,
     /// The archive facility (plan §5.5 step 13a): the manifest cache, the caps, and the extract jobs.
     archives: Arc<crate::services::archive::ArchiveService>,
     /// The live-search walk service (plan §5.3 `services/search_live.rs`), over the same filesystem
@@ -556,7 +598,42 @@ impl Session {
             crate::index::intent::noop_intent()
         };
         let source: Arc<dyn FsSource> = Arc::new(OsDirRead);
-        let dirs = Arc::new(DirService::new(Arc::clone(&source), Arc::clone(&limits)));
+        // 4. the folder-size cache (§14): `StoreMode::Full` gets `sizes.redb` next to `zen-man.db`,
+        // every other mode gets a memory-only cache that writes nothing. `persistent` only starts the
+        // one worker thread that opens the file — `Session::open` never touches it, so a cold,
+        // damaged or locked size cache cannot slow or fail the boot (`is_ready()` says when the
+        // numbers can be believed, and a not-yet-ready cache renders `--`, which is today).
+        let size_dir = match (config.store_mode, paths.sizes_db()) {
+            (crate::store::config::StoreMode::Full, Some(file)) => {
+                file.parent().map(Path::to_path_buf)
+            }
+            // No database path is the caller's `Ephemeral`/`NoDb` answer (§14), and a size path
+            // with no parent is a bare filename — both mean "memory only, nothing written".
+            _ => None,
+        };
+        let sizes = match size_dir.as_deref() {
+            Some(dir) => SizeService::persistent(dir, &limits),
+            None => SizeService::memory_only(&limits),
+        };
+        // §9.5: the session's own scratch/data directory is written by paths that report no ops
+        // (config saves, icon installs, the `.corrupt` copy), so its totals could never be kept
+        // honest and are never cached at all.
+        if let Ok(scratch) = AbsPath::from_path(&paths.probe_scratch) {
+            sizes.add_denied(&SizeKey::host(&scratch));
+        }
+        // The open outcome is knowable right now only for a memory-only cache, or for the one
+        // synchronous failure there is (the worker thread could not be spawned); anything else is
+        // the worker's answer, which `announce_size_note` picks up on the first poll after it.
+        let size_note_pending = AtomicBool::new(size_dir.is_some());
+        if let Some(reason) = sizes.failure_note() {
+            notes.push(StartupNote::SizeCacheDisabled { reason });
+            size_note_pending.store(false, Ordering::Relaxed);
+        }
+        let dirs = Arc::new(DirService::new(
+            Arc::clone(&source),
+            Arc::clone(&limits),
+            Arc::clone(&sizes),
+        ));
         let search = Arc::new(SearchService::new(source, Arc::clone(&limits)));
         let job_registry = Arc::new(crate::jobs::JobRegistry::new());
         let archives = Arc::new(crate::services::archive::ArchiveService::new(
@@ -571,6 +648,8 @@ impl Session {
                 limits,
                 env,
                 dirs,
+                sizes,
+                size_note_pending,
                 search,
                 search_lane: Mutex::new(SearchLane::default()),
                 jobs: job_registry,
@@ -1137,9 +1216,7 @@ impl Session {
     #[must_use]
     pub fn dir_size(&self, path: &AbsPath, origin: Origin) -> Receipt<DirSizeStat> {
         if let Some(cached) = self
-            .inner
-            .dirs
-            .cached_sizes(std::slice::from_ref(path))
+            .cached_dir_sizes(std::slice::from_ref(path))
             .into_iter()
             .next()
             .flatten()
@@ -1161,9 +1238,10 @@ impl Session {
         Receipt::Running { job: id, origin }
     }
 
-    /// The synchronous form of the size walk: no cache, no job, and the caller's own cancel token and
-    /// progress sink. This is what a job body calls, and what `dir_size_matches_go` compares against the
-    /// frozen payloads.
+    /// The synchronous form of the size walk: no cache **lookup** (the walk runs now, whatever the
+    /// cache says), no job, and the caller's own cancel token and progress sink. This is what a job
+    /// body calls, and what `dir_size_matches_go` compares against the frozen payloads. Its answer
+    /// does go *into* the cache — [`DirService::dir_size`] records the root row like any other walk.
     ///
     /// # Errors
     /// See [`DirService::dir_size`].
@@ -1179,9 +1257,79 @@ impl Session {
 
     /// The cached answers only, no job, no walk: what a listing's `files_count` column asks before
     /// deciding to show `--`.
+    ///
+    /// Delegates to [`crate::services::sizes::SizeService`], which answers from its memory mirror
+    /// and falls through to `sizes.redb` in one batched read (§7) — so a directory walked in an
+    /// earlier run of the program answers here too, which the old in-memory-only cache could not
+    /// say. The `SizeRecord`'s `dirs` and `flags` do not survive into [`DirSizeStat`] by design
+    /// (§5: the golden-facing shape has no room for them); a caller that needs them — the fan-out
+    /// walk is the one — asks the service directly.
     #[must_use]
     pub fn cached_dir_sizes(&self, dirs: &[AbsPath]) -> Vec<Option<DirSizeStat>> {
-        self.inner.dirs.cached_sizes(dirs)
+        let keys: Vec<SizeKey> = dirs.iter().map(SizeKey::host).collect();
+        let refs: Vec<&SizeKey> = keys.iter().collect();
+        self.inner
+            .sizes
+            .resolve(&refs)
+            .into_iter()
+            .zip(dirs)
+            .map(|(row, path)| {
+                row.map(|record| DirSizeStat {
+                    path: path.clone(),
+                    bytes: record.bytes,
+                    files_count: record.files,
+                })
+            })
+            .collect()
+    }
+
+    /// The batch the UI reads a listing's size cells from (§10.2): the same cache answer as
+    /// [`Self::cached_dir_sizes`] in the `(bytes, files)` pair the row renders, without the
+    /// `AbsPath` the caller already holds. One call per page, never one per row per frame.
+    #[must_use]
+    pub fn dir_sizes(&self, dirs: &[&AbsPath]) -> Vec<Option<crate::metrics::FileSizes>> {
+        let keys: Vec<SizeKey> = dirs.iter().map(|path| SizeKey::host(path)).collect();
+        let refs: Vec<&SizeKey> = keys.iter().collect();
+        self.inner
+            .sizes
+            .resolve(&refs)
+            .into_iter()
+            .map(|row| row.map(SizeRecord::sizes))
+            .collect()
+    }
+
+    /// The folder-size cache itself (`Session` owns it; `DirService` lists through the same `Arc`).
+    #[must_use]
+    pub fn size_cache(&self) -> &Arc<SizeService> {
+        &self.inner.sizes
+    }
+
+    /// Make every queued size row durable before returning (§9.3: the clean-exit path, and the
+    /// test's "as if the process had ended"). Memory-only mode answers immediately; a store that
+    /// cannot be written leaves the rows in the mirror, which is the degrade path of §14.
+    pub fn flush_sizes(&self) {
+        self.inner.sizes.flush();
+    }
+
+    /// Announce the size cache's degrade note exactly once (§14: "degrade and say so").
+    ///
+    /// The file is opened on the service's own worker thread, so `Session::open` cannot know the
+    /// outcome without waiting for it — which §14 forbids. This runs from [`Session::poll_at`], is
+    /// free after the first answered call (one relaxed load), and says nothing at all on the
+    /// healthy path: a cache that opened its file never has a note.
+    fn announce_size_note(&self) {
+        if !self.inner.size_note_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        // Until the worker has answered there is nothing to report and nothing to wait for: the
+        // mirror is empty, which is the `--` every row already shows.
+        if !self.inner.sizes.is_ready() {
+            return;
+        }
+        self.inner.size_note_pending.store(false, Ordering::Relaxed);
+        if let Some(reason) = self.inner.sizes.failure_note() {
+            self.push(StartupNote::SizeCacheDisabled { reason }.notice());
+        }
     }
 
     // ------------------------------------------------------------------------------------ live search
@@ -2688,6 +2836,8 @@ impl Session {
     /// [`Self::poll`] with an injectable clock: the deferred search's 250 ms deadline is evaluated at
     /// `now`, which is what makes the boundary testable exactly.
     pub fn poll_at(&mut self, now: std::time::Instant) -> Vec<EngineEvent> {
+        // The size cache's degrade note, once, whenever the worker got there first (§14).
+        self.announce_size_note();
         // First the watcher: its events become invalidations and index ops, both of which this frame
         // drains further down, so pumping here is what makes an external change visible in one poll.
         self.pump_watcher();
@@ -4316,8 +4466,11 @@ mod tests {
 
         let origin = session.next_origin();
         // A walk over a directory that does not exist cannot reach the worker; use a real one with a
-        // file in it so the job runs and finishes with a typed size.
-        let target = dir.join("walk");
+        // file in it so the job runs and finishes with a typed size. **Outside** the session's data
+        // directory: §9.5 refuses to cache anything under the data dir (the app writes there through
+        // paths that report no ops), and a walk of a denied directory is a walk that caches nothing.
+        let walk_root = temp_dir("origin-walk");
+        let target = walk_root.join("walk");
         fs::create_dir_all(&target).expect("walk dir");
         fs::write(target.join("a.txt"), b"12345").expect("a file of five bytes");
         let abs = AbsPath::try_from(target.as_path()).expect("absolute");
@@ -4401,7 +4554,7 @@ mod tests {
         let again = session.dir_size(&abs, session.next_origin());
         assert!(again.is_done(), "{again:?}: the cache answered");
         session.close();
-        cleanup(&target);
+        cleanup(&walk_root);
         cleanup(&dir);
     }
 

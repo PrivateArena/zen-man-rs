@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use zenman_core::entry::DirPage;
 use zenman_core::error::CoreError;
+use zenman_core::metrics::FileSizes;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::session::Origin;
 use zenman_core::store::config::SortSpec;
@@ -375,6 +376,24 @@ pub struct Tab {
     pub scroll: ScrollState,
     /// The current page; shared, never cloned per frame (plan §4.3 rule 1).
     pub entries: Arc<DirPage>,
+    /// The directory rows this tab has resolved from the engine's size cache, keyed by the row's
+    /// **absolute path** (`docs/size-cache-design.md` §10.2).
+    ///
+    /// A map and not a `Vec` aligned to the page, because alignment *is* the failure mode: a page
+    /// is built in four places and `append_page` extends `entries` in place, so a parallel vector
+    /// silently keeps the previous page's answers next to the new rows — a wrong number, not a
+    /// crash. Keyed by path, a row that moved still gets its own size, and a stale key is simply
+    /// never looked up again after a page swap (which clears the map).
+    ///
+    /// **Absent means unknown**, never zero: the shell inserts a row only when the engine had one,
+    /// so a key that is not here renders `--` (`entry_row::UNKNOWN_SIZE`). That is why a re-list
+    /// clears what it re-resolves rather than keeping the old numbers — an entry left over from
+    /// before a `DirChanged` is a number for bytes that are gone.
+    pub sizes: BTreeMap<AbsPath, FileSizes>,
+    /// `true` when the tab's rows must be re-read from the size cache before they are painted
+    /// (§10.4): set when a page lands and when a walk finishes, cleared by the resolve pass in
+    /// `ZenApp::resolve_tab_sizes`. A frame never asks the engine on behalf of one row.
+    pub sizes_stale: bool,
     /// Row count of the whole listing (the page's own `total_count`, mirrored for cheap reads).
     pub total: usize,
     /// Next-page cursor, `None` when everything is loaded.
@@ -430,6 +449,8 @@ impl Tab {
             collapsed_groups: BTreeSet::new(),
             scroll: ScrollState::default(),
             entries: empty,
+            sizes: BTreeMap::new(),
+            sizes_stale: false,
             total: 0,
             has_more: false,
             group: None,
@@ -623,6 +644,31 @@ impl Tab {
         path.host_abs()
     }
 
+    /// The directory rows whose size the tab does not know yet, in listing order (§10.2's batch).
+    ///
+    /// Two rules live here. **Files are never asked**: a file row's size is `lstat().st_size`, which
+    /// the entry already carries (§1.7), so a page of plain files produces an empty list and the
+    /// shell makes no cache call at all. **Archive tabs are never asked either**: an archive row's
+    /// [`Tab::row_abs`] is the *container*, so keying members by it would give the whole zip one
+    /// size — and §1.8 keeps archive rows at `--` regardless.
+    ///
+    /// Because the map holds only *known* rows, a row the engine did not have is asked again at the
+    /// next landing — which is what lets a walk that finished after the page arrived show up
+    /// without a re-list.
+    #[must_use]
+    pub fn unresolved_dir_rows(&self) -> Vec<AbsPath> {
+        if matches!(self.path.store, zenman_core::path::VfsKind::Archive { .. }) {
+            return Vec::new();
+        }
+        self.entries
+            .entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .filter_map(|entry| self.row_abs(entry))
+            .filter(|path| !self.sizes.contains_key(path))
+            .collect()
+    }
+
     /// The selected rows' names, in listing order (the status bar's tooltip; Go's was insertion
     /// order, plan §5.8's fix).
     #[must_use]
@@ -648,6 +694,10 @@ impl Tab {
         self.entries = page;
         self.error = None;
         self.scroll.reset_load_more();
+        // A swap replaces every row, so every resolved size it carried is now a number for a row
+        // that may not exist; the re-read starts empty (§10.2's "stale entry is a wrong number").
+        self.sizes.clear();
+        self.sizes_stale = true;
     }
 
     /// Replace the page *and* keep the selection honest (plan F21's second half): every key the new
@@ -679,6 +729,9 @@ impl Tab {
         self.has_more = merged.has_more;
         self.entries = Arc::new(merged);
         self.scroll.reset_load_more();
+        // The rows already resolved keep their numbers (an append does not invalidate them); only
+        // the newly arrived rows still need asking, which is what a `sizes_stale` pass resolves.
+        self.sizes_stale = true;
     }
 
     /// Re-sort the loaded rows in place (the header click's "without a refetch", plan §5.8).
@@ -2061,6 +2114,36 @@ impl AppModel {
         std::mem::take(&mut self.stale).into_iter().collect()
     }
 
+    /// Mark every tab that could be **showing a row for** the directory `walked` as needing a size
+    /// re-read (§10.4: "a landing walk refreshes what is on screen").
+    ///
+    /// `DirSizeReady` is a broadcast with no `Origin` and no tab address (`events.rs`), so the
+    /// "owning" tab has to be derived: it is a tab whose listing *contains* the walked directory,
+    /// which is `walked.starts_with(tab.path)` — a tab listing `/a` shows the row `/a/b`, and a tab
+    /// listing `/a/b/c` cannot show a row for `/a/b`. Archive tabs are skipped: their rows are
+    /// members, and §1.8 keeps them at `--`.
+    ///
+    /// Answering with the count is the coalescing half: ten finished walks over one open tab cost
+    /// one batched read on the next frame, not ten.
+    pub fn mark_sizes_stale(&mut self, walked: &AbsPath) -> usize {
+        let walked = FsPath::from_abs(walked.clone());
+        let mut count = 0usize;
+        for pane in self.panes.values_mut() {
+            for tab in &mut pane.tabs {
+                if tab.sizes_stale
+                    || matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
+                {
+                    continue;
+                }
+                if walked.starts_with(&tab.path) {
+                    tab.sizes_stale = true;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     /// Queue one tab for that same next-pass reload, without an event to ask for it.
     ///
     /// This is the deferred half of a session restore: the tab that is not on screen does not need to
@@ -2195,6 +2278,143 @@ mod tests {
             Some("/data/box.zip".into()),
             "and the host answer is still the container, which is why queueing must not use it"
         );
+    }
+
+    /// The §10.2 rule the map exists for: **a swap re-resolves, an append only adds**. Keyed by
+    /// path, a wrong alignment is impossible — but a *stale* entry is a wrong number, so the
+    /// clearing has to happen on the swap and not on the append.
+    #[test]
+    fn a_page_swap_drops_the_resolved_sizes_and_an_append_keeps_them() {
+        let path = FsPath::fs("/data/tree").expect("host dir");
+        let mut tab = Tab::new(TabId(1), path.clone(), "host");
+        let known = AbsPath::from_path("/data/tree/docs").expect("abs");
+        tab.sizes.insert(
+            known.clone(),
+            FileSizes {
+                bytes: 4_111,
+                files: Some(3),
+            },
+        );
+
+        tab.append_page(page(path.clone(), &["sub"]));
+        assert!(
+            tab.sizes.contains_key(&known),
+            "an append adds rows; it does not invalidate the ones already resolved"
+        );
+        assert!(
+            tab.sizes_stale,
+            "and the new rows still have to be asked about"
+        );
+
+        tab.set_page(page(path, &["sub"]));
+        assert!(
+            tab.sizes.is_empty(),
+            "a swap replaces every row, so every resolved size is now a guess"
+        );
+        assert!(tab.sizes_stale);
+    }
+
+    /// §10.2's "a page whose rows are all files must do zero cache work", plus the two rules that
+    /// make the batch honest: files are never asked about (their size is on the row already) and
+    /// an archive tab is never asked about at all (its rows' `row_abs` is the *container*).
+    #[test]
+    fn only_unknown_host_directories_are_asked_about() {
+        let path = FsPath::fs("/data/tree").expect("host dir");
+        let mut tab = Tab::new(TabId(1), path.clone(), "host");
+        tab.entries = page_of(
+            path.clone(),
+            vec![entry("a.txt", "", false), entry("b.txt", "", false)],
+        );
+        assert!(
+            tab.unresolved_dir_rows().is_empty(),
+            "a page of files asks nothing"
+        );
+
+        tab.entries = page_of(path.clone(), vec![entry("docs", "", true)]);
+        let rows = tab.unresolved_dir_rows();
+        assert_eq!(
+            rows.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            vec!["/data/tree/docs".to_string()],
+            "the directory row, and only it"
+        );
+        tab.sizes.insert(
+            AbsPath::from_path("/data/tree/docs").expect("abs"),
+            FileSizes {
+                bytes: 1,
+                files: Some(1),
+            },
+        );
+        assert!(
+            tab.unresolved_dir_rows().is_empty(),
+            "a row the map already answers is not asked twice"
+        );
+
+        let store = FsPath::new(
+            zenman_core::path::VfsKind::Archive {
+                host: AbsPath::from_path("/data/box.zip").expect("abs"),
+                nested: None,
+            },
+            "docs",
+        )
+        .expect("member directory");
+        let mut archive = Tab::new(TabId(2), store, "archive");
+        archive.entries = page_of(
+            archive.path.clone(),
+            vec![entry("nested", "docs/nested", true)],
+        );
+        assert!(
+            archive.unresolved_dir_rows().is_empty(),
+            "§1.8: an archive listing never asks — every member would key to the container"
+        );
+    }
+
+    /// §10.4's address question: a walk of `/a/b` is a row of the tab listing `/a`, never of the
+    /// tab listing `/a/b/c`.
+    #[test]
+    fn a_landed_size_marks_the_tabs_that_can_show_it() {
+        let mut model = AppModel::new(LayoutMode::Single);
+        {
+            let pane = model.pane_mut(PaneSlot::Left);
+            pane.tabs
+                .push(Tab::new(TabId(1), FsPath::fs("/a").expect("dir"), "parent"));
+            pane.tabs.push(Tab::new(
+                TabId(2),
+                FsPath::fs("/a/b/c").expect("dir"),
+                "too deep",
+            ));
+            pane.tabs.push(Tab::new(
+                TabId(3),
+                FsPath::fs("/elsewhere").expect("dir"),
+                "unrelated",
+            ));
+        }
+        let walked = AbsPath::from_path("/a/b").expect("abs");
+        assert_eq!(
+            model.mark_sizes_stale(&walked),
+            1,
+            "only the tab whose listing contains /a/b has anything to re-read"
+        );
+        let pane = model.panes.get(&PaneSlot::Left).expect("pane");
+        assert!(pane.tabs[0].sizes_stale, "/a shows the /a/b row");
+        assert!(!pane.tabs[1].sizes_stale, "/a/b/c cannot show it");
+        assert!(!pane.tabs[2].sizes_stale, "/elsewhere cannot show it");
+    }
+
+    /// A page of `name` rows, each of them a directory, in the tab's own listing.
+    fn page(path: FsPath, names: &[&str]) -> Arc<DirPage> {
+        Arc::new(DirPage {
+            entries: names.iter().map(|n| entry(n, "", true)).collect(),
+            ..empty_page(path)
+        })
+    }
+
+    /// A page whose rows are given verbatim — the file-only and mixed cases the size batch cares
+    /// about.
+    fn page_of(path: FsPath, entries: Vec<zenman_core::entry::FileEntry>) -> Arc<DirPage> {
+        Arc::new(DirPage {
+            entries,
+            ..empty_page(path)
+        })
     }
 
     #[test]

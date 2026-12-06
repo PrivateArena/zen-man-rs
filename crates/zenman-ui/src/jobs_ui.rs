@@ -178,6 +178,12 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                     tab.total = page.total_count;
                     tab.has_more = page.has_more;
                     tab.entries = page;
+                    // A swap replaces every row, so every size the tab had resolved is now a
+                    // number for a row that may not exist: drop the map and re-read it (§10.2).
+                    // `set_page` is not used because it also resets the scroller's load-more
+                    // latch, which this path has never touched.
+                    tab.sizes.clear();
+                    tab.sizes_stale = true;
                     // The reload keeps what still exists (plan F21); keys are listing-relative paths.
                     tab.prune_selection();
                 }
@@ -262,11 +268,20 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
         // consumes them where it owns the `Origin`, and the jobs strip has already stopped its spinner on
         // the terminal `JobFinished`, so routing them here would be a second owner for one answer.
         EngineEvent::SearchReady { .. } => {}
-        EngineEvent::DirSizeReady { .. }
-        | EngineEvent::IndexChanged { .. }
-        | EngineEvent::LogAppended { .. } => {
-            // Disk sizes paint from the cache (step 8+); the index's shape is step 12's UI; the log
-            // panel's own refresh is raised in `tick`, before the event is moved into `route`.
+        EngineEvent::IndexChanged { .. } | EngineEvent::LogAppended { .. } => {
+            // The index's shape is step 12's UI; the log panel's own refresh is raised in `tick`,
+            // before the event is moved into `route`.
+        }
+        // §10.4: a walk that lands while a pane is open must reach the row. The tab cannot be
+        // named from here (`DirSizeReady` is a broadcast with no `Origin`), so every tab whose
+        // listing contains the walked directory is marked, and the next logic pass reads the
+        // cache back once per tab (`ZenApp::refresh_stale_sizes`, which runs in the *same* pass
+        // that routed this event — `JobsUi::tick` already asked for the repaint, and `logic`
+        // precedes `ui`, so the row paints the number this frame). The *gesture* — the hold, the
+        // progress ring, the pending-row bookkeeping — is design §11 and a later step; this is
+        // only the "the number arrives" half of it.
+        EngineEvent::DirSizeReady { path, .. } => {
+            model.mark_sizes_stale(&path);
         }
         EngineEvent::DirChanged {
             path,

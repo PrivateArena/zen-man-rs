@@ -657,6 +657,11 @@ pub struct BatchReport {
     pub removed_ranges: usize,
     /// Rows written.
     pub upserted: usize,
+    /// The durability this batch was *committed* with: `true` for `Immediate`, `false` for
+    /// `Durability::None`. The worker needs it to know when a lazy batch still owes a promotion
+    /// (§9.3), which is why the store reports the decision it made instead of the caller
+    /// re-deriving the rule.
+    pub durable: bool,
 }
 
 impl BatchReport {
@@ -830,6 +835,8 @@ impl SizeStore {
             .db
             .begin_write()
             .map_err(|e| map_txn_error(&shown, e))?;
+        let has_remove = !batch.removes.is_empty() || !batch.subtree_removes.is_empty();
+        let durable = has_remove || batch.force_durable;
         let report = {
             let mut table = tx
                 .open_table(SIZES)
@@ -866,10 +873,9 @@ impl SizeStore {
                 removed_points,
                 removed_ranges,
                 upserted: batch.upserts.len(),
+                durable,
             }
         };
-        let has_remove = !batch.removes.is_empty() || !batch.subtree_removes.is_empty();
-        let durable = has_remove || batch.force_durable;
         if !durable {
             // `Immediate` is redb's default; only the lazy policy has to say so. A refusal is
             // propagated rather than swallowed: the caller must not be told "that batch was made
@@ -1486,6 +1492,29 @@ mod tests {
                 "the lossy path re-encodes to the replacement-character key, never to `ka`"
             );
         }
+    }
+
+    /// The claim `services/dirs.rs` used to pin against its own (now deleted) `DirSizeStatKey`:
+    /// the same directory reached through a path that needed cleaning is ONE row, not two.
+    ///
+    /// It belongs here rather than there because the reason it holds is the key's construction:
+    /// [`SizeKey::host`] takes an [`AbsPath`], and `AbsPath` is cleaned by construction (§4 rule 5),
+    /// so a `/a/./b` spelling can never reach the encoder to disagree with `/a/b` in the first place.
+    #[test]
+    fn a_cleaned_spelling_is_the_same_row_as_the_clean_one() {
+        let clean = SizeKey::host(&AbsPath::from_path("/a/b").expect("absolute"));
+        let dirty = SizeKey::host(&AbsPath::from_path("/a/./b").expect("cleans to /a/b"));
+        assert_eq!(clean, dirty, "one directory, one key");
+        assert_eq!(
+            clean,
+            SizeKey::host(&AbsPath::from_path("/a/b/.").expect("cleans too")),
+            "a trailing '.' is the same directory"
+        );
+        // Not a vacuous equality: the child of that directory is a different row.
+        assert_ne!(
+            clean,
+            SizeKey::host(&AbsPath::from_path("/a/b/c").expect("absolute"))
+        );
     }
 
     // F1: one key per path. `SizeKey::of` used to route an `Fs`-store `FsPath` through

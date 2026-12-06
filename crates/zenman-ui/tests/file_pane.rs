@@ -15,7 +15,9 @@ mod common;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{AccessKitNode, Queryable};
 
+use zenman_core::jobs::CancelToken;
 use zenman_core::path::{AbsPath, FsPath};
+use zenman_core::services::dirs::{DirSizeOpts, SilentSink};
 use zenman_core::store::config::{LayoutMode, PaneSlot, SortColumn, ViewMode};
 use zenman_ui::app::ZenApp;
 use zenman_ui::keymap::Command;
@@ -217,6 +219,88 @@ fn a_real_directory_lists_into_the_pane() {
             .count(),
         1,
         "and the pagination banner is up because the listing is not fully loaded"
+    );
+}
+
+/// The size cell of a directory the engine *has* a row for (§10.2's read path, end to end): the
+/// walk runs in the engine, the landing resolves the page's directory rows in one batch, and the
+/// frame reads the numbers out of the tab. The assertion goes through the pane's own cell builder,
+/// because a size cell is painted text and not an a11y node (see the comment on the cold-row
+/// check in [`a_real_directory_lists_into_the_pane`]).
+#[test]
+fn a_walked_directory_row_paints_its_size() {
+    let mut harness = pane_harness("size-warm");
+    let docs = {
+        let tab = shown(&harness);
+        let entry = tab
+            .entries
+            .entries
+            .iter()
+            .find(|e| e.name == "docs")
+            .expect("`docs` is on the first page");
+        tab.row_abs(entry)
+            .expect("a host row resolves to an absolute path")
+            .clone()
+    };
+    assert!(
+        shown(&harness).sizes.is_empty(),
+        "a tab that has not resolved anything knows no sizes"
+    );
+    // The engine's own walk — the call `Session::dir_size` makes behind a job, and the one the
+    // size gesture will make — then the re-list the landing triggers.
+    harness
+        .state()
+        .session
+        .dir_size_walk(
+            &docs,
+            &DirSizeOpts::default(),
+            &CancelToken::new(),
+            &SilentSink,
+        )
+        .expect("the fixture's `docs/` walks");
+    // Force the *page* to be re-read: the cached page was built before the walk, and the cache is
+    // not the size cache (`DirService::expire_pages` is the documented no-sleep expiry).
+    harness.state().session.dirs().expire_pages();
+    harness.state_mut().list_at(PaneSlot::Left, 0, false, false);
+    settle(&mut harness);
+    let tab = shown(&harness);
+    // §10.1: the engine filled the wire field from the cache row on the next listing…
+    let entry = tab
+        .entries
+        .entries
+        .iter()
+        .find(|e| e.name == "docs")
+        .expect("`docs` is still listed");
+    assert_eq!(
+        entry.files_count,
+        Some(3),
+        "readme.md, notes.txt and big.bin, off the cache row"
+    );
+    // …and §10.2: the tab holds the pair the cell paints, keyed by the row's own path.
+    let sizes = tab
+        .sizes
+        .get(&docs)
+        .copied()
+        .expect("the landing resolved `docs/` into the tab");
+    assert_eq!(sizes.files, Some(3), "the same row, in the UI's shape");
+    assert_eq!(
+        sizes.bytes,
+        9 + 6 + 4_096,
+        "the fixture's three files, not the directory's `st_size`"
+    );
+    let cell = zenman_ui::widgets::entry_row::size_cell(entry, Some(sizes));
+    assert_eq!(
+        cell,
+        format!(
+            "{} (3 files)",
+            zenman_ui::widgets::disk_meter::format_size(sizes.bytes)
+        ),
+        "a walked directory's cell is the size and the count, never `--`"
+    );
+    assert_eq!(
+        harness.query_all_by_label_contains("undefined").count(),
+        0,
+        "and the word the port exists to remove still never appears"
     );
 }
 

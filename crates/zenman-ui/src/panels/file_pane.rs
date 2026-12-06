@@ -27,7 +27,6 @@ use std::sync::Arc;
 use egui::{Id, Pos2, Rect, Sense, Ui};
 
 use zenman_core::entry::{DirPage, FileEntry};
-use zenman_core::metrics::FileSizes;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{PaneSlot, SortColumn, ViewMode};
 
@@ -297,14 +296,20 @@ impl RowOrder {
     /// shows, the size — in the same display order [`Self::selected_names`] keeps, stopped at `limit`
     /// because the bar shows a counted head rather than a scrolled list.
     ///
-    /// A directory's `size` is `None`, not its `st_size`: the content size is the `dir_size` walk's
-    /// answer, which lives in the pane's [`SizeLookup`] and is not worth threading through the bar for
-    /// one popup row — and the inode number is exactly what [`entry_row::size_cell`] refuses to print
-    /// as a size (the `(undefined files)` bug's other half).
+    /// A directory reports the **content size the tab knows** (§10.5), not its `st_size`: the
+    /// inode's record is what [`entry_row::size_cell`] refuses to print as a size (the
+    /// `(undefined files)` bug's other half), and the tab's [`Tab::sizes`] map now holds the real
+    /// answer for every row the engine had a cache row for. A directory nobody has walked is
+    /// unknown, and the bar says so with `None` — the same `--` the row above it prints.
+    ///
+    /// `tab` is the listing these rows belong to: the path of a row is the tab's directory plus the
+    /// row's `rel_path`, which is a question only the tab can answer correctly (a `RowOrder` index
+    /// is a *visual* row, and the order can be the grouped one).
     #[must_use]
     pub fn selected_items(
         &self,
         sel: &Selection,
+        tab: &Tab,
         limit: usize,
     ) -> Vec<crate::panels::status_bar::StatusItem> {
         (0..self.len())
@@ -315,7 +320,10 @@ impl RowOrder {
                 name: entry.name.clone(),
                 is_dir: entry.is_dir,
                 size: if entry.is_dir {
-                    None
+                    tab.row_abs(entry)
+                        .as_ref()
+                        .and_then(|path| tab.sizes.get(path))
+                        .map(|sizes| sizes.bytes)
                 } else {
                     u64::try_from(entry.size).ok()
                 },
@@ -401,8 +409,6 @@ pub struct PaneModel<'a> {
     pub loading: bool,
     /// The pane's live jobs (Go had none; the banner's wording uses it).
     pub jobs: &'a [JobSlot],
-    /// The directory-size answers, from `DirService`'s cache (decision D11).
-    pub sizes: &'a dyn Fn(&AbsPath) -> Option<FileSizes>,
     /// The row count the last frame showed, for the status bar.
     pub visible_rows: usize,
     /// The drag in flight, if any (step 10c): every directory row and the pane background may claim
@@ -705,10 +711,10 @@ fn list(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     let drag = model.drag.clone();
     let mut commands = Vec::new();
     let tab: &Tab = model.tab;
-    let sizes = model.sizes;
+    let size_of = |path: &AbsPath| tab.sizes.get(path).copied();
     let slot = model.slot;
     let facts = RowFacts {
-        sizes,
+        sizes: SizeLookup(&size_of),
         cut: model.cut,
     };
     let events = virtual_list::show_list(
@@ -753,10 +759,10 @@ fn grid(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     let order = RowOrder::build(model.tab);
     let mut commands: Vec<PaneCommand> = Vec::new();
     let tab: &Tab = model.tab;
-    let sizes = model.sizes;
+    let size_of = |path: &AbsPath| tab.sizes.get(path).copied();
     let slot = model.slot;
     let facts = RowFacts {
-        sizes,
+        sizes: SizeLookup(&size_of),
         cut: model.cut,
     };
     let drag = model.drag.clone();
@@ -793,8 +799,11 @@ fn grid(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
 /// `too_many_arguments` and the row painter was already at the limit — and because the two *are*
 /// one thing: the facts the engine holds that a drawn row needs.
 struct RowFacts<'a> {
-    /// The `DirService` size cache, as [`PaneModel::sizes`].
-    sizes: &'a dyn Fn(&AbsPath) -> Option<FileSizes>,
+    /// The tab's own size map, as a [`SizeLookup`] the row asks with the entry's path
+    /// ([`Tab::sizes`], design §10.2). It used to be a closure over `Session::cached_dir_sizes`,
+    /// which the row called *per frame per directory*; the map is a memory read of state the shell
+    /// already refreshed once per page.
+    sizes: SizeLookup<'a>,
     /// The frame's cut queue, as [`PaneModel::cut`]: the rows that paint dimmed.
     cut: Option<&'a HashSet<AbsPath>>,
 }
@@ -847,7 +856,7 @@ fn paint_row(
                 renaming: is_renaming(tab, entry),
             },
             &hit.metrics.columns,
-            &SizeLookup(facts.sizes),
+            &facts.sizes,
             tokens,
         );
     }

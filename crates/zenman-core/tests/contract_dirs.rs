@@ -493,6 +493,158 @@ fn dir_size_matches_go() {
     );
 }
 
+/// A session whose paths make the size cache **durable**: `database` names a real file, so
+/// [`SessionPaths::sizes_db`] names `sizes.redb` beside it (§14). The plain [`open_session`] passes
+/// `None` there, which is exactly the `Ephemeral`/`NoDb` shape — a memory-only cache.
+fn open_durable_session(fix: &Fixtures, tag: &str) -> Session {
+    let dir = fix.root.join(tag);
+    std::fs::create_dir_all(dir.join("probe")).expect("probe dir");
+    let paths = SessionPaths::new(
+        dir.join("config.json"),
+        dir.join("action.log"),
+        Some(dir.join("zen-man.db")),
+        dir.join("probe"),
+    )
+    .with_db_open(1, std::time::Duration::from_millis(1));
+    let (session, notes) =
+        Session::open(paths, ZenConfig::default(), real_env(), Limits::default())
+            .expect("a session over a clean scratch directory opens");
+    assert!(notes.is_empty(), "nothing here is damaged: {notes:?}");
+    session
+}
+
+/// Wait for the size cache's worker to answer with its open outcome. `Session::open` deliberately
+/// does not (§14: startup must not wait on the redb open), so a test that reads the store has to.
+fn wait_for_size_cache(session: &Session) {
+    for _ in 0..2_500 {
+        if session.size_cache().is_ready() {
+            if let Some(reason) = session.size_cache().failure_note() {
+                panic!("the size cache degraded: {reason}");
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the size cache never reported its open");
+}
+
+/// The first end-to-end durability claim of the feature (§16 step 3): walk a directory, end the
+/// session, open a **new** session on the same data directory, list its parent — and the row
+/// answers with a `files_count` nobody recomputed. Nothing in memory connects the two sessions.
+#[test]
+fn a_walked_size_survives_the_session_and_fills_the_next_listing() {
+    let fix = fixtures();
+    let sub = abs(&fix.root.join("tree/subdir"));
+    {
+        let session = open_durable_session(fix, "size-durable");
+        wait_for_size_cache(&session);
+        let stat = session
+            .dir_size_walk(
+                &sub,
+                &DirSizeOpts::default(),
+                &zenman_core::jobs::CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("walk");
+        assert_eq!(
+            (stat.bytes, stat.files_count),
+            (4, 2),
+            "the `dir-size-subdir` numbers, so the row that gets stored is the walk's own answer"
+        );
+        // The clean-exit flush (`ShellApp::flush_state` → `Session::flush_sizes`): the queue is
+        // durable before the process would have ended.
+        session.flush_sizes();
+        assert!(
+            fix.root.join("size-durable").join("sizes.redb").is_file(),
+            "the flush created the file §14 names"
+        );
+    }
+    // A cold process: no mirror, no walk, one listing.
+    let session = open_durable_session(fix, "size-durable");
+    wait_for_size_cache(&session);
+    assert!(
+        session
+            .cached_dir_sizes(std::slice::from_ref(&sub))
+            .first()
+            .is_some_and(|row| row.as_ref().is_some_and(|s| s.files_count == 2)),
+        "the row came back from the file, not from memory"
+    );
+    let receipt = session
+        .page_dir(
+            &ListDir {
+                path: FsPath::from_abs(abs(&fix.root.join("tree"))),
+                cursor: None,
+                limit: 200,
+                sort: SortSpec::DEFAULT_SORT,
+                flat: FlatMode::Off,
+            },
+            session.next_origin(),
+        )
+        .expect("list the parent");
+    let page = receipt.done().expect("a plain listing is synchronous");
+    let row = page
+        .entries
+        .iter()
+        .find(|e| e.name == "subdir")
+        .expect("subdir is a row of tree/");
+    assert_eq!(
+        row.files_count,
+        Some(2),
+        "a directory walked in an earlier process lists with its count, read off the disk"
+    );
+}
+
+/// §14's other half: `StoreMode::Ephemeral` (what `--smoke` and the tests run on) writes nothing at
+/// all — the path `sizes_db()` would use stays absent even after a walk and a flush.
+#[test]
+fn an_ephemeral_session_writes_no_size_file() {
+    let fix = fixtures();
+    let dir = fix.root.join("size-ephemeral");
+    std::fs::create_dir_all(dir.join("probe")).expect("probe dir");
+    let paths = SessionPaths::new(
+        dir.join("config.json"),
+        dir.join("action.log"),
+        Some(dir.join("zen-man.db")),
+        dir.join("probe"),
+    )
+    .with_db_open(1, std::time::Duration::from_millis(1));
+    // The path it *would* use exists as a name: the mode, not a missing path, is what stops it.
+    let file = paths
+        .sizes_db()
+        .expect("a database path implies a size path");
+    assert_eq!(file.file_name().expect("a file name"), "sizes.redb");
+    let mut config = ZenConfig::default();
+    config.store_mode = zenman_core::store::config::StoreMode::Ephemeral;
+    let (session, notes) = Session::open(paths, config, real_env(), Limits::default())
+        .expect("an ephemeral session opens");
+    assert!(
+        notes.is_empty(),
+        "memory-only is not a degradation to report: {notes:?}"
+    );
+    session
+        .dir_size_walk(
+            &abs(&fix.root.join("tree/subdir")),
+            &DirSizeOpts::default(),
+            &zenman_core::jobs::CancelToken::new(),
+            &SilentSink,
+        )
+        .expect("the walk still works, it just forgets");
+    session.flush_sizes();
+    assert_eq!(
+        session.cached_dir_sizes(&[abs(&fix.root.join("tree/subdir"))])[0]
+            .as_ref()
+            .map(|s| s.files_count),
+        Some(2),
+        "the memory cache still answers within the session"
+    );
+    drop(session);
+    assert!(
+        !file.exists(),
+        "an ephemeral session wrote {}",
+        file.display()
+    );
+}
+
 #[test]
 fn dir_listing_covers_the_whole_table() {
     // The per-case assertions are in `dir_listing_matches_go`; this pins that the table itself is the

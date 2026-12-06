@@ -37,8 +37,10 @@ use crate::jobs::CancelToken;
 use crate::limits::{DEFAULT_PAGE_SIZE, DirCacheTier, Limits, PROGRESS_THROTTLE};
 use crate::metrics::GO_ZERO_TIME_UNIX;
 use crate::path::{AbsPath, FsPath};
+use crate::services::sizes::{SizeService, now_epoch_secs};
 use crate::session::Origin;
 use crate::store::config::{SortColumn, SortSpec};
+use crate::store::sizes::{SizeKey, SizeRecord};
 
 // ------------------------------------------------------------------------------------------- the seam
 
@@ -527,12 +529,17 @@ impl DirSizeSink for RecordingSink {
 pub struct DirService {
     source: Arc<dyn FsSource>,
     limits: Arc<Limits>,
+    /// The folder-size cache (`docs/size-cache-design.md` §7): the one owner of every cached
+    /// directory total. `DirService` used to hold its own 4 096-row `BoundedCache` of
+    /// [`DirSizeStat`], which was a second, memory-only answer to the same question — and the
+    /// listing's `files_count` and `Session::cached_dir_sizes` now both read from here, so a
+    /// walked directory is one answer, durable, in one place.
+    sizes: Arc<SizeService>,
     inner: std::sync::Mutex<DirInner>,
 }
 
 struct DirInner {
     pages: BoundedCache<String, DirPageValue>,
-    sizes: BoundedCache<DirSizeStatKey, DirSizeStat>,
     /// Paths invalidated but not yet announced, keyed by token so repeats collapse (plan F2).
     pending: BTreeMap<String, PendingChange>,
     /// The coalescing window.
@@ -548,22 +555,12 @@ struct PendingChange {
     origin: Option<Origin>,
 }
 
-/// The size cache is keyed by the canonical path token (plan §4.2: `AbsPath` is the only key type for
-/// `folder_sizes`), so `/a/./b` and `/a/b` cannot be two rows.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct DirSizeStatKey(String);
-
-impl DirSizeStatKey {
-    fn of(path: &AbsPath) -> Self {
-        Self(FsPath::from_abs(path.clone()).dir_token().to_string())
-    }
-}
-
 impl DirService {
-    /// A service over `source` with `limits`, using the default page-cache capacity.
+    /// A service over `source` with `limits` and the session's size cache, using the default
+    /// page-cache capacity.
     #[must_use]
-    pub fn new(source: Arc<dyn FsSource>, limits: Arc<Limits>) -> Self {
-        Self::with_capacity(source, limits, 64)
+    pub fn new(source: Arc<dyn FsSource>, limits: Arc<Limits>, sizes: Arc<SizeService>) -> Self {
+        Self::with_capacity(source, limits, sizes, 64)
     }
 
     /// As [`Self::new`], with an explicit page-cache capacity and the plan's coalescing window.
@@ -571,18 +568,25 @@ impl DirService {
     pub fn with_capacity(
         source: Arc<dyn FsSource>,
         limits: Arc<Limits>,
+        sizes: Arc<SizeService>,
         page_cache_cap: usize,
     ) -> Self {
         Self {
             source,
             limits,
+            sizes,
             inner: std::sync::Mutex::new(DirInner {
                 pages: BoundedCache::new(page_cache_cap),
-                sizes: BoundedCache::new(4_096),
                 pending: BTreeMap::new(),
                 coalesce: PROGRESS_THROTTLE,
             }),
         }
+    }
+
+    /// The size cache this listing resolves `files_count` from. `Session` owns the same `Arc`.
+    #[must_use]
+    pub fn sizes(&self) -> &Arc<SizeService> {
+        &self.sizes
     }
 
     /// The configured limits.
@@ -768,9 +772,13 @@ impl DirService {
         let total_count = rows.len();
         let start = cursor.unwrap_or(Cursor::FIRST);
         let (page_rows, next, has_more) = cursor::page(rows.as_slice(), start, limit);
+        // §10.1: the page's directory keys are resolved here, once, for the *window* — not for the
+        // whole row set a flat walk produced. A page of plain files costs no cache work at all.
+        let sizes = self.page_sizes(&host, page_rows);
         let entries: Vec<FileEntry> = page_rows
             .iter()
-            .map(|row| self.build_entry(path, &host, row, flat.is_flat()))
+            .zip(sizes)
+            .map(|(row, size)| self.build_entry(path, &host, row, flat.is_flat(), size))
             .collect();
         let loaded_so_far = usize::try_from(
             start
@@ -795,7 +803,54 @@ impl DirService {
         self.source.lstat(path.as_path())
     }
 
-    fn build_entry(&self, listing: &FsPath, host: &AbsPath, row: &Row, flat: bool) -> FileEntry {
+    /// The cached size rows for one page window, in row order, `None` for every row that is not a
+    /// directory or has no row (§10.1: "one `sizes.resolve` for the page", and Go's behaviour of
+    /// answering `files_count` only where `folder_sizes` had a row).
+    ///
+    /// The `AbsPath` each key is built from is the one [`Self::build_entry`] would have computed,
+    /// so the join happens once per row here and nowhere else. A window with no directory row
+    /// returns without touching the cache: opening a directory of files must not cost a lookup.
+    fn page_sizes(&self, host: &AbsPath, rows: &[Row]) -> Vec<Option<SizeRecord>> {
+        let keys: Vec<Option<SizeKey>> = rows
+            .iter()
+            .map(|row| {
+                row.dirent
+                    .kind()
+                    .is_dir()
+                    .then(|| host.join_rel(&row.rel).ok())
+                    .flatten()
+                    .map(|dir| SizeKey::host(&dir))
+            })
+            .collect();
+        let asked: Vec<&SizeKey> = keys.iter().flatten().collect();
+        if asked.is_empty() {
+            return (0..rows.len()).map(|_| None).collect();
+        }
+        let answered = self.sizes.resolve(&asked);
+        // `resolve` answers in order over the keys it was given, so the zip below is the stitch
+        // back into the window: file rows take a `None`, directory rows consume one answer.
+        let mut answered = answered.into_iter();
+        keys.into_iter()
+            .map(|key| match key {
+                Some(_) => answered.next().flatten(),
+                None => None,
+            })
+            .collect()
+    }
+
+    /// One row of the page window into its wire row.
+    ///
+    /// `size` is the row's cached directory total from [`Self::page_sizes`] — `None` for a file and
+    /// for a directory nobody has walked — and it is the only reason `build_entry` reports a
+    /// `files_count` at all (§10.1, `api/dir.go:249-257`).
+    fn build_entry(
+        &self,
+        listing: &FsPath,
+        host: &AbsPath,
+        row: &Row,
+        flat: bool,
+        size: Option<SizeRecord>,
+    ) -> FileEntry {
         // Go re-stats the page window unconditionally for the mode (`api/dir.go:236-247`), which is
         // also what makes the degraded row possible; `FsSource::lstat` keeps it off the link's target.
         let info = self.stat_at(host, &row.rel).ok();
@@ -812,19 +867,9 @@ impl DirService {
             entry_path.clone()
         };
         let stat = EntryStat::in_listing(entry_path.clone(), rel_base, row.dirent.clone(), info);
-        let files_count = row
-            .dirent
-            .kind()
-            .is_dir()
-            .then(|| host.join_rel(&row.rel).ok())
-            .flatten()
-            .and_then(|dir| {
-                self.cached_sizes(std::slice::from_ref(&dir))
-                    .into_iter()
-                    .next()
-                    .flatten()
-            })
-            .map(|s| s.files_count);
+        // `files_count` is the one cache-shaped field on the wire, and `size` already resolved it
+        // for this row (§10.1) — the row is never asked to look anything up.
+        let files_count = size.map(|record| record.files);
         crate::entry::EntryBuilder::from_stat(&stat)
             .depth(row.depth)
             .files_count(files_count)
@@ -902,39 +947,17 @@ impl DirService {
 
     // --------------------------------------------------------------------------------------- sizes
 
-    /// The cached size answers for `dirs`, in order, `None` where nothing is cached.
-    ///
-    /// This is what `GetCachedDirSize` (`api/dir.go:250-257`) was against the `folder_sizes` table;
-    /// the SQLite half of the pair is plan §5.4's `Db::dir_size_get`/`dir_size_put` row and arrives with
-    /// step 12. Until then this in-memory cache is the only answer, which is exactly the state
-    /// `dir-*.json` was captured in — no row, so those goldens carry no `files_count` at all.
-    #[must_use]
-    pub fn cached_sizes(&self, dirs: &[AbsPath]) -> Vec<Option<DirSizeStat>> {
-        let inner = lock(&self.inner);
-        dirs.iter()
-            .map(|d| {
-                let key = DirSizeStatKey::of(d);
-                inner
-                    .sizes
-                    .iter()
-                    .find(|(k, _)| **k == key)
-                    .map(|(_, v)| v.clone())
-            })
-            .collect()
-    }
-
-    /// Record a size answer (the walk's own cache write, and what step 12 replays from the database).
-    pub fn put_size(&self, stat: DirSizeStat) {
-        let mut inner = lock(&self.inner);
-        inner.sizes.insert(DirSizeStatKey::of(&stat.path), stat);
-    }
-
     /// Walk one directory tree and cache the answer.
     ///
     /// Cancellation is checked at **item boundaries**: before each directory read and between every two
     /// entries, so a cancelled walk stops on a whole-item edge, never mid-item (plan §7 step 6). On
     /// `Err(`[`CoreError::Cancelled`]`)` the cache is left untouched, and the job wrapper still emits
     /// its one terminal event.
+    ///
+    /// The total is stored through [`SizeService`] as one row for `path` itself (the fan-out to every
+    /// descendant directory is §8's frame walk, a later step); the arithmetic is the one
+    /// `dir-size-*.json` pins and this function's signature is what `Session::dir_size` and the
+    /// parity gate call, so both are unchanged by the cache move.
     ///
     /// # Errors
     /// [`CoreError::NotFound`], [`CoreError::NotADir`], [`CoreError::Cancelled`],
@@ -958,9 +981,14 @@ impl DirService {
                 path: path.to_string_lossy(),
             });
         }
+        // §8.4: the proof is captured *before* the first readdir, so a mutation that lands while
+        // this walk is running costs the walk its rows instead of buying the cache a lie.
+        let key = SizeKey::host(path);
+        let proof = self.sizes.proof(&key);
         let mut stack = vec![path.clone()];
         let mut bytes: u64 = 0;
         let mut files: u64 = 0;
+        let mut dirs: u32 = 0;
         let mut visited: u64 = 0;
         let mut last = String::new();
         while let Some(dir) = stack.pop() {
@@ -987,6 +1015,7 @@ impl DirService {
                     continue;
                 };
                 if entry.kind().is_dir() {
+                    dirs = dirs.saturating_add(1);
                     stack.push(child);
                     continue;
                 }
@@ -1008,7 +1037,23 @@ impl DirService {
             bytes,
             files_count: files,
         };
-        self.put_size(stat.clone());
+        // The walk's answer goes into the size cache and nowhere else (§7). The row is the root's
+        // and only the root's: it carries **no `F_SUBTREE_KNOWN`**, because this walk totals the
+        // root without proving that every child directory has a row of its own — that promise is
+        // the frame walk's (§8.1-8.2), and a root-only row must not make it.
+        self.sizes.record_walk(
+            &proof,
+            vec![(
+                key,
+                SizeRecord {
+                    bytes,
+                    files,
+                    dirs,
+                    walked_at: now_epoch_secs(),
+                    flags: 0,
+                },
+            )],
+        );
         Ok(stat)
     }
 
@@ -1138,7 +1183,9 @@ impl DirService {
         let (hits, misses) = inner.pages.counts();
         DirCacheStats {
             pages: inner.pages.len(),
-            sizes: inner.sizes.len(),
+            // The size cache is the service's, not the listing's (§7): the number here is the
+            // mirror the listing reads, not the store's row count.
+            sizes: self.sizes.mirror_len(),
             hits,
             misses,
         }
@@ -1150,7 +1197,8 @@ impl DirService {
 pub struct DirCacheStats {
     /// Cached pages.
     pub pages: usize,
-    /// Cached size rows.
+    /// Size rows the cache service holds in memory (its mirror, not the store's row count —
+    /// `crate::services::sizes::SizeService::mirror_len`).
     pub sizes: usize,
     /// Cache hits served.
     pub hits: u64,
@@ -1399,9 +1447,14 @@ mod tests {
         DirEntryLike::new(name, EntryKind::Dir)
     }
 
+    /// The service over a fresh in-memory source and a **memory-only** size cache: every test's
+    /// default, because `SizeService::memory_only` touches no file (§14) and a test that wants a
+    /// row in the cache can hold the same `Arc` and `record_walk` into it.
     fn svc() -> (DirService, Arc<Fake>) {
         let fake = Arc::new(Fake::new());
-        let svc = DirService::new(fake.clone(), Arc::new(Limits::default()));
+        let limits = Arc::new(Limits::default());
+        let sizes = SizeService::memory_only(&limits);
+        let svc = DirService::new(fake.clone(), limits, sizes);
         (svc, fake)
     }
 
@@ -1567,6 +1620,7 @@ mod tests {
         let svc = DirService::new(
             Arc::clone(&counter) as Arc<dyn FsSource>,
             Arc::new(Limits::default()),
+            SizeService::memory_only(&Limits::default()),
         );
         let req = ListDir::first(FsPath::fs("/d").unwrap());
         let first = svc.page(&req).expect("first read");
@@ -1671,7 +1725,103 @@ mod tests {
         // 10 (a) + 3 (l, counted by its *link* size: Go's `d.Info()` is lstat) + 5 (c); `gone` skipped.
         assert_eq!(stat.bytes, 18);
         assert_eq!(stat.files_count, 3);
-        assert_eq!(svc.cached_sizes(&[abs("/r")])[0].as_ref(), Some(&stat));
+        // …and the walk's answer is now in the size cache, as one row for the root (§7 replaced
+        // the listing's own cache with the service, so that is what the assertion goes through).
+        // `F_SUBTREE_KNOWN` is deliberately *not* set: `sub` has no row of its own yet.
+        let row = svc
+            .sizes()
+            .lookup(&SizeKey::host(&abs("/r")))
+            .expect("the walk recorded its root row");
+        assert_eq!((row.bytes, row.files), (18, 3));
+        assert_eq!(row.dirs, 1, "/r/sub is the walk's one descendant directory");
+        assert_eq!(row.flags, 0, "a root-only row proves no subtree");
+    }
+
+    /// §10.1's read path, which is also Go's `/api/dir` behaviour (`api/dir.go:249-257`): a
+    /// directory row's `files_count` is the size cache's row for that directory, and nothing else.
+    /// Before this step the only way to get one was `DirService::put_size`.
+    #[test]
+    fn a_walked_directory_shows_its_count_on_the_next_listing() {
+        let (svc, fake) = svc();
+        fake.add_tree("/r", vec![dir("sub"), dir("untouched"), file("a", 10, 1).0]);
+        fake.add_stat("/r/a", file("a", 10, 1).1);
+        fake.add_tree("/r/sub", vec![file("c", 5, 2).0]);
+        fake.add_stat("/r/sub/c", file("c", 5, 2).1);
+        let list = || {
+            svc.read_page(&FsPath::fs("/r").unwrap(), None, 10, SortSpec::DEFAULT_SORT)
+                .expect("listing")
+        };
+        // Cold: no row, so no count — and never a `Some(0)` (`contract.rs::d01`).
+        assert_eq!(named(&list(), "sub").files_count, None);
+        assert_eq!(
+            named(&list(), "a").files_count,
+            None,
+            "a file row never carries a directory's count (§1.7)"
+        );
+        // A walk of one subdirectory records its row…
+        svc.dir_size(
+            &abs("/r/sub"),
+            &DirSizeOpts::default(),
+            &CancelToken::new(),
+            &SilentSink,
+        )
+        .expect("walk");
+        // …and the *next* listing of the parent answers from the cache, row for row.
+        assert_eq!(
+            named(&list(), "sub").files_count,
+            Some(1),
+            "the walked directory gained its count"
+        );
+        assert_eq!(
+            named(&list(), "untouched").files_count,
+            None,
+            "the directory nobody walked stays unknown"
+        );
+    }
+
+    /// The same field with the row written by hand: the cache is the only source, so a row that
+    /// says N files is what the row says — and a page of plain files costs no cache work at all
+    /// (`page_sizes` returns before the batch when the window holds no directory).
+    #[test]
+    fn a_recorded_row_is_the_count_the_listing_reports() {
+        let (svc, fake) = svc();
+        fake.add_tree("/r", vec![dir("sub"), file("a", 1, 1).0]);
+        fake.add_stat("/r/a", file("a", 1, 1).1);
+        let key = SizeKey::host(&abs("/r/sub"));
+        let proof = svc.sizes().proof(&key);
+        svc.sizes().record_walk(
+            &proof,
+            vec![(
+                key,
+                SizeRecord {
+                    bytes: 4_096,
+                    files: 7,
+                    dirs: 2,
+                    walked_at: now_epoch_secs(),
+                    flags: 0,
+                },
+            )],
+        );
+        let page = svc
+            .read_page(&FsPath::fs("/r").unwrap(), None, 10, SortSpec::DEFAULT_SORT)
+            .expect("listing");
+        assert_eq!(named(&page, "sub").files_count, Some(7));
+        assert_eq!(named(&page, "a").files_count, None);
+    }
+
+    /// The page's row by name — the listings are paged, so a test that reads a row by index is a
+    /// test that breaks when the order changes.
+    fn named(page: &DirPage, name: &str) -> FileEntry {
+        page.entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name} is not in the page: {:?}",
+                    page.entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+                )
+            })
+            .clone()
     }
 
     /// A source that asks for cancellation itself, at a fixed item: the deterministic version of "the
@@ -1737,6 +1887,7 @@ mod tests {
         let svc = DirService::new(
             Arc::clone(&walk) as Arc<dyn FsSource>,
             Arc::new(Limits::default()),
+            SizeService::memory_only(&Limits::default()),
         );
         let sink = RecordingSink::default();
         let opts = DirSizeOpts {
@@ -1758,7 +1909,7 @@ mod tests {
             "progress was reported before the cancellation"
         );
         assert!(
-            svc.cached_sizes(&[abs("/r")])[0].is_none(),
+            svc.sizes().lookup(&SizeKey::host(&abs("/r"))).is_none(),
             "a cancelled walk caches nothing"
         );
     }
@@ -1985,12 +2136,14 @@ mod tests {
         assert_eq!(stats.visited, 3, "the walk stopped at the cap");
         // And the page answers the way `dir-flat-cap.json` does: `total_count` *is* the cap and
         // `has_more` is true, because Go checks `len(entries) >= cap` **after** the append.
+        let limits = Arc::new(Limits {
+            flat_walk_cap: 3,
+            ..Limits::default()
+        });
         let svc = DirService::new(
             Arc::clone(&fake) as Arc<dyn FsSource>,
-            Arc::new(Limits {
-                flat_walk_cap: 3,
-                ..Limits::default()
-            }),
+            limits,
+            SizeService::memory_only(&Limits::default()),
         );
         let page = svc
             .read_page_flat(
@@ -2073,7 +2226,11 @@ mod tests {
             after: 1,
             reads: std::sync::atomic::AtomicU64::new(0),
         });
-        let svc = DirService::new(src as Arc<dyn FsSource>, Arc::new(Limits::default()));
+        let svc = DirService::new(
+            src as Arc<dyn FsSource>,
+            Arc::new(Limits::default()),
+            SizeService::memory_only(&Limits::default()),
+        );
         let err = svc
             .read_page_flat(
                 &FsPath::fs("/r").unwrap(),
@@ -2086,7 +2243,11 @@ mod tests {
             .expect_err("cancelled");
         assert!(matches!(err, CoreError::Cancelled), "{err:?}");
         // Uncancelled, the same walk completes — the cancellation was the token's, not the tree's.
-        let svc = DirService::new(fake as Arc<dyn FsSource>, Arc::new(Limits::default()));
+        let svc = DirService::new(
+            fake as Arc<dyn FsSource>,
+            Arc::new(Limits::default()),
+            SizeService::memory_only(&Limits::default()),
+        );
         let page = svc
             .read_page_flat(
                 &FsPath::fs("/r").unwrap(),
@@ -2100,19 +2261,6 @@ mod tests {
         assert_eq!(page.total_count, 4, "d1, d2, x, y");
     }
 
-    #[test]
-    fn size_cache_is_keyed_canonically() {
-        let (svc, _fake) = svc();
-        svc.put_size(DirSizeStat {
-            path: abs("/a/b"),
-            bytes: 1,
-            files_count: 2,
-        });
-        // The same directory through a path that needed cleaning: one row, not two.
-        let same = AbsPath::from_path("/a/./b").expect("cleans to /a/b");
-        assert_eq!(
-            svc.cached_sizes(&[same])[0].as_ref().map(|s| s.bytes),
-            Some(1)
-        );
-    }
+    // The claim this file used to pin (`size_cache_is_keyed_canonically`) lives with the key type
+    // now: `store::sizes::a_cleaned_spelling_is_the_same_row_as_the_clean_one`.
 }

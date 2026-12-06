@@ -561,15 +561,22 @@ impl ZenApp {
         let receipt = self.session.page_dir(&req, origin);
         match receipt {
             Ok(Receipt::Done(page)) => {
-                let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
-                    return;
-                };
-                if append {
-                    tab.append_page(page);
-                } else {
-                    tab.set_page_keeping_selection(page);
+                {
+                    let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
+                        return;
+                    };
+                    if append {
+                        tab.append_page(page);
+                    } else {
+                        tab.set_page_keeping_selection(page);
+                    }
+                    tab.loading_more = false;
                 }
-                tab.loading_more = false;
+                // §10.2: the page's directory rows get their sizes from ONE cache read, here, on
+                // the landing — not from a closure each row calls each frame. The async branch
+                // below cannot do it (the page has not arrived), so it marks the tab and
+                // `refresh_stale_sizes` runs the same call from the next logic pass.
+                self.resolve_tab_sizes(slot, ix);
             }
             Ok(Receipt::Running { job, origin }) => {
                 if let Some(info) = self.session.job_info(job) {
@@ -589,6 +596,52 @@ impl ZenApp {
                     tab.loading_more = false;
                 }
             }
+        }
+    }
+
+    /// Read the size cache once for the directory rows of one tab's page (§10.2), and put the
+    /// answers in [`crate::state::Tab::sizes`].
+    ///
+    /// The batch is the point: the rows that just landed are asked about together, a row that the
+    /// engine does not know stays **absent** (never zero — `entry_row::size_cell` renders the
+    /// absence as `--`), and a page with no directory row asks nothing at all.
+    fn resolve_tab_sizes(&mut self, slot: PaneSlot, ix: usize) {
+        let Some(tab) = self.model.tab_at((slot, ix)) else {
+            return;
+        };
+        let keys = tab.unresolved_dir_rows();
+        if keys.is_empty() {
+            if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                tab.sizes_stale = false;
+            }
+            return;
+        }
+        let refs: Vec<&AbsPath> = keys.iter().collect();
+        let answers = self.session.dir_sizes(&refs);
+        let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
+            return;
+        };
+        tab.sizes_stale = false;
+        for (path, size) in keys.into_iter().zip(answers) {
+            if let Some(size) = size {
+                tab.sizes.insert(path, size);
+            }
+        }
+    }
+
+    /// The §10.4 pass: every tab a page landed in, or a walk finished under, reads its sizes back
+    /// from the engine here — in the logic pass, so the paint pass only ever reads the map.
+    fn refresh_stale_sizes(&mut self) {
+        let mut todo: Vec<(PaneSlot, usize)> = Vec::new();
+        for (slot, pane) in &self.model.panes {
+            for (ix, tab) in pane.tabs.iter().enumerate() {
+                if tab.sizes_stale {
+                    todo.push((*slot, ix));
+                }
+            }
+        }
+        for (slot, ix) in todo {
+            self.resolve_tab_sizes(slot, ix);
         }
     }
 
@@ -1124,6 +1177,10 @@ impl ZenApp {
         // reason: after the event drain, so an answer never races the request that superseded it.
         crate::dialogs::search_manager::tick(self, ctx);
         self.reload_stale();
+        // The size map, after the reloads: a page that landed this frame (a `DirPageReady`, or a
+        // `DirChanged` that queued a re-list) has its directory rows resolved here, once, before
+        // any painter asks for a cell (§10.4).
+        self.refresh_stale_sizes();
         // The user-icon prime (`.scratch/PLAN_file-picker.md` step 2, widened to Quick Launch by
         // `docs/quick-launch-plan.md` §4): the stored icon names of the action list *and* the quick
         // rows reach `icons::prime` from the frame's logic pass, before any painter can ask for a
@@ -2176,7 +2233,7 @@ impl ZenApp {
                 // Only the head of the list, and only up to the popup's own cap: the bar prints a
                 // count from the selection and ten names from the rows, never one name per selected
                 // row (`Ctrl+A` on a 450-row listing would otherwise clone 450 names a frame).
-                order.selected_items(&tab.sel, panels::status_bar::DISPLAY_CAP)
+                order.selected_items(&tab.sel, tab, panels::status_bar::DISPLAY_CAP)
             })
             .unwrap_or_default();
         let (selected, rows, error) = self

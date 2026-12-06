@@ -195,6 +195,10 @@ impl ShellApp {
         if let Err(e) = self.shell.flush_session(now) {
             eprintln!("zenman: could not write the session: {e}");
         }
+        // The folder-size cache (§9.3): an upsert that is lost costs a re-walk, so this is the
+        // point where the lazy queue is made durable. `Session` owns the service and the flush
+        // blocks on the cache's own worker — nothing in the UI knows the cache exists.
+        self.shell.session.flush_sizes();
     }
 
     /// Poll the instance socket: what a second `zenman` asked this one to do.
