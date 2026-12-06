@@ -215,9 +215,13 @@ Losing an upsert costs a re-walk. Losing a delete re-materialises a wrong number
 
 **An invalidation is also a claim** (rev 2.1, F2). `note_ops` bumps `seq` and appends its subject keys to the ring in the same critical section as the mirror deletes, because the op feeders are not all ours: the watcher path (`session.rs:2484-2490`) reports `Created`/`Pruned` for a foreign process with no `claim_mutating` in front of it, and without the bump a walk whose proof predates the op re-published the deleted row *and* cancelled its queued durable delete (`Pending::push` drops a remove a later upsert names) — a wrong number that survived restarts. The ring's bound is counted in **keys**, not slots, so a 10 000-op invalidation cannot inflate the probe cost, and §8.4's probe is a range descent over the key-ordered index (`row` is a lie iff a ring key lies in `[row, row+\1)`), never a scan of the ring.
 
-### 9.5 Not cached at all
+### 9.5 Not cached at all, and the app's own writes
 
-The session's own data directory (`probe_scratch`/`AppPaths::data`, which is where `sizes.redb` itself lives) and any `scratch::create` path: `record_walk` refuses keys under them. They are written by paths that report no ops (config saves, `install_icon`, the `.corrupt` copy), so their totals could not be kept honest.
+Two denials at open, because `AppPaths::data` and `probe_scratch` are the same directory in the binary and different ones under `--config`, a portable layout or a test: `probe_scratch`, and the parent of `config.json` — which is the directory that really holds `sizes.redb`, `zen-man.db`, `config.json` and `action.log`. `record_walk` refuses a key under either.
+
+The writes those denials exist for report no `IndexOp`, and they must not: `Session::save_config`, `append_log`, `mark_log_reverted`, `install_icon` and `workspace_save` each call `Session::note_self_write`, which hands the service one `IndexOp::Refreshed` for the file it just rewrote — **sizes-only, never through `note_index`**, because feeding `config.json` and `action.log` to the user's search index is worse than a stale total in a directory the user owns. `check_config_file`'s `.corrupt` copy runs before a `Session` exists and cannot be reported; a recovery-path file appearing once in a directory the user is unlikely to be measuring is accepted (§17.7).
+
+**Residual, accepted:** `sizes.redb` and `zen-man.db` grow inside the data directory, and nothing notes *those* writes (the worker would have to call back into the service it serves). A cached total for an **ancestor** of the data directory therefore counts the app's own files and ages when they grow. Bounded by the size of the undo log and the index, on a path the user rarely measures. Two ways to close it if it ever matters: have the walk skip a denied subtree's bytes and mark the frame `F_PARTIAL` (a stable, `du --exclude`-style answer), or give the worker a back-channel to note its own file (`Session::note_self_write` is already the sink).
 
 ## 10. Decision D8 — the read path (nothing per frame, nothing per row)
 

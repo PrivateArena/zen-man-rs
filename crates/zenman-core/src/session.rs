@@ -616,10 +616,21 @@ impl Session {
             None => SizeService::memory_only(&limits),
         };
         // §9.5: the session's own scratch/data directory is written by paths that report no ops
-        // (config saves, icon installs, the `.corrupt` copy), so its totals could never be kept
-        // honest and are never cached at all.
-        if let Ok(scratch) = AbsPath::from_path(&paths.probe_scratch) {
-            sizes.add_denied(&SizeKey::host(&scratch));
+        // (config saves, icon installs, the `.corrupt` copy, and the size cache file itself), so its
+        // totals could never be kept honest and are never cached at all. Both shapes are denied: the
+        // binary passes `probe_scratch == data dir` (`apps/zenman/src/main.rs`), a test or a
+        // `--config` override may point the two at siblings, and the *parent of `config.json`* is the
+        // directory that actually holds `sizes.redb`, `config.json` and `action.log`.
+        for deny in [
+            paths.probe_scratch.clone(),
+            paths
+                .config
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf),
+        ] {
+            if let Ok(dir) = AbsPath::from_path(&deny) {
+                sizes.add_denied(&SizeKey::host(&dir));
+            }
         }
         // The open outcome is knowable right now only for a memory-only cache, or for the one
         // synchronous failure there is (the worker thread could not be spawned); anything else is
@@ -716,8 +727,68 @@ impl Session {
     }
 
     /// Hand one intent to a service (plan §5.3's rename row: the service holds this, never a `Connection`).
+    ///
+    /// §9.1: this method and [`Self::note_index_all`] are **the** funnel — every mutation path reports
+    /// through them, so the same ops reach the folder-size cache (`SizeService::note_ops`, §9.2) no
+    /// matter which index sink is live. The size sink is deliberately *not* reached through the intent:
+    /// rev 1's `tee(index_sink, size_sink)` was withdrawn because `drain_index_queue` refuses to drain
+    /// unless the live intent *is* the queue (`Arc::ptr_eq` below), and a composite would have silently
+    /// disabled the search-index drain.
     pub fn note_index(&self, op: IndexOp) {
-        self.intent().note(op);
+        // `IndexIntent::note` takes the op by value (its contract, `index/intent.rs`); the size
+        // half needs the same op, so one clone — the batch shape is [`Self::note_index_all`].
+        self.intent().note(op.clone());
+        self.inner.sizes.note_ops(std::slice::from_ref(&op));
+    }
+
+    /// [`Self::note_index`] for a batch: the sites that already hold a `Vec<IndexOp>` (paste, batch
+    /// rename, the delete walk, revert, extract) make **one** call, so §9.3's ancestor dedup collapses
+    /// 10 000 ops sharing `depth` ancestors into ~depth durable deletes instead of 10 000 chain walks.
+    pub fn note_index_all(&self, ops: &[IndexOp]) {
+        self.intent().note_all(ops);
+        self.inner.sizes.note_ops(ops);
+    }
+
+    /// §9.4's pre-mutation claim: tell the size cache which directories this call is about to change,
+    /// **before** the first byte moves. The claim expires a racing walk's proof (§8.4) — the walk's
+    /// read of a directory now happens either before the claim (its row is dropped) or after it (it
+    /// sees the post-change bytes) — and it is memory-only, costing a `Vec` push.
+    ///
+    /// Callers build the *parent* keys once at the top of the operation, deduped here; a merge or an
+    /// extract that discovers subdirectories as it goes claims only the top-level parents it knows up
+    /// front and relies on [`Self::note_index_all`] for the rest.
+    fn claim_size_mutating<'a>(&self, dirs: impl IntoIterator<Item = &'a AbsPath>) {
+        let mut keys: Vec<SizeKey> = Vec::new();
+        for dir in dirs {
+            let key = SizeKey::host(dir);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let refs: Vec<&SizeKey> = keys.iter().collect();
+        self.inner.sizes.claim_mutating(&refs);
+    }
+
+    /// The one write path of every config mutation. A `config.json` save changes the size of the
+    /// directory that holds it, and it reports no [`IndexOp`] on purpose — the search index has no
+    /// business learning about our own settings file — so the size cache is told here instead
+    /// (§9.5's hole).
+    fn save_config(&self, candidate: &ZenConfig) -> Result<(), CoreError> {
+        candidate.save(&self.inner.paths.config)?;
+        self.note_self_write(&self.inner.paths.config);
+        Ok(())
+    }
+
+    /// A path the engine wrote that no op reported: drop its directory chain from the size cache
+    /// (§9.2's delete shape, sizes-only). Routing it through [`Self::note_index`] instead would put
+    /// `config.json` and `action.log` into the user's search index, which is worse than a stale
+    /// total in a directory the user owns.
+    fn note_self_write(&self, path: &Path) {
+        if let Ok(abs) = AbsPath::from_path(path) {
+            self.inner
+                .sizes
+                .note_ops(std::slice::from_ref(&IndexOp::Refreshed { path: abs }));
+        }
     }
 
     /// The config the session booted with. The indexer half of it is written by
@@ -816,7 +887,7 @@ impl Session {
         candidate: ZenConfig,
     ) -> Result<Vec<crate::store::config::Bookmark>, CoreError> {
         candidate.validate()?;
-        candidate.save(&self.inner.paths.config)?;
+        self.save_config(&candidate)?;
         let bookmarks = candidate.bookmarks.clone();
         *lock(&self.inner.config) = candidate;
         Ok(bookmarks)
@@ -961,7 +1032,7 @@ impl Session {
     /// exact shape of [`Self::write_bookmarks`] for the port-only `quickLaunch` key.
     fn write_quick_launch(&self, candidate: ZenConfig) -> Result<(), CoreError> {
         candidate.validate()?;
-        candidate.save(&self.inner.paths.config)?;
+        self.save_config(&candidate)?;
         *lock(&self.inner.config) = candidate;
         Ok(())
     }
@@ -1035,7 +1106,10 @@ impl Session {
     /// value a custom action's `icon` field keeps. The format is sniffed from the bytes and the
     /// extension forced to match; see [`crate::services::icons::install`] for the rules.
     pub fn install_icon(&self, src: &Path) -> Result<String, CoreError> {
-        crate::services::icons::install(src, &self.inner.paths.icons_dir())
+        let dir = self.inner.paths.icons_dir();
+        let name = crate::services::icons::install(src, &dir)?;
+        self.note_self_write(&dir.join(&name));
+        Ok(name)
     }
 
     /// The bytes of a stored icon, by the name [`Self::install_icon`] returned (validated before it
@@ -1061,7 +1135,7 @@ impl Session {
         }
         candidate.zoom_percent = percent;
         candidate.validate()?;
-        candidate.save(&self.inner.paths.config)?;
+        self.save_config(&candidate)?;
         *lock(&self.inner.config) = candidate;
         Ok(())
     }
@@ -1215,6 +1289,10 @@ impl Session {
     /// ([`CancelToken::check`]) and a cancelled walk emits its one terminal event like any other job.
     #[must_use]
     pub fn dir_size(&self, path: &AbsPath, origin: Origin) -> Receipt<DirSizeStat> {
+        // step 5 (§8.2, §19 rev 2.2 item 1): this shortcut answers through `cached_dir_sizes`,
+        // which projects away `flags` — so a `F_PARTIAL` row (a lower bound) currently stops the
+        // walk. The fan-out step must decide here through `SizeService::lookup` and treat a
+        // partial row as not-done; §9's invalidation (this step) deliberately does not touch it.
         if let Some(cached) = self
             .cached_dir_sizes(std::slice::from_ref(path))
             .into_iter()
@@ -1555,6 +1633,18 @@ impl Session {
         // 4. containment, once, so the executor and the report cannot disagree about the target names.
         let guarded = guard::guard_sources(&host, &req.dest)?;
         guard::ensure_guarded(&guarded, &req.dest)?;
+        // §9.4: the claim is what makes a racing walk's proof expire, so it precedes the write.
+        // The parents known up front are the destination and — a cut is the only mode that empties
+        // them — the source parents; a merge that discovers subdirectories as it goes is covered
+        // after the fact by the ops the job reports (`note_ops` deletes subject + subtree +
+        // ancestors unconditionally, §9.2).
+        let mut claim: Vec<AbsPath> = vec![req.dest.clone()];
+        if req.mode != PasteMode::Copy {
+            for allowed in &guarded.allowed {
+                claim.extend(allowed.source.parent());
+            }
+        }
+        self.claim_size_mutating(claim.iter());
 
         let label = format!(
             "{} {} item(s)",
@@ -1627,7 +1717,7 @@ impl Session {
                     },
                 })
                 .collect::<Vec<_>>();
-            sess.intent().note_all(&ops);
+            sess.note_index_all(&ops);
             // Go clears the clipboard only after a cut that met no error (`api/ops.go:339-344`): a partial
             // cut keeps the selection so the remainder can be retried.
             if req.mode == PasteMode::Cut && report.placed_any() && report.failed().is_empty() {
@@ -1702,6 +1792,10 @@ impl Session {
         let req = req.clone();
         let members = members.to_vec();
         let archives = Arc::clone(&self.inner.archives);
+        // §9.4: the destination is the only parent known before the run — a member name can create
+        // subdirectories as the extract goes, and those land in the ops this job reports, which
+        // `note_ops` invalidates wholesale.
+        self.claim_size_mutating(std::slice::from_ref(&req.dest));
         self.inner.jobs.attach(spec, move |cancel, progress| {
             let mut report = run_member_paste(&archives, &req, &members, cancel, progress)?;
             if let Some(entry) = report.log_entry() {
@@ -1731,7 +1825,7 @@ impl Session {
                     path: target.clone(),
                 })
                 .collect();
-            sess.intent().note_all(&ops);
+            sess.note_index_all(&ops);
             Ok(JobResult::done(report.clone(), report.summary()))
         });
         Ok(Receipt::Running { job: id, origin })
@@ -1776,6 +1870,11 @@ impl Session {
                 guard::ensure_writable(self.inner.env.as_ref(), &parent)?;
             }
         }
+        // §9.4: the parents the walk will empty. The subtree *inside* a removed directory is not
+        // enumerated here — the [`IndexOp::Pruned`] the job reports deletes that whole range (§9.2),
+        // and a claim only has to cover what a racing walk could be mid-way through reading.
+        let claim: Vec<AbsPath> = req.sources.iter().filter_map(|p| p.parent()).collect();
+        self.claim_size_mutating(claim.iter());
         let label = format!("Delete {} item(s)", req.sources.len());
         let spec = JobSpec::new(self.inner.jobs.next_id(), JobKind::Delete, label, origin);
         let id = spec.id;
@@ -1796,14 +1895,21 @@ impl Session {
             for parent in report.affected_parents() {
                 sess.invalidate_from(&FsPath::from_abs(parent), ChangeCause::LocalJob, origin);
             }
-            for (gone, is_dir) in report.deleted().into_iter().zip(kinds) {
-                // A directory is a subtree drop, a file a single row (`index/intent.rs`).
-                sess.note_index(if is_dir {
-                    IndexOp::Pruned { path: gone.clone() }
-                } else {
-                    IndexOp::Deleted { path: gone.clone() }
-                });
-            }
+            // A directory is a subtree drop, a file a single row (`index/intent.rs`) — and one
+            // batched call, so §9.3's ancestor dedup sees the whole set at once.
+            let ops: Vec<IndexOp> = report
+                .deleted()
+                .into_iter()
+                .zip(kinds)
+                .map(|(gone, is_dir)| {
+                    if is_dir {
+                        IndexOp::Pruned { path: gone.clone() }
+                    } else {
+                        IndexOp::Deleted { path: gone.clone() }
+                    }
+                })
+                .collect();
+            sess.note_index_all(&ops);
             if report.incomplete() {
                 sess.push(EngineEvent::Notice {
                     level: crate::events::NoticeLevel::Warn,
@@ -1844,6 +1950,11 @@ impl Session {
         }
         let fs: Arc<dyn MoveFs> = Arc::new(OsMoveFs);
         let cancel = CancelToken::new();
+        // §9.4: a rename's two sides share a parent (the op is *in* a directory), so the source
+        // parents are the whole up-front claim; the reported [`IndexOp::Renamed`] pair covers both
+        // sides' chains afterwards either way.
+        let claim: Vec<AbsPath> = req.sources.iter().filter_map(|p| p.parent()).collect();
+        self.claim_size_mutating(claim.iter());
         let mut report = rename::rename(fs.as_ref(), req, &cancel, &crate::ops::NoProgress)?;
         if let Some(entry) = report.log_entry() {
             match self.append_log(&entry) {
@@ -1870,7 +1981,7 @@ impl Session {
         for parent in touched {
             self.invalidate_from(&FsPath::from_abs(parent), ChangeCause::LocalJob, origin);
         }
-        self.intent().note_all(&ops);
+        self.note_index_all(&ops);
         Ok(report)
     }
 
@@ -1887,6 +1998,8 @@ impl Session {
     /// [`CoreError::PermissionDenied`] for an unwritable parent, [`CoreError::AlreadyExists`] for a taken
     /// name (Go's raw `file exists` 500), and the `mkdir(2)` failure.
     pub fn mkdir(&self, req: &MkdirReq, origin: Origin) -> Result<FileEntry, CoreError> {
+        // §9.4: the parent's total changes the moment the name appears, so the claim goes first.
+        self.claim_size_mutating(std::slice::from_ref(&req.dest));
         let entry = mkdir::mkdir(self.inner.env.as_ref(), req)?;
         let target = req.target()?;
         if let Err(e) = self.append_log(&ActionEntry::mkdir(req.dest.to_string_lossy(), &req.name))
@@ -1924,6 +2037,8 @@ impl Session {
     pub fn create_file(&self, req: &CreateFileReq, origin: Origin) -> Result<FileEntry, CoreError> {
         let dest_path = guard::dest_store(self.inner.dirs.source().as_ref(), &req.dest);
         guard::vfs_write_guard(&[&dest_path])?;
+        // §9.4: the parent gains a child; the claim precedes the `open(2)`.
+        self.claim_size_mutating(std::slice::from_ref(&req.dest));
         let entry = create_file::create_file(self.inner.env.as_ref(), req)?;
         let target = req.target()?;
         if let Err(e) = self.append_log(&ActionEntry::touch(req.dest.to_string_lossy(), &req.name))
@@ -1975,7 +2090,10 @@ impl Session {
             .iter()
             .map(|path| IndexOp::AttributesChanged { path: path.clone() })
             .collect::<Vec<_>>();
-        self.intent().note_all(&ops);
+        // §9.2: `AttributesChanged` is the one variant the size cache deliberately ignores (mode
+        // bits are not in Σ `st_size`), so a recursive chmod costs the cache nothing. No §9.4
+        // claim here for the same reason.
+        self.note_index_all(&ops);
         Ok(report)
     }
 
@@ -2059,6 +2177,23 @@ impl Session {
     pub fn revert(&self, id: LogId, origin: Origin) -> Result<Receipt<RevertReport>, CoreError> {
         let record = self.log_record(id)?;
         ensure_reversible(&record)?;
+        // §9.4: the parents a revert is known to touch before it runs — the record's destination
+        // (the revert removes the restored thing *from* it) and the sources' original parents (the
+        // revert moves things back *into* them). What a nested undo discovers as it goes is not
+        // enumerable here; the inverse ops the job reports delete those subjects, subtrees and
+        // ancestor chains wholesale (§9.2).
+        let mut claim: Vec<AbsPath> = Vec::new();
+        if !record.dest.is_empty()
+            && let Ok(dest) = AbsPath::from_path(&record.dest)
+        {
+            claim.push(dest);
+        }
+        for source in &record.sources {
+            if let Ok(abs) = AbsPath::from_path(source) {
+                claim.extend(abs.parent());
+            }
+        }
+        self.claim_size_mutating(claim.iter());
         let label = format!("Revert {}", record.action_str());
         let spec = JobSpec::new(self.inner.jobs.next_id(), JobKind::Revert, label, origin);
         let job = spec.id;
@@ -2096,7 +2231,7 @@ impl Session {
                         .map(|path| IndexOp::Pruned { path: path.clone() }),
                 )
                 .collect::<Vec<_>>();
-            sess.intent().note_all(&ops);
+            sess.note_index_all(&ops);
             Ok(JobResult::done(report.clone(), report.summary()))
         });
         Ok(Receipt::Running { job, origin })
@@ -2309,7 +2444,7 @@ impl Session {
         }
         let roots_changed = candidate.indexer.roots != self.index_config().roots;
         let was_watching = self.watch_is_running();
-        candidate.save(&self.inner.paths.config)?;
+        self.save_config(&candidate)?;
         let policy = match (candidate.indexer.auto_index, self.watch_policy()) {
             (true, WatchPolicy::Off) => WatchPolicy::AutoIndex,
             (false, WatchPolicy::AutoIndex) => WatchPolicy::Off,
@@ -2457,9 +2592,17 @@ impl Session {
         }
     }
 
-    /// Replace the index-intent sink — the seam plan §5.5/§5.6 built this for: step 12's queueing
+    /// Replace the **index** sink — the seam plan §5.5/§5.6 built this for: step 12's queueing
     /// implementation is installed here and no caller changes. A test installs
     /// [`RecordingIntent`](crate::index::intent::RecordingIntent) to see what a mutation reported.
+    ///
+    /// What this means for the size path (§9.1's decision, pinned by
+    /// `a_swapped_intent_still_feeds_the_size_cache`): **nothing**. The funnel hands the ops to
+    /// `SizeService::note_ops` directly from the `Session`, not through the intent, so a swapped
+    /// sink — a recorder, or even a queue that is no longer the live one — cannot un-feed the
+    /// cache. What the swap *does* affect is the index half: while the live intent is not
+    /// the step-12 `index_queue`, `drain_index_queue` refuses to drain (its `Arc::ptr_eq`), and
+    /// the queue's contents are discarded, exactly as before this feature.
     pub fn set_intent(&self, intent: SharedIntent) {
         let mut slot = lock(&self.inner.intent);
         *slot = intent;
@@ -2645,7 +2788,9 @@ impl Session {
         id: LogId,
     ) -> Result<crate::history::codec::ActionRecord, CoreError> {
         let mut store = lock(&self.inner.log);
-        store.mark_reverted(id)
+        let record = store.mark_reverted(id)?;
+        self.note_self_write(&self.inner.paths.action_log);
+        Ok(record)
     }
 
     // ------------------------------------------------------------------------------------ the clipboard
@@ -2737,6 +2882,9 @@ impl Session {
     pub(crate) fn append_log(&self, entry: &ActionEntry) -> Result<LogId, CoreError> {
         let mut store = lock(&self.inner.log);
         let id = store.append_entry(entry)?.0;
+        // The log grows in the data directory, and a log append is not a user file operation, so no
+        // op reports it (§9.5).
+        self.note_self_write(&self.inner.paths.action_log);
         self.push(EngineEvent::LogAppended { id });
         Ok(id)
     }
@@ -3373,6 +3521,10 @@ impl Session {
     ) -> Result<Receipt<ExtractReport>, CoreError> {
         let sess = self.clone();
         let dest = req.dest.clone();
+        // §9.4: the destination is the parent known up front; members that carry directory
+        // prefixes create more as they go, and those are in the ops this hook reports (§9.2
+        // deletes subject + subtree + ancestors for each).
+        self.claim_size_mutating(std::slice::from_ref(&req.dest));
         let hook: crate::archive::extract::DoneHook =
             Some(Arc::new(move |report: ExtractReport| {
                 sess.invalidate_from(
@@ -3386,7 +3538,7 @@ impl Session {
                     .map(|path| IndexOp::Created { path: path.clone() })
                     .collect();
                 if !ops.is_empty() {
-                    sess.intent().note_all(&ops);
+                    sess.note_index_all(&ops);
                 }
             }));
         let job = self.inner.archives.extract(req, origin, hook)?;
@@ -4892,6 +5044,586 @@ mod tests {
         assert!(check_config_file(&cfg).expect("no error").is_none());
         cleanup(&dir);
     }
+
+    // ---------------------------------------------------------------- §9 step 5: size invalidation
+    //
+    // The wiring phase: every mutation path runs through `note_index`/`note_index_all`, so the size
+    // cache must lose the rows the op lies about — mirror AND file — and the pre-mutation claim
+    // (§9.4) must expire a racing walk's proof. These tests walk with `dir_size_walk` (the
+    // phase-3 root-row walk, §8.7), mutate through the real Session verbs, and read the cache
+    // back through `SizeService` and, after a clean shutdown, through `SizeStore`/`SizeReader`.
+
+    // The persistent cache's own seam, for the durability assertions (§7's two files).
+    use crate::store::sizes::{SizeOpenOpts, SizeStore};
+
+    fn abs_of(p: &Path) -> AbsPath {
+        AbsPath::try_from(p).expect("an absolute temp path")
+    }
+
+    /// Run the size walk now and let it record its row (§8.7's root-only walk).
+    fn walk_size(session: &Session, p: &Path) {
+        session
+            .dir_size_walk(
+                &abs_of(p),
+                &DirSizeOpts::default(),
+                &CancelToken::new(),
+                &crate::services::dirs::SilentSink,
+            )
+            .expect("a walk over a real directory");
+    }
+
+    /// Poll until the job finishes (or the budget runs out): the job's `note_index_all` has run
+    /// before its `JobFinished` reaches the queue, so a returned `true` means the invalidation is
+    /// already in the mirror.
+    fn wait_job(session: &mut Session, job: JobId, budget: Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            let events = session.poll();
+            if events
+                .iter()
+                .any(|ev| matches!(ev, EngineEvent::JobFinished { id, .. } if *id == job))
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() <= deadline,
+                "job {job} did not finish within {budget:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A session over a fresh data directory **plus** a fixture tree outside it: §9.5 refuses to
+    /// cache rows under the data dir, so the walked tree never lives there.
+    ///
+    /// Returns `(session, data_dir, tree_root)`.
+    fn sized_session(tag: &str) -> (Session, PathBuf, PathBuf) {
+        let dir = temp_dir(tag);
+        fs::create_dir_all(dir.join("probe")).expect("probe dir");
+        let tree = temp_dir(&format!("{tag}-tree"));
+        let env: Arc<dyn Env> = crate::platform::default_env();
+        let (session, _notes) =
+            Session::open(paths(&dir), ZenConfig::default(), env, Limits::default()).expect("open");
+        // The persistent cache opens its file on the worker; wait for the answer so a walk's rows
+        // go to a store that exists, not to a mirror whose store is still being decided.
+        let started = std::time::Instant::now();
+        while !session.size_cache().is_ready()
+            && session.size_cache().failure_note().is_none()
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            session.size_cache().failure_note().is_none(),
+            "the size cache opened its file: {:?}",
+            session.size_cache().failure_note()
+        );
+        (session, dir, tree)
+    }
+
+    #[test]
+    fn a_paste_invalidates_the_cached_row_and_its_ancestor_chain_in_mirror_and_store() {
+        let (mut session, dir, tree) = sized_session("size-inval-paste");
+        let a = tree.join("a");
+        let dest = a.join("dest");
+        let src = a.join("src");
+        fs::create_dir_all(&dest).expect("dest");
+        fs::create_dir_all(&src).expect("src");
+        fs::write(src.join("n.txt"), b"12345").expect("a five-byte file");
+
+        walk_size(&session, &a);
+        walk_size(&session, &dest);
+        assert_eq!(session.size_cache().mirror_len(), 2, "two walked rows");
+        session.flush_sizes();
+        assert!(
+            session.size_cache().durable_commits() >= 1,
+            "the rows reached the file before the paste: the delete below has something to prove"
+        );
+
+        let origin = session.next_origin();
+        let req = PasteReq {
+            sources: vec![FsPath::from_abs(abs_of(&src.join("n.txt")))],
+            dest: abs_of(&dest),
+            mode: PasteMode::Copy,
+            policy: ConflictPolicy::DEFAULT,
+        };
+        let receipt = session.paste(&req, origin).expect("the paste is accepted");
+        let job = receipt.job().expect("a paste job");
+        wait_job(&mut session, job, Duration::from_secs(30));
+        assert!(dest.join("n.txt").is_file(), "the copy landed");
+
+        // The mirror is the layer the UI reads: both rows must be gone *synchronously*, before
+        // any flush (§9.3, §10.6).
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "the walked row and its walked ancestor both dropped"
+        );
+        session.flush_sizes();
+        assert!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&a)))
+                .is_none(),
+            "the ancestor row is gone through the service, after the durable delete"
+        );
+        assert!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&dest)))
+                .is_none(),
+            "the subject row is gone through the service"
+        );
+        assert!(
+            session.size_cache().durable_removed_keys() >= 2,
+            "both deletes reached the file, not just the mirror"
+        );
+
+        // Durability, proven the hard way: a clean shutdown and a fresh handle on the file.
+        session.close();
+        drop(session);
+        let store = SizeStore::open(
+            &paths(&dir).sizes_db().expect("a sizes file"),
+            &SizeOpenOpts::default(),
+        )
+        .expect("reopen the size file");
+        let rows = store
+            .reader()
+            .read_many(&[&SizeKey::host(&abs_of(&a)), &SizeKey::host(&abs_of(&dest))])
+            .expect("read");
+        assert_eq!(rows[0], None, "the ancestor row is gone from the file");
+        assert_eq!(rows[1], None, "the subject row is gone from the file");
+        drop(store);
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_ten_thousand_file_paste_removes_depth_keys_not_ten_thousand() {
+        // §9.3: 10 000 ops sharing `depth` ancestors must collapse to ~depth *removed rows*.
+        // The counter is the store's: keys with no row do not count, which is exactly the claim.
+        let (mut session, dir, tree) = sized_session("size-inval-10k");
+        let a = tree.join("a");
+        let dest = a.join("dest");
+        let src = tree.join("src");
+        fs::create_dir_all(&dest).expect("dest");
+        fs::create_dir_all(&src).expect("src");
+        let mut sources = Vec::new();
+        for ix in 0..10_000 {
+            let name = format!("n{ix:05}.txt");
+            fs::write(src.join(&name), b"x").expect("a one-byte file");
+            sources.push(FsPath::from_abs(abs_of(&src.join(&name))));
+        }
+        walk_size(&session, &a);
+        walk_size(&session, &dest);
+        session.flush_sizes();
+
+        let origin = session.next_origin();
+        let req = PasteReq {
+            sources,
+            dest: abs_of(&dest),
+            mode: PasteMode::Copy,
+            policy: ConflictPolicy::DEFAULT,
+        };
+        let receipt = session.paste(&req, origin).expect("the paste is accepted");
+        let job = receipt.job().expect("a paste job");
+        wait_job(&mut session, job, Duration::from_secs(120));
+        assert!(dest.join("n09999.txt").is_file(), "the last copy landed");
+        assert_eq!(session.size_cache().mirror_len(), 0, "the mirror is empty");
+        session.flush_sizes();
+        let removed = session.size_cache().durable_removed_keys();
+        assert!(
+            removed <= 4,
+            "10 000 ops into one directory removed {removed} rows — the walked two, plus at most \
+             the un-walked ancestors the store never held"
+        );
+        assert!(removed < 100, "~depth, not 10 000: {removed}");
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn moving_a_walked_directory_away_removes_its_rows_not_leaves_them_under_the_old_name() {
+        let (mut session, dir, tree) = sized_session("size-inval-move");
+        let src = tree.join("src");
+        let sub = src.join("sub");
+        let dst = tree.join("dst");
+        fs::create_dir_all(&sub).expect("sub");
+        fs::create_dir_all(&dst).expect("dst");
+        fs::write(sub.join("f.txt"), b"1234").expect("a file");
+        walk_size(&session, &sub);
+        assert_eq!(session.size_cache().mirror_len(), 1);
+
+        let origin = session.next_origin();
+        let req = PasteReq {
+            sources: vec![FsPath::from_abs(abs_of(&sub))],
+            dest: abs_of(&dst),
+            mode: PasteMode::Cut,
+            policy: ConflictPolicy::DEFAULT,
+        };
+        let receipt = session.paste(&req, origin).expect("the cut is accepted");
+        let job = receipt.job().expect("a paste job");
+        wait_job(&mut session, job, Duration::from_secs(30));
+        assert!(dst.join("sub").join("f.txt").is_file(), "the move landed");
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "the moved-away subtree's row is gone, not left under the old name (§9.2)"
+        );
+        session.flush_sizes();
+        assert_eq!(
+            session.size_cache().lookup(&SizeKey::host(&abs_of(&sub))),
+            None,
+            "the old-name row is gone from the service after the durable delete"
+        );
+        assert_eq!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&dst.join("sub")))),
+            None,
+            "and the new name has no row either: a moved row is not re-published where it landed"
+        );
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_merge_into_a_walked_directory_removes_the_merged_into_subtree_rows() {
+        // Review A11: a directory onto a directory is `merge_dir_into`, and the paste reports ONE
+        // op per top-level pair — the merged-into directory's own walked row must still go, which
+        // is why §9.2 deletes subject + subtree + ancestors on *both* sides, unconditionally.
+        let (mut session, dir, tree) = sized_session("size-inval-merge");
+        let src = tree.join("src");
+        let dst = tree.join("dst");
+        let src_common = src.join("common");
+        let dst_common = dst.join("common");
+        fs::create_dir_all(&src_common).expect("src common");
+        fs::create_dir_all(&dst_common).expect("dst common");
+        fs::write(src_common.join("x.txt"), b"xx").expect("a file");
+        fs::write(dst_common.join("keep.txt"), b"yyy").expect("a kept file");
+        walk_size(&session, &dst_common);
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            1,
+            "the merged-into dir is walked"
+        );
+
+        let origin = session.next_origin();
+        let req = PasteReq {
+            sources: vec![FsPath::from_abs(abs_of(&src_common))],
+            dest: abs_of(&dst),
+            mode: PasteMode::Cut,
+            policy: ConflictPolicy::Overwrite,
+        };
+        let receipt = session
+            .paste(&req, origin)
+            .expect("the merge-cut is accepted");
+        let job = receipt.job().expect("a paste job");
+        wait_job(&mut session, job, Duration::from_secs(30));
+        assert!(
+            dst_common.join("x.txt").is_file() && dst_common.join("keep.txt").is_file(),
+            "the merge landed both children"
+        );
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "the merged-into directory's row is gone even though the paste reported one op"
+        );
+        session.flush_sizes();
+        assert_eq!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&dst_common))),
+            None,
+            "and it is gone from the store too"
+        );
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_recursive_chmod_invalidates_nothing() {
+        // §9.2: `AttributesChanged` is excluded — mode bits are not in Σ `st_size` — so a
+        // recursive chmod over a walked tree must not move the removed-key counter or the mirror.
+        let (session, dir, tree) = sized_session("size-inval-chmod");
+        let a = tree.join("a");
+        fs::create_dir_all(&a).expect("a");
+        fs::write(a.join("b.txt"), b"12345").expect("a file");
+        walk_size(&session, &a);
+        session.flush_sizes();
+        assert_eq!(session.size_cache().mirror_len(), 1);
+
+        // `700`, not `600`: the recursion is top-down, and a directory that loses its `x` bit
+        // makes its children unreachable for the rest of the walk (`api/ops.go` had the same
+        // order; the mode is irrelevant to the assertion, the traversal is not).
+        let mut req = ChmodReq::parse(vec![abs_of(&a)], "700").expect("a mode");
+        req.recursive = crate::platform::Recursive::Yes;
+        let report = session
+            .chmod(&req, session.next_origin())
+            .expect("the chmod applies");
+        assert!(
+            !report.applied.is_empty(),
+            "the chmod really ran over the tree"
+        );
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            1,
+            "the walked row survived a recursive chmod"
+        );
+        session.flush_sizes();
+        assert_eq!(
+            session.size_cache().durable_removed_keys(),
+            0,
+            "and nothing was invalidated (§9.2's exclusion)"
+        );
+        assert_eq!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&a)))
+                .map(|r| r.bytes),
+            Some(5),
+            "the row still answers with its number"
+        );
+        // Restore the bits before the temp tree goes away, so `remove_tree` can walk it.
+        let mut back = ChmodReq::parse(vec![abs_of(&a)], "755").expect("a mode");
+        back.recursive = crate::platform::Recursive::Yes;
+        session
+            .chmod(&back, session.next_origin())
+            .expect("the mode is restored");
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn the_watcher_reports_created_and_pruned_through_the_funnel() {
+        // §9.1/§9.4 (F2): the watcher is the feeder with no `claim_mutating` in front of it, so
+        // the invalidation itself must be the claim. This drives `pump_watcher`'s translation
+        // through the session's own watch slot — no real inotify handle, so no `watch` feature
+        // is needed (the translation compiles and runs with the feature off).
+        let (session, dir, tree) = sized_session("size-inval-watch");
+        let a = tree.join("a");
+        fs::create_dir_all(&a).expect("a");
+        fs::write(a.join("gone.txt"), b"12345").expect("a file");
+        walk_size(&session, &a);
+        assert_eq!(session.size_cache().mirror_len(), 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&session.inner.watch) = WatchState {
+            watcher: None,
+            rx: Some(rx),
+        };
+        tx.send(crate::index::watcher::DirChanged::Created {
+            path: abs_of(&a.join("new.txt")),
+        })
+        .expect("the channel is open");
+        tx.send(crate::index::watcher::DirChanged::Removed {
+            path: abs_of(&a.join("gone.txt")),
+        })
+        .expect("the channel is open");
+        session.pump_watcher();
+        *lock(&session.inner.watch) = WatchState::default();
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "a `Created` (and a `Pruned`) under a walked directory drops its row"
+        );
+        session.flush_sizes();
+        assert_eq!(
+            session.size_cache().lookup(&SizeKey::host(&abs_of(&a))),
+            None,
+            "and the store stopgap does not hand the deleted row back (§9.4's F2)"
+        );
+        drop(tx);
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    // §9.5, the half a denial cannot cover: the app's own writes are not user file operations, so
+    // they report no `IndexOp` (routing them through `note_index` would index `config.json`). They
+    // say so through `Session::note_self_write` instead — and the row that has to go is the
+    // *cacheable* directory above the data directory, because the data directory itself is denied
+    // and never has a row.
+    #[test]
+    fn a_config_save_drops_the_cached_total_above_the_data_directory() {
+        let outer = temp_dir("size-selfwrite");
+        let data = outer.join("data");
+        fs::create_dir_all(data.join("probe")).expect("probe dir");
+        fs::write(outer.join("note.txt"), b"12345").expect("a file beside the data dir");
+        let env: Arc<dyn Env> = crate::platform::default_env();
+        let (session, _notes) =
+            Session::open(paths(&data), ZenConfig::default(), env, Limits::default())
+                .expect("open");
+        let started = std::time::Instant::now();
+        while !session.size_cache().is_ready()
+            && session.size_cache().failure_note().is_none()
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let above = abs_of(&outer);
+        walk_size(&session, &outer);
+        assert!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&above))
+                .is_some(),
+            "the directory holding the data dir is cacheable, and the walk recorded it"
+        );
+
+        session
+            .set_zoom_percent(110)
+            .expect("the zoom is persisted");
+
+        assert!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&above))
+                .is_none(),
+            "the config write changed a size inside the data dir, so the ancestor total is gone"
+        );
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "nothing else survived"
+        );
+        session.close();
+        cleanup(&outer);
+    }
+
+    // §9.5's denial, pinned on the shape the binary does not produce: `apps/zenman/src/main.rs`
+    // passes `probe_scratch == data dir`, a `--config` override, a portable layout or a test does not.
+    #[test]
+    fn the_directory_holding_the_size_cache_is_never_cached() {
+        let (session, data, _tree) = sized_session("size-denied-datadir");
+        walk_size(&session, &data);
+        assert!(
+            session
+                .size_cache()
+                .lookup(&SizeKey::host(&abs_of(&data)))
+                .is_none(),
+            "the data dir holds `sizes.redb`, `config.json` and `action.log`, which report no ops"
+        );
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "and nothing under it either"
+        );
+    }
+
+    #[test]
+    fn a_swapped_intent_still_feeds_the_size_cache() {
+        // §9.1's decision, pinned: `set_intent` replaces the *index* sink only. The size sink is
+        // reached from the `Session` funnel, never through the intent, so a test (or a future
+        // step) that swaps the sink must not be able to starve the cache — that is the trap that
+        // made rev 1's `tee()` wrong in the other direction.
+        let (session, dir, tree) = sized_session("size-inval-swap");
+        let a = tree.join("a");
+        fs::create_dir_all(&a).expect("a");
+        walk_size(&session, &a);
+        assert_eq!(session.size_cache().mirror_len(), 1);
+
+        let recorder = Arc::new(crate::index::intent::RecordingIntent::new());
+        session.set_intent(Arc::clone(&recorder) as SharedIntent);
+        let origin = session.next_origin();
+        session
+            .mkdir(&MkdirReq::new(abs_of(&a), "new"), origin)
+            .expect("the mkdir applies");
+        assert!(
+            recorder.recorded().iter().any(|op| matches!(
+                op,
+                IndexOp::Created { path } if path == &abs_of(&a.join("new"))
+            )),
+            "the swapped sink still records the op: the index half of the funnel is intact"
+        );
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "and the size cache was invalidated *through the swap*"
+        );
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn the_queue_drain_still_applies_ops_reported_through_the_funnel() {
+        // The `Arc::ptr_eq` constraint in the other direction: the live intent must STAY the
+        // queue, or `drain_index_queue` silently stops. A `create_file` on a production session
+        // (db present, nothing swapped) must land a row in the index through the drain.
+        let (mut session, dir, tree) = sized_session("size-inval-drain");
+        let a = tree.join("a");
+        fs::create_dir_all(&a).expect("a");
+        let origin = session.next_origin();
+        session
+            .create_file(&CreateFileReq::new(abs_of(&a), "n.txt"), origin)
+            .expect("the create applies");
+        let events = session.poll_at(std::time::Instant::now() + Session::INDEX_DRAIN_CADENCE * 2);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, EngineEvent::IndexChanged { total: 1, .. })),
+            "the drain applied the queued `Created` (the ptr_eq gate passed): {events:?}"
+        );
+        assert_eq!(session.index_status().total_files, 1);
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_walk_racing_a_claimed_mutation_lands_no_row() {
+        // §9.4 × §8.4 at the Session level: the claim runs before the write, so a walk whose
+        // proof predates the mutation is filtered by `record_walk` instead of caching a lie. The
+        // claim + op pair here is exactly what `Session::paste` issues around its copy — a proof
+        // captured before the claim, a stale batch recorded after it.
+        let (session, dir, tree) = sized_session("size-inval-race");
+        let a = tree.join("a");
+        fs::create_dir_all(&a).expect("a");
+        fs::write(a.join("b.txt"), b"12345").expect("a five-byte file");
+        walk_size(&session, &a);
+        let key = SizeKey::host(&abs_of(&a));
+        let proof = session.size_cache().proof(&key);
+
+        // The pre-mutation claim (what the paste does before it writes), then a walk that started
+        // before the claim tries to publish a *different* number with the stale proof.
+        session.size_cache().claim_mutating(&[&key]);
+        session.size_cache().record_walk(
+            &proof,
+            vec![(
+                key.clone(),
+                SizeRecord {
+                    bytes: 999,
+                    files: 1,
+                    dirs: 0,
+                    walked_at: crate::services::sizes::now_epoch_secs(),
+                    flags: 0,
+                },
+            )],
+        );
+        assert_eq!(
+            session.size_cache().lookup(&key).map(|r| r.bytes),
+            Some(5),
+            "the stale walk's row was dropped: the cache still believes the honest walk"
+        );
+
+        // And the invalidation half: the op the same paste reports after the write.
+        session.note_index_all(&[IndexOp::Created {
+            path: abs_of(&a.join("x.txt")),
+        }]);
+        assert_eq!(
+            session.size_cache().mirror_len(),
+            0,
+            "the op the paste reports drops the row the claim only marked"
+        );
+        session.close();
+        cleanup(&tree);
+        cleanup(&dir);
+    }
 }
 
 // --------------------------------------------------------- step 14a: workspaces, actions, batch rename, log
@@ -4953,6 +5685,10 @@ impl Session {
         let next = self
             .workspace_service()
             .save(&self.config(), name, session)?;
+        // A workspace file lands beside `config.json`, so naming the config path drops exactly the
+        // ancestor chain the new file changed (§9.5's unreported-write family; the data dir itself is
+        // denied and never has a row to correct).
+        self.note_self_write(&self.inner.paths.config);
         *lock(&self.inner.config) = next;
         Ok(())
     }
@@ -5061,7 +5797,7 @@ impl Session {
     ) -> Result<Vec<crate::store::config::CustomAction>, CoreError> {
         let mut candidate = self.config();
         candidate.custom_actions = next;
-        candidate.save(&self.inner.paths.config)?;
+        self.save_config(&candidate)?;
         let out = candidate.custom_actions.clone();
         *lock(&self.inner.config) = candidate;
         Ok(out)
