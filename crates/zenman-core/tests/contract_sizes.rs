@@ -346,9 +346,10 @@ fn size_subtree_known_is_false_for_a_tree_with_a_hole() {
 /// [`SizeService`] the facades read. Two claims, both measured:
 ///
 /// * a **pruning walk** reads its own root and nothing inside it (§8.2 — the rows are the answer);
-/// * the **scan** itself reads nothing at all, walked rows or no walked rows.
+/// * the **scan** is answered from the rows, with no walk behind it (§12's first table row: one
+///   `range` scan of a pre-order key space, and the tree it paints is complete because of D6).
 #[test]
-fn a_walked_subtree_is_credited_and_scanned_without_one_filesystem_read() {
+fn a_walked_subtree_is_credited_and_scanned_from_the_rows() {
     let base = scratch::create("contract-sizes-nodisk");
     let root = tree(&base);
     let docs = node(&root, "root/docs");
@@ -387,18 +388,21 @@ fn a_walked_subtree_is_credited_and_scanned_without_one_filesystem_read() {
         "exactly one `read_dir` for a second walk of a measured subtree: `docs/z` was credited (§8.2)"
     );
 
-    // And the scan the Size Tree answers from: no filesystem call, before or after.
-    let before_scan = (counting.reads(), counting.stats());
+    // And the scan the Size Tree answers from. What is asserted is that the picture came from the
+    // rows: `SizeService` owns no `FsSource` at all, so no `counting.reads()` could move here — the
+    // earlier version of this block compared the counter with itself and could not fail (review
+    // finding 7b). "no disk reads" is a *structural* claim about this type, and the halves above are
+    // the measurable ones: a walk that stopped crediting rows costs a `read_dir` and dies there.
     let scanned = sizes.subtree(&SizeKey::host(&docs), 100);
     assert_eq!(
         scanned.len(),
         2,
-        "`docs` and `docs/z`, straight out of the cache"
+        "`docs` and `docs/z`, straight out of the cache — the scan's whole picture, no walk behind it"
     );
     assert_eq!(
-        (counting.reads(), counting.stats()),
-        before_scan,
-        "the scan read no directory and no metadata: §12's \"no disk reads\""
+        scanned[0].0,
+        SizeKey::host(&docs),
+        "pre-order: the subject first, its child next (§12)"
     );
 
     scratch::remove_tree(&base).expect("clean up");
@@ -510,6 +514,82 @@ fn size_largest_breaks_a_bytes_tie_in_pre_order() {
 }
 
 // --------------------------------------------------------------------------- §13: `size_prune_before`
+
+/// §13's `largest` over a **durable** cache, where the mirror is a window on the file and so every
+/// mirrored key also exists in the file. The memory-only contract tests above cannot see that
+/// shape at all — `reader()` is `None`, so exactly one layer answers — which is how a merge with no
+/// key identity between the layers reached a commit: `size_largest(4)` over four directories
+/// answered with two, twice each (review finding 2).
+#[test]
+fn size_largest_merges_the_two_layers_by_key_and_names_each_directory_once() {
+    let base = scratch::create("contract-sizes-merge");
+    let root = tree(&base);
+    let docs = node(&root, "root/docs");
+    let session = open_durable_session(&base);
+    cold_walk(&session, &root);
+    session.flush_sizes();
+
+    // …and now re-measure `docs` into the **mirror only**: §9.3 makes an insert durable lazily, and
+    // nothing here flushes, so the file keeps answering 110 B for a directory whose fresher total
+    // is 900 B. Both layers are in front of the merge, which is the shape the fix is for.
+    let proof = session.size_cache().proof(&SizeKey::host(&root));
+    session
+        .size_cache()
+        .record_walk(&proof, vec![aged_at(&docs, 900, 2, 100)]);
+
+    let name = |key: &SizeKey| {
+        key.host_abs()
+            .map(|abs| abs.to_string_lossy().to_string())
+            .unwrap_or_else(|| key.to_string())
+    };
+    let all = session.size_largest(99);
+    let mut once: Vec<String> = all.iter().map(|(key, _)| name(key)).collect();
+    let distinct = {
+        let mut sorted = once.clone();
+        sorted.sort();
+        sorted.dedup();
+        sorted.len()
+    };
+    assert_eq!(
+        distinct,
+        all.len(),
+        "one row per directory, not one per layer: {once:?}"
+    );
+    assert_eq!(
+        all.len(),
+        4,
+        "the four directories of the tree — the file's rows and the mirror's are the same four"
+    );
+    assert_eq!(
+        all.iter()
+            .map(|(_, record)| record.bytes)
+            .collect::<Vec<u64>>(),
+        [1_111, 1_000, 900, 100],
+        "descending by bytes, with the **mirror's** 900 for `docs` where the file still says 110"
+    );
+    once.sort();
+    assert!(
+        once.iter().any(|p| p.ends_with("/docs")),
+        "`docs` is in the answer once: {once:?}"
+    );
+    // The cap is the second half of the defect: with the duplicate in the way, `n` was spent on
+    // the same directory twice and the answer named fewer places than it had rows.
+    let top_two = session.size_largest(2);
+    assert_eq!(
+        top_two
+            .iter()
+            .map(|(_, record)| record.bytes)
+            .collect::<Vec<u64>>(),
+        [1_111, 1_000],
+        "two rows, two different directories: the root and `docs-backup`"
+    );
+    assert_ne!(
+        top_two[0].0, top_two[1].0,
+        "and a cap of two never spends a slot on a mirror of the row it already has"
+    );
+
+    scratch::remove_tree(&base).expect("clean up");
+}
 
 /// §13's other user-triggered scan: delete **exactly** the rows older than an epoch, and keep them
 /// deleted across a process boundary — which is the whole point of routing the delete through the

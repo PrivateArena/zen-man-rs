@@ -382,13 +382,17 @@ pub struct Tab {
     /// A map and not a `Vec` aligned to the page, because alignment *is* the failure mode: a page
     /// is built in four places and `append_page` extends `entries` in place, so a parallel vector
     /// silently keeps the previous page's answers next to the new rows — a wrong number, not a
-    /// crash. Keyed by path, a row that moved still gets its own size, and a stale key is simply
-    /// never looked up again after a page swap (which clears the map).
+    /// crash. Keyed by path, a row that moved still gets its own size.
     ///
     /// **Absent means unknown**, never zero: the shell inserts a row only when the engine had one,
     /// so a key that is not here renders `--` (`entry_row::UNKNOWN_SIZE`). That is why a re-list
     /// clears what it re-resolves rather than keeping the old numbers — an entry left over from
     /// before a `DirChanged` is a number for bytes that are gone.
+    ///
+    /// It is a *cache of the engine's answer* and nothing more, which is why the refresh pass
+    /// ([`ZenApp::resolve_tab_sizes`](crate::app::ZenApp::resolve_tab_sizes)) re-reads every row it
+    /// holds rather than only the ones it lacks: §2's "presence means believed" has to hold in this
+    /// layer too, or the UI paints a total the engine threw away (§10.4, review finding 1).
     pub sizes: BTreeMap<AbsPath, FileSizes>,
     /// `true` when the tab's rows must be re-read from the size cache before they are painted
     /// (§10.4): set when a page lands and when a walk finishes, cleared by the resolve pass in
@@ -676,6 +680,30 @@ impl Tab {
     /// without a re-list.
     #[must_use]
     pub fn unresolved_dir_rows(&self) -> Vec<AbsPath> {
+        self.dir_rows()
+            .into_iter()
+            .filter(|path| !self.sizes.contains_key(path))
+            .collect()
+    }
+
+    /// Every loaded **directory** row, whether the tab has a number for it or not — the batch a
+    /// *refresh* asks with, and the difference between a pass that can correct a number and one
+    /// that can only add them.
+    ///
+    /// [`Tab::unresolved_dir_rows`] is the right question for a page that just landed and the wrong
+    /// one for a tab that already believes something: the row the engine deleted is exactly the row
+    /// the map already holds, so a batch that skips the known rows cannot report the deletion, and
+    /// §10.4's "a landing walk refreshes what is on screen" refreshes nothing that was on screen
+    /// (review finding 1). The same two guards apply: no files, no archive tabs.
+    #[must_use]
+    pub fn loaded_dir_rows(&self) -> Vec<AbsPath> {
+        self.dir_rows()
+    }
+
+    /// The listing's directory rows as absolute paths — the question both batches above ask, and
+    /// the reason they cannot drift apart on the two guards (§1.7, §1.8).
+    #[must_use]
+    fn dir_rows(&self) -> Vec<AbsPath> {
         if matches!(self.path.store, zenman_core::path::VfsKind::Archive { .. }) {
             return Vec::new();
         }
@@ -684,7 +712,6 @@ impl Tab {
             .iter()
             .filter(|entry| entry.is_dir)
             .filter_map(|entry| self.row_abs(entry))
-            .filter(|path| !self.sizes.contains_key(path))
             .collect()
     }
 
@@ -2135,6 +2162,13 @@ impl AppModel {
 
     /// Mark every tab that could be **showing a row for** the directory `walked` as needing a size
     /// re-read (§10.4: "a landing walk refreshes what is on screen").
+    ///
+    /// Two callers, because two events change a row's number: `DirSizeReady` (a walk landed) and
+    /// `DirChanged` (a mutation invalidated the row's key and its ancestor chain, §9.2). The second
+    /// is the one that used to be missing, and it is the whole of review finding 1: the tab that
+    /// *lists* the changed directory is re-listed by [`AppModel::mark_stale`], and never re-reads a
+    /// size it already has, while the tab that *shows it as a row* — its parent — was marked by
+    /// nobody.
     ///
     /// `DirSizeReady` is a broadcast with no `Origin` and no tab address (`events.rs`), so the
     /// "owning" tab has to be derived: it is a tab whose listing *contains* the walked directory,

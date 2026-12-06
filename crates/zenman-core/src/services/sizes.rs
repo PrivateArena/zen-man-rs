@@ -49,8 +49,7 @@ use crate::index::intent::IndexOp;
 use crate::limits::Limits;
 use crate::path::AbsPath;
 use crate::store::sizes::{
-    F_SUBTREE_KNOWN, LargestHeap, SizeBatch, SizeKey, SizeOpenOpts, SizeReader, SizeRecord,
-    SizeStore,
+    F_SUBTREE_KNOWN, SizeBatch, SizeKey, SizeOpenOpts, SizeReader, SizeRecord, SizeStore,
 };
 
 /// The file the persistent mode owns, beside `zen-man.db` (design §14: derived from the data
@@ -800,42 +799,68 @@ impl SizeService {
     /// The `n` biggest rows the cache holds, descending by bytes, ties in pre-order (§13's "biggest
     /// 200 cached folders" question, §12's last table row).
     ///
-    /// Both layers answer: the file's rows and the mirror's, in one capped heap, so a walk that
-    /// landed a moment ago is in the answer before its batch is durable. The heap compares
-    /// `bytes`-then-key, and the key is the identity in pre-order (§4 rule 1), so the two sources
-    /// merge without a tie that depends on which one was read first. Allocation is per **survivor**,
-    /// never per scanned row — the discipline [`LargestHeap`] exists to keep (§13's 500 k-row scan).
+    /// Both layers answer, and the **mirror wins a key it shares with the file**: the mirror is a
+    /// window on the file, so in the healthy case every mirrored key is *also* a file row, and a
+    /// merge with no identity in between them returned the same directory twice and spent the cap
+    /// on the duplicate (review finding 2: `size_largest(4)` over four directories answered with
+    /// two). One key, one row, the mirror's value — which is the rule `subtree` already applies
+    /// and §10.6 states for every read. A row the file does not have yet (a walk that has not been
+    /// committed, §9.3) is in the answer all the same.
+    ///
+    /// The heap compares `bytes`-then-key, and the key *is* the identity in pre-order (§4 rule 1),
+    /// so a tie cannot be decided by which layer the row was read from. Allocation is per
+    /// **survivor**, never per scanned row — the discipline
+    /// [`LargestHeap`](crate::store::sizes::LargestHeap) exists to keep (§13's 500 k-row scan) — and
+    /// the file's list is cut at `n + m` because at most `m` of the merged top-`n` can arrive from
+    /// the mirror, so nothing below that line can reach the answer.
     ///
     /// **Call from a job, never from a frame:** this is a full range scan of the file (§13 —
     /// "hundreds of ms cold", which is right for a user-triggered verb and wrong for anything
     /// automatic). It is a *read*, so §7 allows the caller's own thread: read transactions are MVCC
-    /// snapshots that never block the writer, and none of them escapes this call.
+    /// snapshots that never block the writer, and none of them escapes this call. The mirror lock is
+    /// taken *after* the scan, never across it, so a walk on the worker cannot be made to wait for
+    /// an analytics query.
     #[must_use]
     pub fn largest(&self, n: usize) -> Vec<(SizeKey, SizeRecord)> {
         if n == 0 {
             return Vec::new();
         }
-        let mut heap = LargestHeap::new(n);
+        let fresh = self.mirror_len();
+        let seed = n.saturating_add(fresh);
+        // The file's rows first, and outside the lock: the scan is the slow half (§7), and the
+        // worker needs the same lock to publish a walk.
+        let mut file: Vec<(SizeKey, SizeRecord)> = Vec::new();
         if let Some(reader) = self.reader() {
             // A failed scan is "fewer rows than there are", never "a wrong number": the same
-            // degradation every other read in this file answers with. The file's own top-`n` is a
-            // sound seed for the merge: a row outside it already has `n` file rows ahead of it, so
-            // it cannot enter the top-`n` of the two sources together either.
-            if let Ok(rows) = reader.largest(n) {
-                for (raw, record) in rows {
-                    heap.push(&raw, record);
-                }
+            // degradation every other read in this file answers with.
+            if let Ok(rows) = reader.largest(seed) {
+                file = rows
+                    .into_iter()
+                    .map(|(raw, record)| (SizeKey::from_raw(raw), record))
+                    .collect();
             }
         }
-        let mem = lock(&self.mem);
-        for (key, entry) in &mem.mirror {
-            heap.push(key.bytes(), entry.record);
-        }
-        drop(mem);
-        heap.finish()
-            .into_iter()
-            .map(|(raw, record)| (SizeKey::from_raw(raw), record))
-            .collect()
+        let mut merged: Vec<(SizeKey, SizeRecord)> = {
+            let mem = lock(&self.mem);
+            // Keyed by the encoded bytes, which is the one name both layers use for a directory.
+            let mut rows: BTreeMap<&SizeKey, SizeRecord> =
+                file.iter().map(|(key, r)| (key, *r)).collect();
+            for (key, entry) in &mem.mirror {
+                rows.insert(key, entry.record);
+            }
+            rows.into_iter()
+                .map(|(key, record)| (key.clone(), record))
+                .collect()
+        };
+        // The order `LargestHeap::finish` gives its survivors, rebuilt over the merged set because
+        // the merge is where the bytes of a shared key change.
+        merged.sort_unstable_by(|a, b| {
+            b.1.bytes
+                .cmp(&a.1.bytes)
+                .then_with(|| a.0.bytes().cmp(b.0.bytes()))
+        });
+        merged.truncate(n);
+        merged
     }
 
     /// Delete every row older than `epoch` (§13), and answer with the number the cache lost.

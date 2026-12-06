@@ -24,13 +24,16 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
+use zenman_core::events::ChangeCause;
+use zenman_core::index::intent::IndexOp;
 use zenman_core::jobs::JobKind;
-use zenman_core::path::FsPath;
+use zenman_core::path::{AbsPath, FsPath};
+use zenman_core::services::dirs::{DirSizeOpts, SilentSink};
 use zenman_core::store::config::{LayoutMode, PaneSlot};
 use zenman_ui::app::ZenApp;
 use zenman_ui::menus::MenuTarget;
 use zenman_ui::panels::file_pane::PaneCommand;
-use zenman_ui::state::{Tab, panes_for};
+use zenman_ui::state::{FlatMode, Tab, panes_for};
 
 /// Frames to let the shell settle after an action that starts no job.
 const SETTLE: usize = 6;
@@ -269,8 +272,13 @@ fn a_quick_right_click_opens_the_menu_and_walks_nothing() {
 }
 
 /// A hold that fired is not also a right-click: the release must not open the menu it suppressed.
+/// egui suppresses a click at 1.75 s on its own (the reviewer's finding 7a: this assertion held even
+/// with `Hold::consumed` deleted), so what is under test here is the *debt* — the fire drops the
+/// press record, and a row the walk already answered is not owed a menu on top of it. Delete that
+/// line and this test dies; the flag's own story is pinned where the flag lives, in
+/// `file_pane::tests::a_fired_hold_swallows_one_click_and_nothing_after_it`.
 #[test]
-fn a_hold_that_fires_does_not_open_the_menu() {
+fn a_fired_hold_opens_no_menu_on_its_release() {
     let mut harness = pane_harness("size-fired");
     let at = hold_row(&mut harness, "docs", FRAMES_TO_FIRE);
     assert_eq!(walks(&harness), 1, "the hold became a walk");
@@ -280,6 +288,70 @@ fn a_hold_that_fires_does_not_open_the_menu() {
         harness.state().menu.is_none(),
         "a fired hold swallowed its own release click, and opened {:?}",
         harness.state().menu.as_ref().map(|m| m.target)
+    );
+}
+
+/// The **file row's** half of the dead zone, which the commit that closed the directory row's left
+/// open: the debt was keyed to the *hold*, and a file row can never arm one, so a right press held
+/// past egui's 0.8 s opened nothing at all — “I right-clicked and nothing happened”, on the other
+/// half of the rows (review finding 4). The timer stays a directory's; the menu does not.
+#[test]
+fn a_press_on_a_file_row_in_the_dead_zone_opens_its_menu() {
+    let mut harness = pane_harness("size-file-deadzone");
+    // The press frame plus three steps of `with_step_dt`'s 1/4 s is 1.0 s: past the window egui
+    // still calls a press a click, short of the 1.5 s a walk needs — and a file row has no 1.5 s.
+    let at = hold_row(&mut harness, "a.txt", 3);
+    assert!(!hold_armed(&harness), "a file row arms no timer (§1.7)");
+    assert!(
+        !ring_painted(&harness),
+        "so there is no ring while it waits"
+    );
+    release(&mut harness, at);
+    settle(&mut harness);
+    assert_eq!(walks(&harness), 0, "and it walked nothing at all");
+    let target = harness.state().menu.as_ref().map(|open| open.target);
+    assert!(
+        matches!(target, Some(MenuTarget::Row { on_dir: false, .. })),
+        "the release was owed the file row's own menu: {target:?}"
+    );
+    let labels: Vec<String> = harness
+        .state()
+        .menu_specs()
+        .iter()
+        .flatten()
+        .map(|spec| spec.label.clone())
+        .collect();
+    assert!(
+        !labels.contains(&"Folder size".to_string()),
+        "and it is a file's menu, not a directory's: {labels:?}"
+    );
+}
+
+/// The band below the rows, the third case of the same finding. The band *can* see the press —
+/// `show` allocates it every frame — but not on the release frame, where egui has already dropped
+/// the flag for a `Sense::click()` rect; the debt is therefore recorded while the flag is still up.
+#[test]
+fn a_press_on_the_background_band_in_the_dead_zone_opens_its_menu() {
+    let session = common::session("size-band");
+    let dir = common::nested_tree("size-band");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&dir));
+    let mut harness = build(app);
+    // Empty space below the three rows of `nested_tree`, inside the listing.
+    let last = harness.get_by_label("top.txt").rect();
+    let at = Pos2::new(last.center().x, last.max.y + 40.0);
+    press(&mut harness, at);
+    for _ in 0..3 {
+        harness.step();
+    }
+    assert_eq!(walks(&harness), 0, "a press on nothing measures nothing");
+    release(&mut harness, at);
+    settle(&mut harness);
+    let target = harness.state().menu.as_ref().map(|open| open.target);
+    assert!(
+        matches!(target, Some(MenuTarget::Background)),
+        "the band's own menu opened over the release egui refused to call a click: {target:?}"
     );
 }
 
@@ -359,10 +431,18 @@ fn a_file_row_never_arms() {
     release(&mut harness, at);
     settle(&mut harness);
     assert_eq!(waiting(&harness), 0, "and no walk");
-    // …and the file row is not broken by the gate: a *quick* right-click on it still menus. (A
-    // held one does not, and that is egui's own rule, not ours: a press longer than
-    // `InputOptions::max_click_duration` (0.8 s) is not a click at all — which is also why the
-    // `consumed` flag below is a belt, not the braces.)
+    assert!(
+        harness.state().menu.is_some(),
+        "…and the release of a long press on a file row is owed its menu like any other row's \n         (see [`a_press_on_a_file_row_in_the_dead_zone_opens_its_menu`])"
+    );
+    // A *quick* right-click on the same row menus the same way, through egui's own click: the debt
+    // is a fallback, never a replacement.
+    harness.key_press(egui::Key::Escape);
+    settle(&mut harness);
+    assert!(
+        harness.state().menu.is_none(),
+        "the fixture: Escape closed it"
+    );
     press(&mut harness, at);
     release(&mut harness, at);
     settle(&mut harness);
@@ -547,6 +627,207 @@ fn an_archive_row_gets_nothing() {
     );
     assert_eq!(walks(&harness), before, "no walk from an archive listing");
     assert_eq!(waiting(&harness), 0, "and nothing filed as a wait");
+}
+
+// --------------------------------------------------------------------- the refresh pass (§10.4)
+//
+// The gesture is the shell's loudest writer, but `Tab.sizes` is a cache of the engine's answer, and
+// §2's rule — a number is painted only while the engine believes it — has to hold in that layer too.
+// These three are the shapes review finding 1 named: the row whose directory was mutated from
+// somewhere else, the row whose total the user just declared untrustworthy, and the flat listing
+// where one mutation invalidates a whole chain of rows at once.
+
+/// The absolute path of a fixture file, or a panic that says which one failed.
+fn abs(path: &Path) -> AbsPath {
+    AbsPath::try_from(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Walk one directory of the fixture and hand the answer to the tab that shows it as a row — the
+/// landing `DirSizeReady` + `refresh_stale_sizes` do together, run here by hand so the test starts
+/// from a tab that *believes a number*.
+fn measure_and_land(harness: &mut Harness<'static, ZenApp>, path: &AbsPath) {
+    harness
+        .state()
+        .session
+        .dir_size_walk(
+            path,
+            &DirSizeOpts {
+                prune: false,
+                ..DirSizeOpts::default()
+            },
+            &zenman_core::jobs::CancelToken::new(),
+            &SilentSink,
+        )
+        .expect("the fixture's directory walks");
+    harness.state_mut().model.mark_sizes_stale(path);
+    settle(harness);
+}
+
+/// `<scratch>/zenman-ui-fixture-<tag>/listing`: one directory row (`child`, two files, 20 bytes)
+/// beside a plain file row. The shape review finding 1's repro needs — and rebuilt from an empty
+/// directory, because these tests write into it and a previous run's `note.txt` would move every
+/// number the assertions quote.
+fn parent_child_tree(tag: &str) -> PathBuf {
+    let root = clean(tag);
+    let listing = root.join("listing");
+    std::fs::create_dir_all(listing.join("child")).expect("fixture directory");
+    std::fs::write(listing.join("child/f1.txt"), vec![b'x'; 10]).expect("fixture write");
+    std::fs::write(listing.join("child/f2.txt"), vec![b'x'; 10]).expect("fixture write");
+    std::fs::write(listing.join("sibling.txt"), b"row\n").expect("fixture write");
+    listing
+}
+
+/// A single-pane shell listing [`parent_child_tree`].
+fn child_harness(tag: &str) -> Harness<'static, ZenApp> {
+    let session = common::session(tag);
+    let dir = parent_child_tree(tag);
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&dir));
+    build(app)
+}
+
+/// A paste into a directory that is a **row of another tab** takes that row's number back. The tab
+/// listing the changed directory is re-listed by the `DirChanged` (it lists `path` or below); the
+/// tab showing it as a row is not, and used to keep painting the total the mutation had just
+/// deleted, for the rest of the session.
+#[test]
+fn a_mutation_inside_a_directory_row_takes_its_number_back() {
+    let mut harness = child_harness("size-invalidate");
+    let docs = row_abs(&harness, "child");
+    measure_and_land(&mut harness, &docs);
+    assert_eq!(
+        shown(&harness).sizes.get(&docs).map(|s| s.bytes),
+        Some(20),
+        "the fixture: the tab believes the number the walk landed"
+    );
+    // A file lands *inside* `child`. §9.2 deletes the row for `child` and for every ancestor of it,
+    // and the `DirChanged` names `child` — whose parent this tab lists, and whose row this is.
+    std::fs::write(docs.as_path().join("note.txt"), b"pasted\n").expect("fixture write");
+    harness.state().session.note_index_all(&[IndexOp::Created {
+        path: abs(&docs.as_path().join("note.txt")),
+    }]);
+    harness
+        .state()
+        .session
+        .invalidate(&fs_path(docs.as_path()), ChangeCause::LocalJob);
+    // The wall clock, not the frame count: `DirService::invalidate` coalesces on a real-time window
+    // (`DirService::inner.coalesce`), and kittest's fake clock never advances it — which is the
+    // same reason `common::settle_until` exists for the flat listings.
+    common::settle_until(&mut harness, "`docs/` going back to `--`", |h| {
+        h.state()
+            .model
+            .panes
+            .values()
+            .all(|pane| pane.tabs.iter().all(|tab| !tab.sizes.contains_key(&docs)))
+    });
+    assert_eq!(
+        harness.state().session.dir_sizes(&[&docs]),
+        vec![None],
+        "the engine stopped believing `docs/`"
+    );
+    assert!(
+        !shown(&harness).sizes.contains_key(&docs),
+        "…and the tab stopped painting it: §2 prefers `--` to a number the engine deleted, and the\n         refresh pass is the only place that can say so (the row was never re-listed: {} rows)",
+        shown(&harness).entries.entries.len()
+    );
+}
+
+/// The verb the user themselves reaches for when a number looks wrong: `Recalculate` (and the hold
+/// over a row that already has one) deletes the row and re-walks it. The pass that runs afterwards
+// used to skip the row *because* the tab had a value for it — so the row next door kept the number
+/// the user had just declared untrustworthy while the engine answered something else entirely.
+#[test]
+fn a_re_measured_row_lands_its_new_number_instead_of_keeping_its_old_one() {
+    let mut harness = child_harness("size-recalc");
+    let docs = row_abs(&harness, "child");
+    measure_and_land(&mut harness, &docs);
+    assert_eq!(shown(&harness).sizes[&docs].bytes, 20, "the fixture");
+    // 5 000 bytes arrive by a route the app knows nothing about — the same shape as a foreign
+    // write — and then the user asks for the truth.
+    std::fs::write(docs.as_path().join("late.bin"), vec![b'x'; 5_000]).expect("fixture write");
+    let origin = harness.state().session.next_origin();
+    assert!(
+        matches!(
+            harness.state().session.dir_size_fresh(&docs, origin),
+            zenman_core::session::Receipt::Running { .. }
+        ),
+        "a directory the cache believes is re-measured by a job, which is what makes the landing\n         the moment the row has to be re-asked"
+    );
+    common::settle_until(&mut harness, "the fresh walk landing on the row", |h| {
+        h.state().model.panes.values().any(|pane| {
+            pane.tabs
+                .iter()
+                .any(|tab| tab.sizes.get(&docs).is_some_and(|s| s.bytes == 5_020))
+        })
+    });
+    assert_eq!(
+        shown(&harness).sizes[&docs].bytes,
+        5_020,
+        "the row shows the number the walk it asked for wrote, not the one it had"
+    );
+}
+
+/// A flat (`Mixed`) listing shows several generations of ancestors of any mutated path, so one
+/// delete inside `beta/inner` invalidates the `beta/inner` row, the `beta` row, and the root's —
+/// while a sibling row nobody is an ancestor of keeps its number. This is the case the old
+/// insert-only pass got worst: the rows it already believed were the rows it never re-asked.
+#[test]
+fn one_delete_in_a_flat_listing_empties_its_whole_ancestor_chain() {
+    let session = common::session("size-flat");
+    let nested = common::nested_tree("size-flat");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&nested));
+    let mut harness = build(app);
+    harness
+        .state_mut()
+        .run_command(PaneSlot::Left, PaneCommand::SetFlat(FlatMode::Mixed));
+    common::settle_until(&mut harness, "the flat page", |h| {
+        h.state()
+            .model
+            .panes
+            .values()
+            .any(|pane| pane.tabs.iter().any(|tab| tab.entries.entries.len() >= 8))
+    });
+    let root = abs(nested.as_path());
+    let inner = abs(&nested.join("beta/inner"));
+    measure_and_land(&mut harness, &root);
+    let beta = abs(&nested.join("beta"));
+    let alpha = abs(&nested.join("alpha"));
+    assert!(
+        shown(&harness).sizes.contains_key(&beta) && shown(&harness).sizes.contains_key(&inner),
+        "the fixture: a tab that believes two generations of one chain: {:?}",
+        shown(&harness).sizes.keys().collect::<Vec<_>>()
+    );
+    // Take `b2.txt` away. §9.2's answer is `beta/inner`, `beta` and the root — three rows gone.
+    let gone = abs(&nested.join("beta/inner/b2.txt"));
+    std::fs::remove_file(gone.as_path()).expect("fixture delete");
+    harness
+        .state()
+        .session
+        .note_index_all(&[IndexOp::Deleted { path: gone }]);
+    harness
+        .state()
+        .session
+        .invalidate(&fs_path(&nested.join("beta/inner")), ChangeCause::LocalJob);
+    common::settle_until(&mut harness, "the ancestor chain going back to `--`", |h| {
+        h.state()
+            .model
+            .panes
+            .values()
+            .all(|pane| pane.tabs.iter().all(|tab| !tab.sizes.contains_key(&beta)))
+    });
+    let sizes = &shown(&harness).sizes;
+    assert!(
+        !sizes.contains_key(&inner) && !sizes.contains_key(&beta),
+        "both rows of the chain fall back to `--` with the engine: {:?}",
+        sizes.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        sizes.contains_key(&alpha),
+        "and the sibling that no op named keeps the number it had"
+    );
 }
 
 // --------------------------------------------------------------------------- zip plumbing

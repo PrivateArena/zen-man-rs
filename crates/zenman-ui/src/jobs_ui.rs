@@ -328,6 +328,23 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
             // spinner, and `Tab::pending` is the tab's own record of it.
             let _ = (cause, origin);
             model.mark_stale(&path);
+            // …and the **size** mark, which is a different set of tabs. `mark_stale` asks "who is
+            // listing `path`, or something inside it?", and the tab that shows `path` as a *row*
+            // answers no — it lists the parent. That tab is exactly the one whose number §9.2 just
+            // deleted, because a mutation invalidates the changed directory **and every ancestor of
+            // it**, so the row next door is the one left painting a total the engine threw away
+            // (review finding 1; §10.6's "invalidation is the mirror's job and it is synchronous",
+            // which is only true of the layers that ask the mirror again). `mark_sizes_stale` is the
+            // test that reaches it: "a tab that can show a row for this path".
+            //
+            // Archive stores are skipped: a member's `host_abs` is the *container*, and §1.8 keeps
+            // archive rows out of the map altogether — marking on it would re-read an unrelated
+            // host page every time a zip is touched.
+            if !matches!(path.store, zenman_core::path::VfsKind::Archive { .. })
+                && let Some(abs) = path.host_abs()
+            {
+                model.mark_sizes_stale(&abs);
+            }
         }
         EngineEvent::ClipboardChanged { .. } => {
             // The clipboard badge is step 10's UI, so there is nothing to route here yet.

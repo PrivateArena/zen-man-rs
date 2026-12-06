@@ -221,6 +221,13 @@ pub struct HoldSight {
     pub rect: Rect,
     /// The pointer, which is where the ring is drawn (`app.js:146-148`'s `updatePosition`).
     pub at: Pos2,
+    /// Is it a **directory** row — the `data-dir === "true"` test of `app.js:99`, and the gate on
+    /// the timer only. It used to be an early return in [`hold_sight`], which is how the file rows
+    /// ended up with no press record at all and therefore no menu out of a release egui eats
+    /// (review finding 4): a file's size is `lstat().st_size` so there is nothing to *walk*, but a
+    /// right press on its row is a right-click that egui stops calling one at exactly the same
+    /// moment as one on a directory.
+    pub is_dir: bool,
 }
 
 /// A hold in flight.
@@ -251,8 +258,9 @@ pub struct HoldArmed {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoldOwed {
     /// The row the press was on, by [`Tab::row_key`] like the hold itself: the row may have moved
-    /// between the release and the frame that pays the debt.
-    pub key: String,
+    /// between the release and the frame that pays the debt. `None` is the pane's **background
+    /// band**, which is not a row and has no key — see [`band_press`].
+    pub key: Option<String>,
     /// The last position the row reported for the pointer. The frame that owes the menu has no
     /// [`HoldSight`] to ask (the button is up, so no row claims the press), so the debt carries the
     /// position forward from the frame before the release rather than inventing one.
@@ -275,7 +283,8 @@ pub enum HoldStep {
 /// The facts one frame offers [`Hold::tick`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoldFrame<'a> {
-    /// The directory row that claims the secondary press this frame, `None` when nothing does.
+    /// The row that claims the secondary press this frame — directory or file, see [`HoldSight`]'s
+    /// [`is_dir`](HoldSight::is_dir) — `None` when nothing does.
     pub sight: Option<&'a HoldSight>,
     /// The tab being drawn, which the armed row has to belong to.
     pub tab: TabId,
@@ -283,6 +292,11 @@ pub struct HoldFrame<'a> {
     pub now: f64,
     /// The secondary button is down this frame (`Hold::consumed` lives exactly as long as it is).
     pub down: bool,
+    /// A secondary button went **down** this frame. One frame can carry a release and a fresh
+    /// press (kittest and a real device both batch events into a pass), and `down` alone cannot
+    /// tell the old press from the new one — which is how `consumed` came to eat the *next* row's
+    /// click (review finding 5).
+    pub pressed: bool,
     /// How far past the row's edge the pointer may go and still count as *on* the row
     /// ([`crate::theme::Tokens::hold_slack`]).
     pub slack: f32,
@@ -298,6 +312,11 @@ pub struct Hold {
     /// `true` between a fire and the release that follows it: the next right-click on a row is the
     /// gesture's own release, not a request for a menu.
     pub consumed: bool,
+    /// The press this pane owns *right now*: the row (or band) the button is down on, refreshed
+    /// every frame from what the rows reported. The dead-zone debt is keyed to **this** and not to
+    /// [`Hold::armed`], because a press egui may eat does not care whether the row under it had a
+    /// timer (review finding 4).
+    pub press: Option<HoldOwed>,
     /// The menu a release left unasked-for, if any — see [`HoldOwed`]. Paid by [`show`] in the same
     /// frame it is earned, which is what keeps it from leaking into a later listing.
     pub owed: Option<HoldOwed>,
@@ -309,27 +328,62 @@ impl Hold {
     pub fn tick(&mut self, frame: &HoldFrame<'_>) -> HoldStep {
         // The swallow flag belongs to the press that earned it and to nothing after it: the release
         // is the frame whose `secondary_clicked` has to be eaten, and this runs *after* the draw,
-        // so clearing here is one frame late in exactly the right direction.
-        if !frame.down {
+        // so clearing here is one frame late in exactly the right direction — unless a **fresh
+        // press** arrived in the same frame, which is a different gesture that must answer for its
+        // own click (review finding 5: the release of one row and the press of the next can share
+        // a frame, and the old flag ate the new row's menu).
+        if !frame.down || frame.pressed {
             self.consumed = false;
+        }
+        // The press record starts from nothing under the same rule: a debt belongs to the press
+        // that is live, and `frame.pressed` says a new one is.
+        if frame.pressed {
+            self.press = None;
+        }
+        if let Some(sight) = frame.sight {
+            // Only a row the pointer is honestly *on* owns the press. Leaving the row is not a
+            // release, and a debt left behind by a leave is a menu opened over a row nobody is
+            // holding any more — which is the same rule the armed hold applies to its own timer.
+            // And a press a **fired** hold already answered is not recorded either: the walk paid
+            // for it, and the frames between the fire and the release must not hand the row a menu
+            // on top of it (`app.js:150-160`'s `isHoldTriggered`, seen from the debt's side).
+            let on_row = sight.rect.expand(frame.slack).contains(sight.at);
+            self.press = if on_row && !self.consumed {
+                Some(HoldOwed {
+                    key: Some(sight.key.clone()),
+                    at: sight.at,
+                })
+            } else {
+                None
+            };
         }
         let Some(sight) = frame.sight else {
             // No row claims the press this frame: the button came up, the pointer left the row,
             // or the row left the listing (a scroll, a re-sort, a page swap).
-            let Some(armed) = self.armed.take() else {
-                return HoldStep::Nothing;
-            };
+            let was_armed = self.armed.take().is_some();
             if !frame.down {
-                // …and the reason is the **release**, not a leave: the row was still under the
-                // cursor when the button came up, so legacy would have opened its menu there.
-                // egui will not do it for us — past `max_click_duration` the press is no longer a
-                // click — so the pane remembers the debt and [`show`] pays it (§11.1's dead zone).
-                self.owed = Some(HoldOwed {
-                    key: armed.key,
-                    at: armed.at,
-                });
+                // …and the reason is the **release**, not a leave: whatever the press was standing
+                // on when the button came up is owed the menu, because past `max_click_duration`
+                // egui will not call the press a click and so [`row_event`] never asks (§11.1's
+                // dead zone, the port of `app.js:145-164`). The debt is keyed to the *press* and
+                // not to the timer, so a file row and a directory row are paid the same way; a
+                // hold that **fired** dropped its press when it fired, which is why the row that
+                // just started a walk still opens nothing.
+                self.owed = self.press.take();
+            } else {
+                // The button is still down and no row claims it: the row the press started on has
+                // stopped being painted (a scroll, a re-sort, a page swap), or something outside
+                // the listing took the pane's place. A press nobody reports is not owed a menu over
+                // the row it left behind — the same rule the leave test applies a frame earlier.
+                // The band's record is the exception, and has to be: only [`show`] can see it, and
+                // only after this frame has been decided (see [`band_press`]).
+                self.press = self.press.take().filter(|owed| owed.key.is_none());
             }
-            return HoldStep::Cancelled;
+            return if was_armed {
+                HoldStep::Cancelled
+            } else {
+                HoldStep::Nothing
+            };
         };
         match &mut self.armed {
             None => {
@@ -348,6 +402,13 @@ impl Hold {
                 if !sight.rect.expand(frame.slack).contains(sight.at) {
                     return HoldStep::Nothing;
                 }
+                // §1.7's gate, and `app.js:99`'s `data-dir === "true"`: a file's size is
+                // `lstat().st_size`, already painted, so there is nothing to walk and nothing to
+                // arm. The press record above is already this row's, which is what its release is
+                // paid out of — the timer is the only thing a file row cannot start.
+                if !sight.is_dir {
+                    return HoldStep::Nothing;
+                }
                 self.armed = Some(HoldArmed {
                     key: sight.key.clone(),
                     tab: frame.tab,
@@ -361,6 +422,12 @@ impl Hold {
                 // hold is over and the new one starts on this frame's clock — which is the whole
                 // point of arming on the key: the row that slid under the cursor does not inherit
                 // a timer it never started.
+                if !sight.is_dir {
+                    // …unless the new row is a file's, which has no timer to start. Its press is
+                    // still recorded, so its release still gets its menu.
+                    self.armed = None;
+                    return HoldStep::Cancelled;
+                }
                 *armed = HoldArmed {
                     key: sight.key.clone(),
                     tab: frame.tab,
@@ -385,6 +452,8 @@ impl Hold {
                 if frame.now - armed.started >= hold_seconds() {
                     self.armed = None;
                     self.consumed = true;
+                    // The walk answered this press; it is not also owed a menu (`app.js:150-160`).
+                    self.press = None;
                     return HoldStep::Fired;
                 }
                 HoldStep::Armed
@@ -411,10 +480,14 @@ impl Hold {
     }
 
     /// Drop the hold: the pane is gone, the tab is gone, the listing moved under it. A row that is
-    /// not on screen cannot be owed a menu, so the debt goes with the timer.
+    /// not on screen cannot be owed a menu, so the debt and the row's press record go with the
+    /// timer. The **band's** press survives, because the one caller of this is `show`'s empty-listing
+    /// branch, which calls it between two frames of a press on the band — and a listing with no rows
+    /// in it is nothing but the band.
     pub fn disarm(&mut self) {
         self.armed = None;
         self.owed = None;
+        self.press = self.press.take().filter(|owed| owed.key.is_none());
     }
 }
 
@@ -723,6 +796,7 @@ pub fn show(
     // *background* variant (Go cleared the selection there and showed Paste / New Folder,
     // `context-menu.js:108-124`). See the band computation under [`PaneCommand::Context`].
     let bg_rect = ui.available_rect_before_wrap();
+    let secondary_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
     // An error is its own state: printing "Directory is empty" underneath it would claim the
     // archive was empty, which is the failure mode §7 row 13 names (step 13b).
     if model.tab.entries.entries.is_empty() && model.tab.error.is_none() {
@@ -738,6 +812,18 @@ pub fn show(
             Sense::click(),
         );
         push_background_context(&background, bg_rect, &mut out);
+        // …and an empty listing's band is the *only* band this branch draws, so its dead zone is
+        // remembered and paid here rather than further down (review finding 4; see [`band_press`]).
+        band_press(ui, model.hold, &background, secondary_down);
+        if let Some(owed) = model.hold.owed.take()
+            && owed.key.is_none()
+            && !out
+                .iter()
+                .any(|command| matches!(command, PaneCommand::Context { .. }))
+        {
+            let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(owed.at);
+            out.push(PaneCommand::Context { ix: None, at });
+        }
         // An empty pane is still a drop target — the cross-pane case where the other side has
         // nothing listed yet.
         if drag.is_some() && background.contains_pointer() && ui.input(|i| i.pointer.any_released())
@@ -777,7 +863,11 @@ pub fn show(
         sight: inner.sight.as_ref(),
         tab: model.tab.id,
         now,
-        down: ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)),
+        down: secondary_down,
+        // A press that starts this frame, which is the one fact `down` cannot carry: a release and a
+        // re-press inside a single pass would otherwise let the old gesture's swallow flag eat the
+        // new one's click (review finding 5).
+        pressed: ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)),
         slack: tokens.hold_slack,
     });
     match step {
@@ -849,27 +939,66 @@ pub fn show(
     // A row's own right-click (if there was one) already produced the request; the background only
     // answers when nothing under the cursor did.
     push_background_context(&background, bg, &mut out);
-    // …and so does a **released hold that never got to ask** (§11.1's dead zone). egui stops
+    // …and the band's own press is remembered while it still reports it (review finding 4: the dead
+    // zone was closed for directory rows only, and the band is its third case).
+    band_press(ui, model.hold, &background, secondary_down);
+    // …and so does a **released press that never got to ask** (§11.1's dead zone). egui stops
     // treating a right press as a click at `InputOptions::max_click_duration` (0.8 s,
     // `input_state/mod.rs:115`), which is *before* [`HOLD_DURATION`] — so a release between the two
     // would start no walk (the timer had not fired) and open no menu (`row_event` saw no
     // `secondary_clicked`). Legacy opened the menu there (`app.js:145-164`), and this is the port of
     // that: the debt the tick recorded is paid as the very command the row would have sent, unless
     // the frame already asked for a menu (a short press, whose click did arrive) — and unless the
-    // row is gone, in which case there is nothing to menu.
+    // row is gone, in which case there is nothing to menu. A debt with no key is the band's, which
+    // has no row to lose.
     if let Some(owed) = model.hold.owed.take()
         && !out
             .iter()
             .any(|command| matches!(command, PaneCommand::Context { .. }))
-        && let Some(ix) = order.entry_ix_of_key(&owed.key)
     {
-        // The live pointer is where the button came up; the debt's own position is the last one the
-        // row reported (the press position, if the hand did not move), which is the fallback for a
-        // frame that names no pointer at all.
-        let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(owed.at);
-        out.push(PaneCommand::Context { ix: Some(ix), at });
+        let ix = match owed.key.as_deref() {
+            None => Some(None),
+            Some(key) => order.entry_ix_of_key(key).map(Some),
+        };
+        if let Some(ix) = ix {
+            // The live pointer is where the button came up; the debt's own position is the last one
+            // the row reported (the press position, if the hand did not move), which is the fallback
+            // for a frame that names no pointer at all.
+            let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(owed.at);
+            out.push(PaneCommand::Context { ix, at });
+        }
     }
     out
+}
+
+/// Note that the pane's background band owns the secondary press, so that a release inside egui's
+/// click dead zone can open the **background** menu (`docs/size-cache-design.md` §11.1, the third
+/// case of review finding 4: the pane owed a menu to an armed *hold*, which is a thing only a
+/// directory row can start, when what it owes one to is a *press*).
+///
+/// Can the band see the press? Yes, and only for a moment: it is allocated every frame with
+/// `Sense::click()`, so `is_pointer_button_down_on` is set from the frame the press starts on — but
+/// `interaction.rs:229-231` drops `potential_click_id` as soon as the press can no longer be a click,
+/// and a click-only sense never owns the `potential_drag_id` that keeps a *row* reporting one past
+/// 0.8 s. So the press is recorded on the frames that still report it, and the release frame — which
+/// reports nothing — is paid out of the record. That is all the pane needs, and it is why this cannot
+/// simply ask the response on the release frame.
+fn band_press(ui: &Ui, hold: &mut Hold, background: &egui::Response, secondary_down: bool) {
+    if secondary_down {
+        if background.is_pointer_button_down_on()
+            && let Some(at) = background
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+        {
+            hold.press = Some(HoldOwed { key: None, at });
+        }
+        return;
+    }
+    // The button is up. Where there are rows, [`Hold::tick`] ran first and has already moved the
+    // record into `owed`; this is the branch that draws none, so the move happens here.
+    if hold.owed.is_none() {
+        hold.owed = hold.press.take();
+    }
 }
 
 /// The background variant of [`PaneCommand::Context`], once per frame at most.
@@ -1163,9 +1292,14 @@ fn hold_watch(ui: &Ui, hold: &Hold) -> HoldWatch {
     }
 }
 
-/// What one painted row says about the hold: `Some` when *this* row is a **directory** the
-/// secondary button is down on — the `data-dir === "true"` gate of `app.js:99`, because a file's
-/// size is `lstat().st_size` and there is nothing to walk (§1.7).
+/// What one painted row says about the frame's press: `Some` when *this* row is the one the
+/// secondary button is down on.
+///
+/// It reports a **file** row as readily as a directory one and says which it is
+/// ([`HoldSight::is_dir`]): the gate of `app.js:99` belongs to the timer, which only a directory can
+/// fire, and not to the debt, which any row's release can earn (review finding 4). The frame cost is
+/// unchanged either way — `is_pointer_button_down_on` is true for at most one widget, so at most one
+/// key is cloned per pane per frame, and only while the right button is down.
 ///
 /// `Response::is_pointer_button_down_on` is set from the press frame onwards and holds while the
 /// pointer wanders (`response.rs:651`), so the rect test is [`Hold::tick`]'s, against the rect this
@@ -1177,9 +1311,6 @@ fn hold_sight(
     pointer: Option<Pos2>,
 ) -> Option<HoldSight> {
     let entry = order.entry_at(ix)?;
-    if !entry.is_dir {
-        return None;
-    }
     if !hit.response.is_pointer_button_down_on() {
         return None;
     }
@@ -1188,6 +1319,7 @@ fn hold_sight(
         key: Tab::row_key(entry).to_string(),
         rect: hit.rect,
         at,
+        is_dir: entry.is_dir,
     })
 }
 
@@ -1788,6 +1920,15 @@ mod tests {
             key: key.to_string(),
             rect: row_rect(),
             at,
+            is_dir: true,
+        }
+    }
+
+    /// …and what a **file** row reports: the same press, on a row with nothing to walk (§1.7).
+    fn file_sight(key: &str, at: Pos2) -> HoldSight {
+        HoldSight {
+            is_dir: false,
+            ..sight(key, at)
         }
     }
 
@@ -1803,7 +1944,17 @@ mod tests {
             tab: TabId(1),
             now,
             down,
+            pressed: false,
             slack: 6.0,
+        }
+    }
+
+    /// …and one that also says a secondary button went down in it, which is the shape of a release
+    /// and a re-press inside a single pass.
+    fn pressed_frame<'a>(sight: Option<&'a HoldSight>, now: f64, down: bool) -> HoldFrame<'a> {
+        HoldFrame {
+            pressed: true,
+            ..frame(sight, now, down)
         }
     }
 
@@ -1851,7 +2002,11 @@ mod tests {
             .owed
             .clone()
             .expect("a release-while-armed owes a menu");
-        assert_eq!(owed.key, "docs", "the row the press was on");
+        assert_eq!(
+            owed.key.as_deref(),
+            Some("docs"),
+            "the row the press was on"
+        );
         assert_eq!(owed.at, centre(), "the position the row reported");
     }
 
@@ -2044,6 +2199,80 @@ mod tests {
         assert!(
             hold.owed.is_none(),
             "a walk was already paid for: this release owes no menu"
+        );
+    }
+
+    #[test]
+    fn a_press_on_a_file_row_arms_nothing_and_still_owes_its_menu() {
+        // Review finding 4: the debt was keyed to the *hold*, and only a directory can hold, so a
+        // file row's release inside egui's click dead zone opened nothing at all. The timer is the
+        // part a file row cannot start (§1.7); the press record, and the menu it buys, are its row
+        // just as much as a directory's.
+        let mut hold = Hold::default();
+        let file = file_sight("a.txt", centre());
+        assert_eq!(
+            hold.tick(&frame(Some(&file), 0.0, true)),
+            HoldStep::Nothing,
+            "a file row arms no timer"
+        );
+        assert!(
+            hold.armed.is_none(),
+            "…and says so in the state, not only in the step"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&file), 1.0, true)),
+            HoldStep::Nothing,
+            "1.0 s of holding a file is still not a walk"
+        );
+        let owed = hold.press.clone().expect("…but the press is its row's");
+        assert_eq!(owed.key.as_deref(), Some("a.txt"));
+        assert_eq!(
+            hold.tick(&frame(None, 1.1, false)),
+            HoldStep::Nothing,
+            "nothing armed, so nothing to cancel"
+        );
+        let owed = hold
+            .owed
+            .clone()
+            .expect("the release owes the file row its menu");
+        assert_eq!(
+            owed.key.as_deref(),
+            Some("a.txt"),
+            "paid to the row the press was on, at the position it reported"
+        );
+        assert_eq!(owed.at, centre());
+    }
+
+    #[test]
+    fn a_fresh_press_is_not_the_previous_gesture_s_release() {
+        // Review finding 5: a release and a re-press can share one frame, and the frame that
+        // re-pressed still read `down == true`. The swallow flag therefore survived into the *next*
+        // row, whose menu `row_event` then ate (the flag is what `hold_watch` reads), and whose
+        // hold could not arm either. Two rows, one frame: the new press owns the state from here.
+        let mut hold = Hold::default();
+        let docs = sight("docs", centre());
+        assert_eq!(hold.tick(&frame(Some(&docs), 0.0, true)), HoldStep::Armed);
+        assert_eq!(hold.tick(&frame(Some(&docs), 1.5, true)), HoldStep::Fired);
+        assert!(
+            hold.consumed,
+            "the fire owns the release it is still waiting for"
+        );
+        // The release of `docs` and the press of `reports` in one pass: the button is down, and a
+        // new press arrived, which is only meaningful about the *new* one.
+        let reports = sight("reports", centre());
+        assert_eq!(
+            hold.tick(&pressed_frame(Some(&reports), 1.6, true)),
+            HoldStep::Armed,
+            "the new row arms on its own press, not on the old gesture's tail"
+        );
+        assert!(
+            !hold.consumed,
+            "and nothing is left to swallow the click this row will get"
+        );
+        assert_eq!(
+            hold.armed.as_ref().map(|armed| armed.started),
+            Some(1.6),
+            "on this frame's clock, so its 1.5 s is its own"
         );
     }
 

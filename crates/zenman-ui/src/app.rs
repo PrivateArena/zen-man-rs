@@ -622,19 +622,56 @@ impl ZenApp {
     }
 
     /// Read the size cache once for the directory rows of one tab's page (§10.2), and put the
-    /// answers in [`crate::state::Tab::sizes`].
+    /// answers in [`crate::state::Tab::sizes`] — which afterwards says what the engine believes,
+    /// nothing more and nothing less.
     ///
-    /// The batch is the point: the rows that just landed are asked about together, a row that the
-    /// engine does not know stays **absent** (never zero — `entry_row::size_cell` renders the
-    /// absence as `--`), and a page with no directory row asks nothing at all.
+    /// The batch is the point: the rows are asked about together, a row the engine does not know is
+    /// **absent** (never zero — `entry_row::size_cell` renders the absence as `--`), and a page with
+    /// no directory row asks nothing at all.
+    ///
+    /// Two batches, because two moments ask two different questions. A page that has just landed
+    /// has an empty map — every swap clears it ([`Tab::set_page`], `jobs_ui`'s `DirPageReady`) — so
+    /// "what does it not know" and "what does it show" are the same list, and the cheap
+    /// [`Tab::unresolved_dir_rows`] is all of it. A tab that already believes numbers is being
+    /// *corrected*, and then the question has to be [`Tab::loaded_dir_rows`]: the row the engine
+    /// deleted is precisely the row the map already has, and an insert-only pass over the rows it
+    /// lacks cannot report a deletion — which is how a tab came to paint a total the walk next door
+    /// had just thrown away, for the rest of the session (review finding 1, and §10.4's "a landing
+    /// walk refreshes what is on screen" being a no-op for anything already on screen). The refresh
+    /// therefore **replaces** the map with the answer: a `None` deletes the key, because §2's rule
+    /// is that `--` beats a stale number in every layer that paints one.
+    ///
+    /// The re-ask is gated on [`SizeService::is_ready`](zenman_core::services::sizes::SizeService):
+    /// while the file is still opening every answer is a miss, and blanking the screen on that is a
+    /// flicker rather than an honesty (§14's startup). A still-opening cache keeps the cheap path.
+    ///
+    /// Cost, measured on this checkout (release, `Session::dir_sizes` over 10 000 directory keys,
+    /// a session whose mirror starts empty): **6.2 ms cold**, **3.1 ms warm**, and one store
+    /// transaction either way — [`lookup_many`](zenman_core::services::sizes::SizeService::lookup_many)
+    /// counts its `begin_read` once per batch (`services/sizes.rs:692`, pinned by
+    /// `lookup_many_answers_a_whole_batch_from_one_store_transaction`), so a re-resolve is 10 000
+    /// B-tree descents inside one snapshot and not 10 000 transactions. A 1 000-row page is a tenth
+    /// of that, on the logic pass, once per refresh — never per frame.
     fn resolve_tab_sizes(&mut self, slot: PaneSlot, ix: usize) {
         let Some(tab) = self.model.tab_at((slot, ix)) else {
             return;
         };
-        let keys = tab.unresolved_dir_rows();
+        // The map being empty *is* the page-landing case, so the gate needs no third flag: a tab
+        // with nothing to re-check asks the cheap question by construction.
+        let recheck = !tab.sizes.is_empty() && self.session.size_cache().is_ready();
+        let keys = if recheck {
+            tab.loaded_dir_rows()
+        } else {
+            tab.unresolved_dir_rows()
+        };
         if keys.is_empty() {
             if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
                 tab.sizes_stale = false;
+                if recheck {
+                    // Not one directory row left to ask about, and a map full of numbers: they are
+                    // rows this page no longer shows, and the refresh is what notices.
+                    tab.sizes.clear();
+                }
             }
             return;
         }
@@ -644,6 +681,11 @@ impl ZenApp {
             return;
         };
         tab.sizes_stale = false;
+        if recheck {
+            // The answer covers every row the tab shows, so the map starts from it rather than
+            // from what it held: a key the engine has is a number no row may paint.
+            tab.sizes.clear();
+        }
         for (path, size) in keys.into_iter().zip(answers) {
             if let Some(size) = size {
                 tab.sizes.insert(path, size);
@@ -3333,6 +3375,24 @@ impl ZenApp {
             Command::CopyPath | Command::CopyName => {
                 let named = command == Command::CopyName;
                 self.copy_lines(&[folder_text(folder, named)], ctx);
+            }
+            // §11.2's verb, aimed at the chip. The row is drawn by `menus::folder_menu` because the
+            // chip *names a directory*, and `measure_size` takes a path rather than a row, so the
+            // target really is the chip and not the selection — which is what e81b9e1's comment
+            // promised and this dispatcher did not do (review finding 3: the click fell through to
+            // the refusal below and toasted “Folder size: not a folder command”).
+            //
+            // An archive chip is the refusal that stays: a member's `FsPath::host_abs` is the
+            // *container*, whose size is `st_size` and already painted, and §1.8 keeps members out
+            // of the cache. `menus::folder_menu` greys the row out there (`measurable`); this is the
+            // same rule on the way in, said silently because a greyed row that is somehow clicked
+            // must not start a walk of the wrong thing.
+            Command::FolderSize => {
+                if !folder.store.is_archive()
+                    && let Some(abs) = folder.host_abs()
+                {
+                    self.measure_size(slot, &abs);
+                }
             }
             other => self.notices.post(
                 toast::Level::Warning,

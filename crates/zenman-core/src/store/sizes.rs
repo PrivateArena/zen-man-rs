@@ -217,8 +217,11 @@ impl SizeKey {
     ///   U+FFFD where the raw byte was (`FsPath::relative` is a `String`, and
     ///   `AbsPath::to_relative` is `to_string_lossy`), so re-encoding the answer does *not* give
     ///   the key back — the row itself is keyed by the real bytes and stays correct;
-    /// * a Windows-spelled host key on a unix host (`fs:\0C:\a\b`, §4 rule 5's opaque component)
-    ///   returns `None`, because the joined text is not an absolute unix path.
+    /// * a Windows-spelled host key on a unix host returns `None`: either the whole spelling is
+    ///   §4 rule 5's one opaque component (`fs:\0C:\a\b`, which joins to no absolute unix path),
+    ///   or it arrived as the components a Windows host really encodes (`fs:\0C:\0/\0a\0b`) and
+    ///   [`host_abs`](Self::host_abs) refuses it because this host would not encode it back.
+    ///   Both are `None` for the same reason: there is no unix path to paint.
     ///
     /// `None` also for bytes this encoder never produces (malformed escapes, non-UTF-8 store
     /// members).
@@ -265,7 +268,13 @@ impl SizeKey {
     ///
     /// `None` for an `ar:` key (a member is not a host path), for bytes this encoder never produces
     /// (a malformed escape), and for §4 rule 7's second honest loss: a Windows-spelled host key on
-    /// a unix host, whose joined text is not an absolute unix path.
+    /// a unix host. The second case is *why* the answer is checked against [`host`](Self::host)
+    /// before it is handed back — `PathBuf::push` **clears the buffer** when it is handed an
+    /// absolute path, so the key of `C:/a/b` (`fs:\0C:\0/\0a\0b`: a drive, a root, two names)
+    /// joins to `/a/b` on a unix host, which is an absolute path that names a *different*
+    /// directory. A wrong label is §2's failure mode, not an honest loss, so the round trip —
+    /// "would this host encode the answer back into the key it came from?" — is the guard, and it
+    /// catches every spelling drift in one comparison (review finding 6).
     #[must_use]
     pub fn host_abs(&self) -> Option<AbsPath> {
         let rest = self.bytes.strip_prefix(SCHEME_FS)?;
@@ -274,7 +283,11 @@ impl SizeKey {
         for part in body.split(|b| *b == SEP) {
             path.push(os_string_from_component(&unescape(part)?));
         }
-        AbsPath::from_path(path).ok()
+        let abs = AbsPath::from_path(path).ok()?;
+        if SizeKey::host(&abs) != *self {
+            return None;
+        }
+        Some(abs)
     }
 
     /// The `ar:` prefix of the store whose host is `abs`: one component, so
@@ -1656,6 +1669,56 @@ mod tests {
             "the joined text is not an absolute unix path, so there is no `FsPath` to hand back: \
              the row is still correct, the display name is simply unavailable"
         );
+    }
+
+    /// The other Windows spelling, and the one the doc used to promise: a key **written by a
+    /// Windows host** for `C:/a/b`, read on a unix one. Its components are `C:`, `/`, `a`, `b`,
+    /// and `PathBuf::push` clears the buffer when it is handed `/` — so the join answers `/a/b`, an
+    /// absolute unix path that may exist and is a different directory (review finding 6: a wrong
+    /// label, not §4 rule 7's honest loss). The round trip through `SizeKey::host` is what refuses
+    /// it, and this is the case the UNC-shaped test above could not see.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_written_on_windows_decodes_to_no_path_on_unix() {
+        let carried = SizeKey::from_raw(b"fs:\0C:\0/\0a\0b".to_vec());
+        assert_eq!(
+            esc(&carried),
+            "fs:␄C:␄/␄a␄b",
+            "the four-component spelling `SizeKey::host` writes on a Windows host"
+        );
+        assert_eq!(
+            carried.host_abs(),
+            None,
+            "the joined text is `/a/b`, which this host would encode as something else entirely"
+        );
+        assert_eq!(
+            carried.decode(),
+            None,
+            "and `decode`'s `fs:` arm goes through `host_abs`, so it says so too"
+        );
+        // The UNC shape, spelled the way a Windows host spells it: the joined text is not even
+        // absolute here, and both guards agree.
+        let unc = SizeKey::from_raw(b"fs:\0\\\\nas\\share\0/\0a".to_vec());
+        assert_eq!(
+            unc.host_abs(),
+            None,
+            "a UNC share is not a unix path either"
+        );
+        // …and the guard costs nothing to a key this host wrote: `host` then `host_abs` is the
+        // identity, drive-relative spellings included.
+        for text in ["/", "/a", "/a/b/c", "/My Docs/x-1"] {
+            let key = fs_key(text);
+            assert_eq!(
+                key.host_abs().map(|abs| SizeKey::host(&abs)),
+                Some(key.clone()),
+                "{text} round-trips through `host_abs` on its own host"
+            );
+            assert_eq!(
+                key.host_abs().map(|abs| abs.to_string_lossy().to_owned()),
+                Some(text.to_string()),
+                "and the answer is the path itself"
+            );
+        }
     }
 
     // §4 rule 3: ancestors are the cut points, the scheme alone is never one.

@@ -1153,6 +1153,61 @@ fn the_folder_menu_copies_the_chip_and_not_the_selection() {
     );
 }
 
+/// The size walks the shell has started, live or finished — the count `tests/folder_size.rs` keeps
+/// for the same reason: a walk is a job, and a job list does not race with the worker thread.
+fn size_walks(harness: &Harness<'static, ZenApp>) -> usize {
+    harness
+        .state()
+        .jobs
+        .foreground
+        .iter()
+        .filter(|job| job.kind == zenman_core::jobs::JobKind::DirSize)
+        .count()
+}
+
+/// The row e81b9e1 added to this menu, **clicked**. Three tests pin the label list and none of them
+/// pressed the row, which is how `Folder size` over a chip came to answer
+/// “Folder size: not a folder command” and measure nothing (review finding 3). Both presses here are
+/// real events: a right-press on the `beta` crumb, a left-press on the menu row.
+#[test]
+fn the_folder_size_row_of_the_chip_menu_measures_the_chip() {
+    let (mut harness, beta, _) = inner_harness("menus-crumb-size");
+    let at = crumb(&mut harness, "beta");
+    click_at(&mut harness, at, PointerButton::Secondary);
+    assert_eq!(
+        labels(&harness),
+        ["Open in new tab", "Folder size", "Copy path", "Copy name"],
+        "the fixture: the chip offers the verb"
+    );
+    let row = harness.get_by_label("Folder size").rect().center();
+    one_frame_click(&mut harness, row);
+    let toasts: Vec<String> = harness
+        .state()
+        .notices
+        .queued()
+        .iter()
+        .map(|notice| notice.text.clone())
+        .collect();
+    assert!(
+        !toasts
+            .iter()
+            .any(|text| text.contains("not a folder command")),
+        "the dispatcher refused a row it draws: {toasts:?}"
+    );
+    assert_eq!(
+        size_walks(&harness),
+        1,
+        "the chip's row started exactly one walk"
+    );
+    // …and the directory it measured is the **chip's**: this listing shows `beta/inner`, so nothing
+    // else in the shell had any reason to ask the engine for a total of `beta`.
+    let chip = AbsPath::try_from(beta.as_path()).expect("the chip names a directory");
+    common::settle_until(&mut harness, "the chip's walk landing", |h| {
+        h.state().session.dir_sizes(&[&chip])[0].is_some()
+    });
+    assert_eq!(size_walks(&harness), 1, "and one walk did the whole job");
+}
+
 /// Run one command and read the clipboard text of the frame that answered it: `Harness::run` settles
 /// past the frame and flushes the `CopyText` output command away.
 fn copy_of(harness: &mut Harness<'static, ZenApp>, command: Command) -> Option<String> {

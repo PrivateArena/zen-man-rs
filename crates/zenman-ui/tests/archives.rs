@@ -1006,16 +1006,18 @@ fn a_directory_size_row_says_calculating_while_the_walk_runs_and_a_cached_one_an
     assert_eq!(walks(&harness), 1, "the second card started no job at all");
 }
 
-/// §11.3's `Recalculate`, end to end: the foreign write the cache cannot see (§2's admitted hole),
-/// the verb that repairs it, and the card that stays on screen while the fresh number is measured.
+/// §11.3's `Recalculate`, end to end, as far as a UI test can take it: the button, the `Answer`, the
+/// row going back to `calculating…`, the card being there afterwards, and the new number landing.
 ///
-/// A *pruning* walk could not do this — it credits `nested`'s clean row instead of reading it, which
-/// is exactly what §8.7 says, and `zenman-core/tests/contract_sizes.rs::
-/// a_fresh_walk_measures_the_children_a_pruning_walk_would_have_credited` pins that difference by
-/// number. What this test owns is the shell half: the button, the `Answer`, the row going back to
-/// `calculating…`, and the card being there afterwards.
+/// What its old name promised — that this proves the fresh walk re-measured a child the cache
+/// believed — it cannot show, and the reason is §9.2: `dir_size_fresh`'s step 1 deletes the key,
+/// **its whole subtree and its ancestor chain**, so by the time the walk runs there is no child row
+/// left to credit and a `prune: true` walk would answer the same bytes. That difference is pinned by
+/// number in `zenman-core/tests/contract_sizes.rs::
+/// a_fresh_walk_measures_the_children_a_pruning_walk_would_have_credited`, which can see the rows;
+/// this one is named for the half it actually owns (review finding 7c).
 #[test]
-fn recalculate_re_measures_a_directory_the_cache_believes_and_the_card_stays_open() {
+fn recalculate_reopens_the_card_at_calculating_and_lands_the_new_number() {
     let root = clean("props-recalc");
     std::fs::create_dir_all(root.join("sub/nested")).expect("mkdir");
     std::fs::write(root.join("sub/inner.txt"), b"abc").expect("write");
