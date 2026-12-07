@@ -406,7 +406,11 @@ fn preview_row(ui: &mut Ui, cell: &PreviewCell, tokens: &Tokens) {
 pub fn batch_rows_of(tab: &Tab) -> (Vec<Row>, HashSet<String>) {
     let mut rows = Vec::new();
     let mut existing = HashSet::new();
-    for entry in &tab.entries.entries {
+    // `all_rows`, not the page: the dispatch that routes a multi-row <kbd>F2</kbd> here counts
+    // `selection_abs`, which has been `all_rows` since Step 4, and a batch of deep rows must not
+    // be told "select at least two rows" after the pane just counted them. In every non-tree
+    // mode the opened-node half of the iterator is empty and nothing about the answer changes.
+    for entry in tab.all_rows() {
         let name = Tab::row_key(entry).to_string();
         if tab.sel.contains(Tab::row_key(entry)) {
             if let Some(path) = tab.row_abs(entry) {

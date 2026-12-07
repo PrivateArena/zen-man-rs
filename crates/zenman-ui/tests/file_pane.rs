@@ -752,6 +752,59 @@ fn grouped_walks_like_mixed_and_collapse_hides_a_group() {
 }
 
 #[test]
+fn grouped_click_and_shift_range_select_the_rows_you_clicked() {
+    // Step 4's drive-by fix: `RowEvent::Select.ix` is a **visual** index — `apply_events` feeds it
+    // to `Selection::apply` with `RowOrder::key_at` — while the painter used to hand it the
+    // **listing** index. In `Grouped` the two differ by every header above the row (here: `a1.txt`
+    // is visual 6, listing 3), so a click resolved a header-count away from the row that was
+    // pointed at — and at the top of a run that index is usually a *header*, which answers no
+    // key, so the click selected nothing at all. This test fails before the fix (the first
+    // assert trips: `a click in Grouped selects the row it clicked`) and passes after.
+    let mut harness = nested_harness("grouped-sel");
+    choose_flat(&mut harness, "Grouped");
+    common::settle_until(&mut harness, "the grouped walk finishes", |h| {
+        h.state().jobs.live_count() == 0 && shown(h).pending.is_empty()
+    });
+    // The visual order, pinned by `grouped_walks_like_mixed_and_collapse_hides_a_group`:
+    //   0 [..]  1 alpha  2 beta  3 [beta]  4 beta/inner  5 [alpha]
+    //   6 alpha/a1.txt  7 alpha/a2.txt  8 [beta]  9 beta/b1.txt  ...
+    // So: click `a1.txt` (visual 6), shift-click `b1.txt` (visual 9) — across the `beta` header
+    // at 8 — and the range must be the rows *between them on screen*: a1, a2, b1, the header
+    // skipped because `key_at` answers `None` for it.
+    harness.get_by_label("a1.txt").click();
+    settle(&mut harness);
+    let tab = shown(&harness);
+    assert!(
+        tab.sel.contains("alpha/a1.txt"),
+        "a click in Grouped selects the row it clicked: {:?}",
+        tab.sel.keys()
+    );
+    harness
+        .get_by_label("b1.txt")
+        .click_modifiers(egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+    settle(&mut harness);
+    let tab = shown(&harness);
+    let keys: Vec<String> = tab.sel.keys().iter().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![
+            "alpha/a1.txt".to_string(),
+            "alpha/a2.txt".to_string(),
+            "beta/b1.txt".to_string(),
+        ],
+        "the range spans the *visual* rows from the anchor to the click, header and all"
+    );
+    assert_eq!(
+        tab.sel.origin(),
+        Some("alpha/a1.txt"),
+        "and the anchor is the first click, by key"
+    );
+}
+
+#[test]
 fn a_directory_change_reloads_the_tab_that_shows_it() {
     // Plan §4.1/F2 end to end in the UI: the op is the engine's real `mkdir` (step 9b/9c), the event
     // is its `DirChanged`, and the pane reloads — keeping the selection of a row that still exists.

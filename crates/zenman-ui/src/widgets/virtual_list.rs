@@ -55,6 +55,16 @@ impl RowColumns {
     /// The flat list: `flex: 2.5 / 2.5 / 0.8 / 1.2` (`file-list.css:204-224`).
     pub const FLAT: RowColumns = RowColumns::new(2.5, 2.5, 0.8, 1.2);
 
+    /// The Size Tree: `flex: 3.0 / 0.0 / 1.6 / 1.2` (`docs/size-tree-design.md` §10).
+    ///
+    /// `rel` is **0** because indentation says what the rel-path column said — and it is the value
+    /// [`crate::panels::file_pane::header_row`] reads to decide not to paint that header at all (it
+    /// skips the label when `columns.rel == 0.0`, the same rule that hides it in the plain list), so
+    /// this table needs no change to the header's own labels. The size column is wider than the
+    /// plain list's because a tree row's cell carries the share bar *behind* a right-aligned total
+    /// (`12.4 GiB (318 files)`), which needs pixels to be readable over.
+    pub const TREE: RowColumns = RowColumns::new(3.0, 0.0, 1.6, 1.2);
+
     /// The four column widths of a `width`-wide row, in order.
     ///
     /// A zero-flex column gets zero width — that is the plain list's hidden rel-path cell.
@@ -130,17 +140,32 @@ pub enum RowEvent {
         /// Row index into the caller's listing.
         ix: usize,
     },
+    /// The key-carrying twin of [`Self::Activate`]: a Size Tree row the page does not hold was
+    /// double-clicked (design §6), and the shell resolves the key through `Tab::row_by_key`.
+    ActivateKey {
+        /// The row's `Tab::row_key`.
+        key: String,
+    },
     /// A selection-changing click.
     Select {
-        /// Row index.
+        /// Row index in the **visual** order — what `RowOrder::key_at` and `Selection::apply`
+        /// address rows with, headers and tree indents included (`file_pane::row_event` owns the
+        /// two-index-space rule).
         ix: usize,
         /// How.
         kind: SelKind,
     },
     /// Right-click on a row (`Some(ix)`) or on the background (`None`).
     Context {
-        /// Row index, or `None` for the empty area below the rows.
+        /// Listing row index, or `None` for the empty area below the rows.
         ix: Option<usize>,
+        /// Where to anchor the menu.
+        at: Pos2,
+    },
+    /// The key-carrying twin of [`Self::Context`], for a tree row the page does not hold.
+    ContextKey {
+        /// The row's `Tab::row_key`.
+        key: String,
         /// Where to anchor the menu.
         at: Pos2,
     },
@@ -151,10 +176,34 @@ pub enum RowEvent {
         /// The group's key (its listing-relative directory, `""` for the listing root).
         key: String,
     },
+    /// A Size Tree row's fold triangle was clicked (`docs/size-tree-design.md` §10).
+    ///
+    /// Keyed, not indexed: the node's own row is a `TreeRow` and its subtree's visibility is a
+    /// property of its **key**, so a fold survives the re-sort that the fold itself causes.
+    NodeToggle {
+        /// The node's key in tab coordinates (`""` folds the root row's whole subtree).
+        key: String,
+    },
+    /// A Size Tree `… and N more items in <name>` row was clicked (`docs/size-tree-design.md` §11).
+    ///
+    /// Keyed like [`RowEvent::NodeToggle`] and for the same reason — the row is not in the listing,
+    /// so an index would name somebody else's file. The key is the **node** whose listing is
+    /// truncated, not the more row's own synthetic key.
+    LoadMoreNode {
+        /// The node whose next page to read.
+        key: String,
+    },
     /// A drag started on this row (plan row: `DndGrab{ix}`; step 9 owns the payload).
     DndGrab {
         /// Row index.
         ix: usize,
+    },
+    /// The key-carrying twin of [`Self::DndGrab`]: a drag out of a Size Tree row the page does not
+    /// hold. No listing index rides along, so `Tab::drag_row` — a *dock* hint about the grabbed
+    /// page row — stays unset for it, exactly as it does for a tree row that is a page row's twin.
+    DndGrabKey {
+        /// The row's `Tab::row_key`.
+        key: String,
     },
 }
 

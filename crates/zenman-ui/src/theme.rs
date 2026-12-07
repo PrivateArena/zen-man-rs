@@ -52,6 +52,18 @@ pub struct Tokens {
     pub active_pane_border: Color32,
     /// A grouped flat listing's header fill: `rgba(33, 37, 52, 0.4)` (`file-list.css:230`).
     pub group_header_bg: Color32,
+    /// The **track** of a Size Tree row's share bar (§10): the whole size cell, so the bar's filled
+    /// part has an edge to be measured against. A dark neutral, and translucent on purpose — the
+    /// cell sits over the row's own fill, which is the selection tint on a selected row, and an
+    /// opaque track would erase the state the user is acting on.
+    pub tree_bar_bg: Color32,
+    /// …and the **filled** part: `share × cell.width()` of the track, painted under the size text.
+    /// The [`Self::accent`] blue at ~38 % — the hue the shell already spends on "this is the thing
+    /// you are looking at", and the one that survives both the selection tint and the hover fill.
+    /// Not [`Self::warning`]: amber is every folder glyph on screen, and a bar in it would compete
+    /// with the rows it is measuring; not a new green either, because [`Self::success`] already
+    /// means "a job finished" and a size is not a verdict.
+    pub tree_bar: Color32,
     /// The `⚠ Loading limited…` banner's wash: `rgba(240, 178, 50, 0.05)` (`file-list.css:124`).
     pub banner_bg: Color32,
     /// The hot-edge marker an auto-hidden sidebar leaves where its docked edge would be: the
@@ -402,6 +414,14 @@ pub struct Tokens {
     pub row_icon_gap: f32,
     /// The width a group header gives its `▶`/`▼` toggle.
     pub group_arrow_width: f32,
+    /// One indent step of a Size Tree row (`docs/size-tree-design.md` §10): how far the icon and
+    /// the name move right per level. Equal to [`Self::group_arrow_width`] by intent — a level of
+    /// tree and a triangle are the same width, so the two modes' text starts on the same pixel.
+    pub tree_indent: f32,
+    /// The width a Size Tree row gives its fold triangle. The design calls it `tree_twisty`; the
+    /// field is spelled like its sibling `group_arrow_width`, because the two are the same measure
+    /// of the same control and a reader must be able to see that.
+    pub tree_twisty_width: f32,
     /// Rows built beyond the viewport in each direction (`file-list.js:127`, `const buffer = 5`).
     pub overscan_rows: usize,
     /// The height of the `⚠️ Loading limited…` banner (`file-list.js:120`, `warningHeight = 80`).
@@ -454,6 +474,8 @@ impl Tokens {
             active_pane_border: Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 102),
             menu_shadow: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 128),
             group_header_bg: Color32::from_rgba_unmultiplied(0x21, 0x25, 0x33, 102),
+            tree_bar_bg: Color32::from_rgba_unmultiplied(0x95, 0x9b, 0xa4, 30),
+            tree_bar: Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 96),
             banner_bg: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 13),
             autohide_edge: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 96),
             autohide_edge_hot: Color32::from_rgba_unmultiplied(0xf0, 0xb2, 0x32, 224),
@@ -593,6 +615,8 @@ impl Tokens {
             row_icon_size: 16.0,
             row_icon_gap: 10.0,
             group_arrow_width: 16.0,
+            tree_indent: 16.0,
+            tree_twisty_width: 16.0,
             overscan_rows: 5,
             header_row_height: 30.0,
             load_more_height: 80.0,
@@ -633,6 +657,11 @@ impl Tokens {
             menu_shadow: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 64),
             disabled_text: Color32::from_rgba_unmultiplied(0x5c, 0x63, 0x70, 110),
             group_header_bg: Color32::from_rgba_unmultiplied(0xc9, 0xcd, 0xd8, 102),
+            // The same two ideas at the light palette's own strengths: 12 % of the shell's grey
+            // for a track that is a groove and not a stripe, and the light `accent_hover` blue at
+            // ~28 % so a filled bar stays under the dark size text rather than behind it.
+            tree_bar_bg: Color32::from_rgba_unmultiplied(0x5c, 0x63, 0x70, 32),
+            tree_bar: Color32::from_rgba_unmultiplied(0x4a, 0x56, 0xd6, 72),
             banner_bg: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 13),
             autohide_edge: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 96),
             autohide_edge_hot: Color32::from_rgba_unmultiplied(0xc2, 0x8a, 0x1d, 224),

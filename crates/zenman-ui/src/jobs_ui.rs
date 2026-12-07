@@ -202,7 +202,21 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                     // `set_page` is not used because it also resets the scroller's load-more
                     // latch, which this path has never touched.
                     tab.sizes.clear();
+                    tab.sizes_partial.clear();
                     tab.sizes_stale = true;
+                    // …and the two halves `set_page` owes besides the map, which this bypass used to
+                    // skip. **The stamp:** §7's rule is that a page swap invalidates the cached
+                    // order, and this site did not write it — the observable mask is that the line
+                    // above sets `sizes_stale`, `refresh_stale_sizes` runs later in the same logic
+                    // pass (before `tick_size_trees`, so before any order is rebuilt) and
+                    // `resolve_tab_sizes` ends with `note_sizes_changed` on **every** return path,
+                    // for every tab of every pane, shown or not. So the order *was* stamped, by a
+                    // second site one call away — "not yet broken" rather than "correct", and the
+                    // unit test `a_page_swapped_by_route_stamps_the_tree_like_set_page_does` calls
+                    // `route` alone, where nothing else is left to do it. (The other half — the
+                    // §15 root forget — runs below the path-adoption check, with its own note on
+                    // why it sits there.)
+                    tab.tree.invalidate();
                     // The reload keeps what still exists (plan F21); keys are listing-relative paths.
                     tab.prune_selection();
                 }
@@ -210,8 +224,22 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                 if tab.path != path {
                     // A page for another path is a race the correlation rule exists to ignore —
                     // but `path` here is the truth of what was listed, so keep the tab honest.
+                    // And a tab that moved has a folder it did not have: the tree's keys are
+                    // spelled against the root it is leaving, so they go with it (§12's reset,
+                    // the same one `navigate_to` makes).
                     tab.path = path;
+                    tab.tree.reset();
                 }
+                // §15 step 5's **root half** — “forget the opened nodes the fresh listing no
+                // longer names” (B2), which nothing else in the crate does for the tab's own
+                // folder. It sits *after* the adoption check above on purpose: the question
+                // “which opened nodes does this page not name?” is only meaningful against the
+                // tree that is answering for this path. On the adoption branch the reset just
+                // discarded every node, so the forget is a no-op there; running it *before* the
+                // adoption (as it used to) decided the question against the OLD root's tree and
+                // let `reset()` clean up the mistake by accident — harmless, but a reader had to
+                // re-derive that. Same page, same tree, same answer as before on the normal path.
+                tab.forget_gone_root_children();
                 tab.error = None;
                 if let Some(pane) = jobs.by_origin.get(&origin).and_then(|s| s.pane)
                     && let Some(p) = model.panes.get_mut(&pane)
@@ -337,13 +365,24 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
             // which is only true of the layers that ask the mirror again). `mark_sizes_stale` is the
             // test that reaches it: "a tab that can show a row for this path".
             //
-            // Archive stores are skipped: a member's `host_abs` is the *container*, and §1.8 keeps
-            // archive rows out of the map altogether — marking on it would re-read an unrelated
-            // host page every time a zip is touched.
+            // Archive stores are skipped, twice over: a member's `host_abs` is the *container*, and
+            // §1.8 keeps archive rows out of the size map altogether — marking on it would re-read
+            // an unrelated host page every time a zip is touched. The Size Tree queue sits inside
+            // the same guard for that reason and its own: a member is never a *node* of a tree, and
+            // the mode is refused on an archive tab in the first place.
             if !matches!(path.store, zenman_core::path::VfsKind::Archive { .. })
                 && let Some(abs) = path.host_abs()
             {
                 model.mark_sizes_stale(&abs);
+                // …and the **node** mark, the third question one `DirChanged` answers. `mark_stale`
+                // asks "who *lists* `path`, or something inside it?", and a Size Tree tab showing
+                // `path` as an opened node answers no — it lists `path`'s parent. That tab has rows
+                // on screen for the directory that just changed: the deleted file is still painted,
+                // the new one is missing, and no size pass fixes either (§2's "a row painted is a
+                // row the engine believes" is about rows as well as numbers). The queue is drained
+                // by `ZenApp::refresh_stale_tree_nodes`, which reads only the nodes that are
+                // actually open; an event naming a folder nobody opened answers nothing here.
+                model.mark_tree_stale(&abs);
             }
         }
         EngineEvent::ClipboardChanged { .. } => {
@@ -383,7 +422,7 @@ mod tests {
     use zenman_core::entry::DirPage;
     use zenman_core::events::JobPayload;
     use zenman_core::jobs::JobOutcome;
-    use zenman_core::path::FsPath;
+    use zenman_core::path::{AbsPath, FsPath};
     use zenman_core::store::config::PaneSlot;
 
     fn model_with_tab() -> (AppModel, TabId, Origin) {
@@ -446,6 +485,124 @@ mod tests {
         assert!(tab.entries.is_complete());
         assert!(tab.pending.is_empty(), "the spinner's owner is cleared");
         assert_eq!(model.tab_at((PaneSlot::Left, 1)).expect("other").total, 0);
+    }
+
+    /// [`model_with_tab`]'s tab, turned into a **Size Tree** with `beta` open and an order that has
+    /// just been rebuilt — the stamp is **off**, so anything that reads `tree.is_dirty()` after a
+    /// `route` was written by the event under test and by nothing else.
+    #[must_use]
+    fn size_tree_model_with_an_open_node() -> (AppModel, TabId, Origin) {
+        let (mut model, id, origin) = model_with_tab();
+        let tab = model.tab_at_mut((PaneSlot::Left, 0)).expect("tab");
+        tab.flat = crate::state::FlatMode::SizeTree;
+        tab.tree.note_kids(
+            "beta".into(),
+            crate::state::TreeKids::new(std::sync::Arc::new(Vec::new()), 0, None),
+        );
+        assert!(tab.tree.take_dirty(), "`note_kids` stamps, as it does");
+        (model, id, origin)
+    }
+
+    /// A directory row of a page being handed to `route`.
+    #[must_use]
+    fn dir_entry(name: &str) -> zenman_core::entry::FileEntry {
+        zenman_core::entry::FileEntry {
+            name: name.into(),
+            is_dir: true,
+            is_symlink: false,
+            size: 4096,
+            mod_time: None,
+            mode: String::new(),
+            rel_path: String::new(),
+            depth: 0,
+            files_count: None,
+        }
+    }
+
+    /// The job slot [`size_tree_model_with_an_open_node`]'s tab is waiting on.
+    #[must_use]
+    fn list_slot(id: TabId, origin: Origin, n: u64) -> JobSlot {
+        JobSlot {
+            id: zenman_core::jobs::JobId(n),
+            origin,
+            kind: JobKind::List,
+            label: "listing".into(),
+            pane: Some(PaneSlot::Left),
+            tab: Some(id),
+            frac: 0.0,
+            spinner: true,
+            live: true,
+        }
+    }
+
+    #[test]
+    fn a_page_swapped_by_route_stamps_the_tree_like_set_page_does() {
+        // F1. The `DirPageReady` swap is the *other* door a root page comes through, and it used to
+        // do five of `set_page`'s writes and skip the tree's two. This one is the stamp: the page
+        // still names `beta`, so nothing is forgotten and the *only* thing that may stamp is the
+        // swap itself — which `set_page` has always done and this site did not.
+        let (mut model, id, origin) = size_tree_model_with_an_open_node();
+        let mut jobs = JobsUi::default();
+        jobs.by_origin.insert(origin, list_slot(id, origin, 9));
+        let page = std::sync::Arc::new(DirPage {
+            path: FsPath::ROOT,
+            entries: vec![dir_entry("beta")],
+            cursor: zenman_core::cursor::Cursor(1),
+            has_more: false,
+            total_count: 1,
+            loaded_so_far: 1,
+        });
+        route(
+            &mut jobs,
+            &mut model,
+            EngineEvent::DirPageReady {
+                origin,
+                path: FsPath::ROOT,
+                page,
+            },
+        );
+        let tab = model.tab_at((PaneSlot::Left, 0)).expect("tab");
+        assert!(
+            tab.tree.kids("beta").is_some(),
+            "the page names `beta`, so nothing is forgotten here"
+        );
+        assert!(
+            tab.tree.is_dirty(),
+            "the swap replaced the root's children, so the cached order is wrong now: §7's \
+             page-swap stamp, which `set_page` writes and this site did not"
+        );
+    }
+
+    #[test]
+    fn a_page_swapped_by_route_forgets_the_opened_folder_the_page_lost() {
+        // B2's second door: the same site installs the page, so the same site owes §15 step 5's
+        // root half — the opened nodes a complete fresh listing does not name.
+        let (mut model, id, origin) = size_tree_model_with_an_open_node();
+        let mut jobs = JobsUi::default();
+        jobs.by_origin.insert(origin, list_slot(id, origin, 10));
+        let page = std::sync::Arc::new(DirPage {
+            path: FsPath::ROOT,
+            entries: vec![dir_entry("gamma")],
+            cursor: zenman_core::cursor::Cursor(1),
+            has_more: false,
+            total_count: 1,
+            loaded_so_far: 1,
+        });
+        route(
+            &mut jobs,
+            &mut model,
+            EngineEvent::DirPageReady {
+                origin,
+                path: FsPath::ROOT,
+                page,
+            },
+        );
+        let tab = model.tab_at((PaneSlot::Left, 0)).expect("tab");
+        assert!(
+            tab.tree.kids("beta").is_none(),
+            "a complete page that does not name the opened folder is the evidence that it is gone"
+        );
+        assert!(tab.tree.is_dirty(), "and the order goes stale with it");
     }
 
     #[test]
@@ -514,6 +671,18 @@ mod tests {
         }
         assert_eq!(model.stale.len(), 1, "three events, one queued reload");
         assert!(model.stale.contains(&id));
+        // The same coalescing on the Size Tree's queue: one directory in, one re-fetch out. The
+        // tab here is not in the mode, so the pass that drains it opens nothing — but the queue is
+        // what the pass is promised, and §15 step 5's "three events name it" case lives here.
+        assert_eq!(
+            model.tree_stale.iter().collect::<Vec<_>>(),
+            vec![&AbsPath::from_path("/").expect("abs")],
+            "three events, one queued directory"
+        );
+        assert!(
+            model.take_tree_stale().len() == 1,
+            "and it drains in one pass"
+        );
         assert_eq!(model.take_stale(), vec![id]);
         assert!(
             model.stale.is_empty(),

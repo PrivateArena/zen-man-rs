@@ -873,9 +873,16 @@ impl FileBrowser {
                         out = out.or(picked);
                     }
                 }
-                // This list never emits them: no right-click menu, no groups, no drags in a picker.
+                // This list never emits them: no right-click menu, no groups, no drags in a
+                // picker, and no Size Tree (a picker lists folders, it does not size them). The
+                // key-carrying twins included — a picker has no tree and never resolves a key.
                 RowEvent::Context { .. }
+                | RowEvent::ContextKey { .. }
+                | RowEvent::ActivateKey { .. }
+                | RowEvent::DndGrabKey { .. }
                 | RowEvent::GroupToggle { .. }
+                | RowEvent::NodeToggle { .. }
+                | RowEvent::LoadMoreNode { .. }
                 | RowEvent::DndGrab { .. } => {}
             }
         }

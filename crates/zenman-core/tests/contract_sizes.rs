@@ -29,6 +29,7 @@
 
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ use zenman_core::services::dirs::{
 use zenman_core::services::sizes::SizeService;
 use zenman_core::session::{Receipt, Session, SessionPaths};
 use zenman_core::store::config::ZenConfig;
-use zenman_core::store::sizes::{F_FROM_CACHE, F_SUBTREE_KNOWN, SizeKey, SizeRecord};
+use zenman_core::store::sizes::{F_FROM_CACHE, F_PARTIAL, F_SUBTREE_KNOWN, SizeKey, SizeRecord};
 
 /// The four directory rows of [`tree`], in the order §12 promises.
 const PRE_ORDER: [&str; 4] = ["root", "root/docs", "root/docs/z", "root/docs-backup"];
@@ -790,5 +791,100 @@ fn a_fresh_walk_forgets_its_key_its_subtree_and_its_ancestor_chain() {
          (§2: `--` is always preferred to a stale number)"
     );
 
+    scratch::remove_tree(&base).expect("clean up");
+}
+
+// ------------------------------------------------------------------- §12/D10: `dir_size_records`
+
+/// [`Session::dir_sizes`] is the projection: `(bytes, files)`, the pair a listing's size cell
+/// renders. [`Session::dir_size_records`] is the same batch in the row the store actually holds,
+/// **flags included** — and the flags are the half a Size Tree cannot do without: §10's `~` is
+/// [`F_PARTIAL`], and §12's "is the picture complete?" is [`F_SUBTREE_KNOWN`].
+///
+/// Mirrors [`a_walked_subtree_is_credited_and_scanned_from_the_rows`]'s walk, on a tree with one
+/// unreadable directory added, so a real `F_PARTIAL` row exists to lose:
+#[test]
+fn the_record_batch_keeps_the_flags_the_size_batch_projects_away() {
+    let base = scratch::create("contract-sizes-records");
+    let root = tree(&base);
+    // A directory the walk cannot read: it gets its own `0/0` row, flagged partial, and it drags
+    // the `F_SUBTREE_KNOWN` promise off every ancestor (§8.2, §8.5).
+    let noread = node(&root, "root/noread");
+    std::fs::create_dir_all(noread.as_path()).expect("the unreadable directory");
+    std::fs::write(noread.as_path().join("hidden.bin"), vec![b'x'; 100]).expect("a file");
+    std::fs::set_permissions(noread.as_path(), std::fs::Permissions::from_mode(0o000))
+        .expect("chmod the fixture directory");
+    let session = open_session(&base);
+    cold_walk(&session, &root);
+
+    // Both batches, the same two paths, the same order.
+    let docs = node(&root, "root/docs");
+    let refs = [&noread, &docs];
+    let records = session.dir_size_records(&refs);
+    let sizes = session.dir_sizes(&refs);
+    assert_eq!(
+        records.len(),
+        refs.len(),
+        "one answer per question, in the order they were asked"
+    );
+    // The projection claim, checked row for row rather than asserted in a comment: `dir_sizes` is
+    // `dir_size_records(..).map(SizeRecord::sizes)`, so the number the two agree on is one answer.
+    let projected: Vec<_> = records
+        .clone()
+        .into_iter()
+        .map(|row| row.map(SizeRecord::sizes))
+        .collect();
+    assert_eq!(
+        projected, sizes,
+        "the same rows, projected — the two facades cannot disagree about a total"
+    );
+
+    // The unreadable row: a `0/0` total, and the flag that says it is a **lower bound**.
+    let partial = records[0].expect("`noread` got a row even though it could not be read (§8.5)");
+    assert_eq!(
+        (partial.bytes, partial.files),
+        (0, 0),
+        "the bytes it could not see are not in the total"
+    );
+    assert!(
+        partial.has_flag(F_PARTIAL),
+        "and the row says so — the flag `FileSizes` has no field for: {:?}",
+        sizes[0]
+    );
+    assert!(
+        !partial.has_flag(F_SUBTREE_KNOWN),
+        "an unreadable directory cannot promise its children have rows"
+    );
+    // The readable sibling: a clean row, the same number out of both facades.
+    let clean = records[1].expect("`docs` was walked");
+    assert_eq!((clean.bytes, clean.files), (110, 2), "the tree's `docs`");
+    assert!(
+        !clean.has_flag(F_PARTIAL),
+        "a whole walk is not a lower bound"
+    );
+    assert_eq!(
+        sizes[1],
+        Some(clean.sizes()),
+        "…and both facades agree on its number"
+    );
+    // The root: partial *and* not known, because the loss propagates (§8.2) — the exact pair of
+    // flags §8.4's gate reads through `size_subtree_known`, and the reason one walk of an
+    // unreadable tree never becomes a walk per frame.
+    let root_record = session.dir_size_records(&[&root])[0].expect("the root has its own row");
+    assert!(
+        root_record.has_flag(F_PARTIAL),
+        "the root's total is a lower bound"
+    );
+    assert!(
+        !session.size_subtree_known(&root),
+        "and the picture is not complete: the flag the Size Tree's gate is built on"
+    );
+    // A path nobody measured answers `None` in both shapes, never a zero.
+    let missing = node(&root, "root/no-such-directory");
+    assert_eq!(session.dir_size_records(&[&missing]), vec![None]);
+    assert_eq!(session.dir_sizes(&[&missing]), vec![None]);
+
+    std::fs::set_permissions(noread.as_path(), std::fs::Permissions::from_mode(0o755))
+        .expect("restore the mode so the tree can be reaped");
     scratch::remove_tree(&base).expect("clean up");
 }

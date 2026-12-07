@@ -37,8 +37,8 @@ use crate::keymap::consume_key;
 use egui::widgets::text_edit::TextEditState;
 
 use crate::state::{
-    DropTarget, FlatMode, GroupId, GroupTarget, GroupVerb, RenameEditor, Selection, Tab, TabId,
-    TabSelKind,
+    DropTarget, FlatMode, GroupId, GroupTarget, GroupVerb, RenameEditor, Selection, SizeTree, Tab,
+    TabId, TabSelKind, TreeRow, TreeShared, TreeSrc,
 };
 use crate::theme::Tokens;
 use crate::widgets::entry_row::{self, SelectionState, SizeLookup};
@@ -64,10 +64,28 @@ pub enum PaneCommand {
         /// Index into the listing, not the visual order.
         ix: usize,
     },
+    /// The key-carrying twin of [`Self::Open`] (`docs/size-tree-design.md` §6): a row the tree
+    /// shows but the page does not hold has no listing index, so the double-click on one names it
+    /// by its [`Tab::row_key`] and the shell resolves it through [`Tab::row_by_key`] before running
+    /// the *same* body the index form runs.
+    OpenKey {
+        /// The row's [`Tab::row_key`], page row or deep tree row alike.
+        key: String,
+    },
     /// Right-click, on a row or on the background.
     Context {
         /// The row under the cursor, `None` for the empty area.
         ix: Option<usize>,
+        /// Where the menu should open.
+        at: Pos2,
+    },
+    /// The key-carrying twin of [`Self::Context`] (design §6): raised by a right-click on a tree
+    /// row the page does not hold. The shell resolves the key through [`Tab::row_by_key`] for the
+    /// menu's `on_dir`/`on_run` facts and folds the row into the selection exactly the way the
+    /// index form does — an unselected deep row is selected by its right-click.
+    ContextKey {
+        /// The row's [`Tab::row_key`].
+        key: String,
         /// Where the menu should open.
         at: Pos2,
     },
@@ -115,6 +133,25 @@ pub enum PaneCommand {
     SetFlat(FlatMode),
     /// One more page (`LoadMore` in the plan row).
     LoadMore,
+    /// A Size Tree node's triangle was clicked and the fold it opens has **no children listed yet**
+    /// (§3's decision D1: the children come from a plain listing of that folder, fetched on the
+    /// first fold-out). The pane asks the shell because the shell owns the `Session`:
+    /// [`apply_events`] can change view state and cannot read a directory. One command, so one click
+    /// is one fold with the children appearing in the frame after it — not a fold now and a fetch
+    /// that no longer has a reason to run.
+    FoldNode {
+        /// The node's key in tab coordinates (§5.1). Never `""`: the root's children are the page.
+        key: String,
+        /// `true` when the click *opens* the node (which is the only case this command is sent in,
+        /// and the field the shell folds to).
+        expand: bool,
+    },
+    /// §11's `… and N more items in <name>` row was clicked: read that node's next page and append
+    /// it to its listing. The row disappears when the engine stops handing back a cursor.
+    LoadMoreNode {
+        /// The node whose listing is truncated — the more row's [`TreeRow::parent`].
+        key: String,
+    },
     /// Every remaining row (Go's `loadMoreFiles(paneId, true)`).
     LoadAll,
     /// Re-read the directory (`F5`).
@@ -168,11 +205,28 @@ pub enum PaneCommand {
         /// Index into the listing.
         ix: usize,
     },
+    /// The key-carrying twin of [`Self::BeginDrag`] (design §6): a drag out of a tree row the page
+    /// does not hold. The payload rule is the index form's — a row inside the selection drags the
+    /// whole selection, a row outside it drags only itself — and `selection_fs` walks
+    /// [`Tab::all_rows`], so a deep selection answers deep paths.
+    BeginDragKey {
+        /// The row's [`Tab::row_key`].
+        key: String,
+    },
     /// A drag was released over a **directory row** — Go's `if (isDir)` drop (`file-list.js:320-322`).
     DropInto {
         /// The directory row that was dropped on.
         ix: usize,
         /// <kbd>Ctrl</kbd> was held, which forces a copy (the port's addition; Go reads no modifier).
+        copy: bool,
+    },
+    /// The key-carrying twin of [`Self::DropInto`]: a drop onto a deep folder row. The target
+    /// directory is that row's own path ([`Tab::row_abs`]), which is the whole point — the drop
+    /// goes *into* the folder the pointer is on, not next to it.
+    DropIntoKey {
+        /// The directory row's [`Tab::row_key`].
+        key: String,
+        /// <kbd>Ctrl</kbd> held at release, as in the index form.
         copy: bool,
     },
     /// A drag was released on the pane's own background: `DropIntent::PasteInto{pane}` in the dock's
@@ -185,6 +239,23 @@ pub enum PaneCommand {
     CommitRename {
         /// Index into the listing — the row the editor was drawn over.
         ix: usize,
+        /// What was typed.
+        name: String,
+    },
+    /// The key-carrying twins of [`Self::BeginRename`]-style arming and of [`Self::CommitRename`]
+    /// (design §6): <kbd>F2</kbd> already arms by key (`start_rename` reads the selection), so
+    /// [`Self::BeginRenameKey`] is the seam the same arm gets for a named row, and
+    /// [`Self::CommitRenameKey`] is what the editor sends when the row it sits on is a tree row
+    /// the page does not hold.
+    BeginRenameKey {
+        /// The row's [`Tab::row_key`].
+        key: String,
+    },
+    /// …and the commit: resolve the key through [`Tab::row_by_key`], then run the index form's
+    /// body unchanged.
+    CommitRenameKey {
+        /// The row's [`Tab::row_key`] — the same string [`Tab::rename_target`] holds.
+        key: String,
         /// What was typed.
         name: String,
     },
@@ -491,7 +562,12 @@ impl Hold {
     }
 }
 
-/// One row of the visual order: a listing row, or a group header.
+/// One row of the visual order: a listing row or a group header.
+///
+/// A Size Tree tab has **no** entry here: its frame order is [`crate::state::TreeShared::order`],
+/// built on the stamp, and `RowOrder` borrows `VisualRowRef::Node` out of that plus
+/// [`crate::state::TreeShared::rows`] — a per-frame `VisualRow::Node` slot per tree row was the
+/// rev 2.1 review's B5 (three `Vec`s of them per frame), and the `Tree` kind now allocates none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualRow {
     /// `ix` indexes [`DirPage::entries`].
@@ -505,17 +581,41 @@ pub enum VisualRow {
     },
 }
 
+/// Which of the three orders a frame is showing, and therefore which of its two arenas a visual
+/// index addresses. Replaces the `grouped: bool` the two-kind days had: a Size Tree tab is neither
+/// the page's own order nor the group index, and a bool cannot say that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderKind {
+    /// One visual row per loaded entry, the engine's order (`FlatMode::Off` and the flat modes'
+    /// ungrouped renders, which is what [`crate::state::FlatMode::SizeTree`] hands the engine).
+    Plain,
+    /// The page's rows with the group headers interleaved (`FlatMode::Grouped`).
+    Grouped,
+    /// The tab's cached tree order (`FlatMode::SizeTree`, `docs/size-tree-design.md` §7).
+    Tree,
+}
+
 /// One frame's visual order: the rows the pane shows, in the sequence the user sees.
 ///
 /// It owns an `Arc` clone of the page — never a copy of it — plus, in the grouped case, the
 /// header/entry index built once per frame from the loaded page. That index is O(loaded rows), and
 /// loaded rows are bounded by the flat-walk cap (`Limits::flat_walk_cap`, Go's 10 000), which is why
 /// it cannot be driven by an arbitrary directory size.
+///
+/// A Size Tree frame adds the third case, and it is the one that *cannot* be built per frame: a
+/// fully expanded tree is thousands of rows of `String` pairs, so the order is cached on the tab and
+/// this struct clones the `Arc` it lives behind ([`crate::state::TreeShared`], §7). The `tree` handle
+/// is a refcount bump for every mode — a non-tree tab clones the process-wide empty shared state,
+/// which allocates nothing — so a row can be resolved to its entry without reaching back into the
+/// tab that is not borrowed here.
 #[derive(Clone, Debug)]
 pub struct RowOrder {
     page: Arc<DirPage>,
     rows: Vec<VisualRow>,
-    grouped: bool,
+    kind: OrderKind,
+    /// The tab's shared tree state: the cached frame order (`order`) and the rows it indexes
+    /// (`rows`), plus the opened nodes a [`crate::state::TreeSrc::Kids`] row's entry lives in.
+    tree: Arc<TreeShared>,
 }
 
 impl RowOrder {
@@ -523,27 +623,48 @@ impl RowOrder {
     #[must_use]
     pub fn build(tab: &Tab) -> Self {
         let page = Arc::clone(&tab.entries);
-        if tab.flat != FlatMode::Grouped {
+        if tab.flat == FlatMode::SizeTree {
+            let tree = tab.tree.shared();
             return Self {
                 page,
+                // §7 as amended by rev 2.2: the **frame order itself** is cached — it is
+                // [`TreeShared::order`], written on the same stamp as the rows by
+                // [`crate::state::SizeTree::set_rows`] — so a Tree frame builds no `Vec` at all:
+                // one `Arc` clone plus a length, and `get`/`entry_at`/`key_at` borrow
+                // `tree.order[ix]` + `tree.rows[..]`. Before this, every frame spent a
+                // `VisualRow` slot per tree row here, three times a frame — a ~1.9 MB fresh
+                // allocation per frame on a 20 000-row expanded tree, exactly what "allocates
+                // nothing" forbade. Pinned by
+                // `a_tree_frame_borrows_the_cached_order_and_builds_no_rows_vec`.
                 rows: Vec::new(),
-                grouped: false,
+                kind: OrderKind::Tree,
+                tree: Arc::clone(tree),
+            };
+        }
+        if tab.flat == FlatMode::Grouped {
+            return Self {
+                page,
+                rows: group_index(&tab.entries.entries, &tab.collapsed_groups),
+                kind: OrderKind::Grouped,
+                tree: SizeTree::empty_shared(),
             };
         }
         Self {
             page,
-            rows: group_index(&tab.entries.entries, &tab.collapsed_groups),
-            grouped: true,
+            rows: Vec::new(),
+            kind: OrderKind::Plain,
+            tree: SizeTree::empty_shared(),
         }
     }
 
-    /// Rows on screen, headers included.
+    /// Rows on screen, headers and tree rows included.
     #[must_use]
     pub fn len(&self) -> usize {
-        if self.grouped {
-            self.rows.len()
-        } else {
-            self.page.entries.len()
+        match self.kind {
+            OrderKind::Plain => self.page.entries.len(),
+            // The cached frame order's own length — no Vec was built to count.
+            OrderKind::Tree => self.tree.order.len(),
+            OrderKind::Grouped => self.rows.len(),
         }
     }
 
@@ -553,60 +674,152 @@ impl RowOrder {
         self.len() == 0
     }
 
+    /// The cached tree row a visual index shows, `None` for any other kind of row. The one place
+    /// the frame index is turned back into its `TreeRow`, so the identity between the two orders
+    /// lives here and nowhere else: `order[ix]` says **which** cached row visual row `ix` shows,
+    /// and `rows[..]` owns it (§7 — the frame borrowed both, it copied neither).
+    #[must_use]
+    fn tree_row(&self, ix: usize) -> Option<&TreeRow> {
+        let node = *self.tree.order.get(ix)? as usize;
+        self.tree.rows.get(node)
+    }
+
     /// The visual row at `ix`, borrowed. `None` past the end — the plain order has one row per
-    /// listing entry, the grouped one has headers too.
+    /// listing entry, the grouped one has headers too, and the tree's rows live in the tab's cached
+    /// order rather than in either.
     ///
     /// It used to hand back a `VisualRow::Entry(usize::MAX)` sentinel for the plain order, which any
     /// caller that trusted it would have turned into an out-of-bounds listing index; the borrowed
     /// enum says what it means and costs nothing.
     #[must_use]
     pub fn get(&self, ix: usize) -> Option<VisualRowRef<'_>> {
-        if self.grouped {
-            match *self.rows.get(ix)? {
+        match self.kind {
+            OrderKind::Plain => (ix < self.page.entries.len()).then_some(VisualRowRef::Entry(ix)),
+            OrderKind::Grouped => match *self.rows.get(ix)? {
                 VisualRow::Entry(entry_ix) => Some(VisualRowRef::Entry(entry_ix)),
                 VisualRow::Group { ref key, count } => Some(VisualRowRef::Group { key, count }),
-            }
-        } else {
-            (ix < self.page.entries.len()).then_some(VisualRowRef::Entry(ix))
+            },
+            OrderKind::Tree => self.tree_row(ix).map(VisualRowRef::Node),
         }
     }
 
-    /// The listing index a visual row shows, `None` for a header.
+    /// The **listing** index a visual row shows — the index [`PaneCommand::Open`] and friends
+    /// address the page with.
+    ///
+    /// `None` for anything the page does not hold: a group header, the tree's synthetic root row,
+    /// and a deep node whose entry lives in an opened node's listing rather than in the page (§6).
+    /// It answers `None` and not a wrong number on purpose, because every consumer of this index
+    /// (`row_event` → `PaneCommand::Open`/`Context`/`BeginDrag`) indexes `tab.entries` with it, and
+    /// a stale or invented one opens the wrong file. The key-carrying commands are Step 4's.
     #[must_use]
     pub fn entry_ix(&self, ix: usize) -> Option<usize> {
-        if self.grouped {
-            match *self.rows.get(ix)? {
+        match self.kind {
+            OrderKind::Plain => (ix < self.page.entries.len()).then_some(ix),
+            OrderKind::Grouped => match *self.rows.get(ix)? {
                 VisualRow::Entry(entry_ix) => Some(entry_ix),
                 VisualRow::Group { .. } => None,
+            },
+            OrderKind::Tree => {
+                let row = self.tree_row(ix)?;
+                // §11's `… and N more` row owns no entry and no listing slot, like the root row.
+                if row.is_more {
+                    return None;
+                }
+                match row.src {
+                    TreeSrc::Page(entry_ix) => Some(entry_ix),
+                    TreeSrc::Root | TreeSrc::Kids(_) => None,
+                }
             }
-        } else {
-            (ix < self.page.entries.len()).then_some(ix)
         }
     }
 
-    /// The entry a visual row shows, `None` for a header.
+    /// The entry a visual row shows, `None` for a header and for the tree's root row.
+    ///
+    /// A tree row resolves through its own [`TreeSrc`] (§7's arena handle): the page for a root
+    /// child, the owning node's listing for a deeper one, nothing for the synthetic root. No search,
+    /// no allocation, and no clone of either listing.
     #[must_use]
     pub fn entry_at(&self, ix: usize) -> Option<&FileEntry> {
-        self.entry_ix(ix)
-            .and_then(|entry_ix| self.page.entries.get(entry_ix))
+        if self.kind != OrderKind::Tree {
+            return self
+                .entry_ix(ix)
+                .and_then(|entry_ix| self.page.entries.get(entry_ix));
+        }
+        let row = self.tree_row(ix)?;
+        if row.is_more {
+            // A label, not a row of the listing (§11): no entry, ever, whatever `src` says.
+            return None;
+        }
+        match row.src {
+            TreeSrc::Page(entry_ix) => self.page.entries.get(entry_ix),
+            // The row's *owner*, which is the listing its entry was read from — not necessarily
+            // the row it is indented under (the orphan rule, `size_tree`'s `reparent`).
+            TreeSrc::Kids(entry_ix) => self
+                .tree
+                .kids
+                .get(&row.parent)
+                .and_then(|kids| kids.entries.get(entry_ix)),
+            TreeSrc::Root => None,
+        }
     }
 
     /// The selection key of a visual row — `None` for a group header, which is not selectable
-    /// (Go's `getOrderedSelectablePaths`, `file-list.js:451-471`, skips headers too).
+    /// (Go's `getOrderedSelectablePaths`, `file-list.js:451-471`, skips headers too), and `None`
+    /// for the size tree's **root row** for the same reason in the other direction: its key is
+    /// `""`, which is the fold-all key (§5.3) and not a row the shell can name. A `Some("")` here
+    /// would put an unresolvable key in [`Selection`] and make the row look selected to nothing.
+    ///
+    /// A tree row's key is the string [`Tab::row_key`] answers for its entry, borrowed out of
+    /// `tree.rows[ix].key` — which is why this method and [`RowOrder::get`] borrow `&self` and not
+    /// the page: the row is the key's owner, and `Selection::apply` stores that key.
     #[must_use]
     pub fn key_at(&self, ix: usize) -> Option<&str> {
-        self.entry_at(ix).map(Tab::row_key)
+        match self.get(ix)? {
+            // Neither the synthetic root row (whose key is the fold-all key, `""`) nor §11's
+            // `… and N more` row (which names a *page* and not a file) is selectable, and
+            // `ZenApp::move_cursor` skips a row this answers `None` for — which is the whole of
+            // "the keyboard cursor never stops on a more row".
+            VisualRowRef::Node(row) if row.is_root || row.is_more => None,
+            VisualRowRef::Node(row) => Some(row.key.as_str()),
+            VisualRowRef::Entry(_) => Some(Tab::row_key(self.entry_at(ix)?)),
+            VisualRowRef::Group { .. } => None,
+        }
     }
 
     /// The selected rows' names, in display order — the status bar's tooltip, and the fix to Go's
     /// insertion-ordered `Array.from(set)` (`file-list.js:569`).
+    ///
+    /// A tree row's name comes from the row, not from an entry: the root row has none, and a deep
+    /// row's is the same string the row paints.
     #[must_use]
     pub fn selected_names(&self, sel: &Selection) -> Vec<String> {
         (0..self.len())
-            .filter_map(|ix| self.entry_at(ix))
-            .filter(|entry| sel.contains(Tab::row_key(entry)))
-            .map(|entry| entry.name.clone())
+            .filter_map(|ix| {
+                let (key, name, _) = self.row_label(ix)?;
+                sel.contains(key).then(|| name.to_string())
+            })
             .collect()
+    }
+
+    /// One row's selection key and display name, **borrowed** — `None` for a row that can be
+    /// neither selected nor named (a group header, and the size tree's root row, which has no key
+    /// the shell can resolve, §6).
+    ///
+    /// Both halves live as long as `self`: the tree row's come from `tree.rows[ix]` and the entry
+    /// row's from the page, which is exactly why [`Self::key_at`] borrows `&self` too. The status bar
+    /// asks this of every row of the listing **every frame**, so nothing here may allocate: a frame
+    /// that selects nothing clones no key and no name.
+    fn row_label(&self, ix: usize) -> Option<(&str, &str, bool)> {
+        match self.get(ix)? {
+            VisualRowRef::Node(row) => {
+                (!row.is_root).then_some((row.key.as_str(), row.name.as_str(), row.is_dir))
+            }
+            VisualRowRef::Entry(_) => {
+                let entry = self.entry_at(ix)?;
+                Some((Tab::row_key(entry), entry.name.as_str(), entry.is_dir))
+            }
+            VisualRowRef::Group { .. } => None,
+        }
     }
 
     /// The selected rows as the status bar's hover list wants them — the name, the class the glyph
@@ -619,6 +832,11 @@ impl RowOrder {
     /// answer for every row the engine had a cache row for. A directory nobody has walked is
     /// unknown, and the bar says so with `None` — the same `--` the row above it prints.
     ///
+    /// A Size Tree row answers from [`TreeRow::bytes`] instead of asking the map again: the row's
+    /// number *is* the cache's answer, resolved once by the order builder (§7), and joining the path
+    /// a second time per selected row would both cost a `AbsPath` and risk disagreeing with the
+    /// number the row above it is showing.
+    ///
     /// `tab` is the listing these rows belong to: the path of a row is the tab's directory plus the
     /// row's `rel_path`, which is a question only the tab can answer correctly (a `RowOrder` index
     /// is a *visual* row, and the order can be the grouped one).
@@ -630,25 +848,46 @@ impl RowOrder {
         limit: usize,
     ) -> Vec<crate::panels::status_bar::StatusItem> {
         (0..self.len())
-            .filter_map(|ix| self.entry_at(ix))
-            .filter(|entry| sel.contains(Tab::row_key(entry)))
-            .take(limit)
-            .map(|entry| crate::panels::status_bar::StatusItem {
-                name: entry.name.clone(),
-                is_dir: entry.is_dir,
-                size: if entry.is_dir {
-                    tab.row_abs(entry)
-                        .as_ref()
-                        .and_then(|path| tab.sizes.get(path))
-                        .map(|sizes| sizes.bytes)
-                } else {
-                    u64::try_from(entry.size).ok()
-                },
+            .filter_map(|ix| {
+                let (key, name, is_dir) = self.row_label(ix)?;
+                if !sel.contains(key) {
+                    return None;
+                }
+                let size = match self.get(ix)? {
+                    VisualRowRef::Node(row) => row.bytes,
+                    VisualRowRef::Entry(_) => {
+                        let entry = self.entry_at(ix)?;
+                        if entry.is_dir {
+                            tab.row_abs(entry)
+                                .as_ref()
+                                .and_then(|path| tab.sizes.get(path))
+                                .map(|sizes| sizes.bytes)
+                        } else {
+                            // The same one rule every other reader of `entry.size` applies (F8:
+                            // `size_cell`, `size_tree::row_size`, `dialogs/properties`): the wire's
+                            // "no size" is a negative, and it is a **0-byte file** here too — a
+                            // status bar that said `--` under a row that said `0 B` is the same
+                            // two-readings-of-one-file defect, one panel further on.
+                            Some(u64::try_from(entry.size.max(0)).unwrap_or(u64::MAX))
+                        }
+                    }
+                    VisualRowRef::Group { .. } => None,
+                };
+                Some(crate::panels::status_bar::StatusItem {
+                    name: name.to_string(),
+                    is_dir,
+                    size,
+                })
             })
+            .take(limit)
             .collect()
     }
 
     /// The keys of every selectable row, in display order.
+    ///
+    /// A Size Tree contributes every row its tab can name — the root row excluded, because
+    /// [`Self::key_at`] says a row with no nameable key is not selectable — so the tree's deep rows
+    /// are in the list that `Ctrl+A` and the search reveal walk.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         (0..self.len())
@@ -664,6 +903,13 @@ impl RowOrder {
     /// to be turned back into an index here, against the rows of *this* frame. The answer is a
     /// **listing** index, because that is what [`PaneCommand::Context`]'s `ix` carries (see
     /// [`row_event`], which is the other producer of the same command).
+    ///
+    /// A Size Tree's deep rows are deliberately not searched: their key names a row the page does
+    /// not hold, so there is no listing index to answer, and `None` here is what keeps a held
+    /// release on a deep row from opening the *page's* same-named row's menu instead. The debt
+    /// path answers them through [`PaneCommand::ContextKey`] (Step 4's key-carrying twin), which
+    /// is what the `None` always pointed at — see [`AppModel::show`]'s debt block and
+    /// [`RowOrder::has_key`].
     #[must_use]
     pub fn entry_ix_of_key(&self, key: &str) -> Option<usize> {
         self.page
@@ -671,11 +917,19 @@ impl RowOrder {
             .iter()
             .position(|entry| Tab::row_key(entry) == key)
     }
+
+    /// `true` when some row of **this frame's order** answers `key` — the existence test that
+    /// tells "a Size Tree row still on screen, owed its menu" from "a row that is gone, owed
+    /// nothing". Linear like [`Self::entry_ix_of_key`], and only ever called on a debt frame.
+    #[must_use]
+    pub fn has_key(&self, key: &str) -> bool {
+        (0..self.len()).any(|ix| self.key_at(ix) == Some(key))
+    }
 }
 
-/// [`VisualRow`] without the `String`: what [`RowOrder::get`] answers, borrowing the group key out
-/// of the order instead of cloning it per painted row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// [`VisualRow`] without the `String`: what [`RowOrder::get`] answers, borrowing the group key and
+/// the tree row out of the order instead of cloning them per painted row.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VisualRowRef<'a> {
     /// `ix` indexes [`DirPage::entries`].
     Entry(usize),
@@ -686,6 +940,8 @@ pub enum VisualRowRef<'a> {
         /// Rows under the header.
         count: usize,
     },
+    /// A Size Tree row, borrowed out of the tab's cached order (`RowOrder`'s `Arc`, §7).
+    Node(&'a TreeRow),
 }
 
 /// The group index of a flat listing.
@@ -834,18 +1090,39 @@ pub fn show(
         }
         return out;
     }
+    // The cached order is **not** rebuilt here. §7's rule is that the paint path is a reader, and
+    // Step 3 moved the one `size_tree::refresh` call to the logic pass —
+    // `ZenApp::logic::tick_size_trees`, right after `refresh_stale_sizes`, whose answers are the
+    // reason most rebuilds happen. A pane that rebuilt on the stamp would still be cheap; a pane
+    // that rebuilt on the stamp *and* on the click is where a stale index starts painting the wrong
+    // file, so the logic pass owns it and `RowOrder::build` below only ever clones the `Arc`.
     let order = RowOrder::build(model.tab);
     // The banner is painted *after* the scroller, so the scroller must leave its space: a
     // `has_more` pane reserves [`Tokens::load_more_height`] and the banner lands inside it.
     // Unreserved, the banner falls off the bottom of the window, where its buttons sit under
     // later-allocated chrome and eat nothing (plan §9.2 step 8: last-allocated rect wins).
-    let reserve = if model.tab.has_more {
-        tokens.load_more_height
-    } else {
-        0.0
-    };
+    // Two lines can be owed at the bottom of the pane, and each reserves a band of its own: Go's
+    // paging banner, and §8.6's `measuring sizes…` notice. They are independent — a Size Tree tab
+    // whose root page is truncated *and* whose walk is running shows both, one above the other —
+    // so the reservation is a sum and not an `if`/`else`, which is what keeps the list's height
+    // honest when both are up.
+    let paging = model.tab.has_more;
+    // The walk is the pane's, so is the wait: any size job this tab asked for counts, which is the
+    // same set `measure_size` files on and `jobs_ui` clears (`docs/size-tree-design.md` §8.6: no new
+    // progress widget, the job strip already says which job is running).
+    let measuring = model.tab.flat == FlatMode::SizeTree && !model.tab.pending_size.is_empty();
+    let mut reserve = 0.0;
+    if paging {
+        reserve += tokens.load_more_height;
+    }
+    if measuring {
+        reserve += tokens.load_more_height;
+    }
     let list_height = (ui.available_height() - reserve).max(tokens.row_height);
-    let is_grid = model.tab.view == ViewMode::Grid;
+    // A Size Tree tab draws **list** rows even when its view is Grid (§10): the mode's whole
+    // content is the indent, the triangle and the bar, and a tile has no left edge to put any of
+    // them on. The tab's `view` is untouched, so leaving the mode restores the grid it left.
+    let is_grid = model.tab.view == ViewMode::Grid && model.tab.flat != FlatMode::SizeTree;
     let list = ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
         if is_grid {
             grid(ui, model, tokens)
@@ -925,6 +1202,9 @@ pub fn show(
     if model.tab.has_more {
         banner(ui, model, tokens, &mut out);
     }
+    if measuring {
+        measuring_note(ui, tokens);
+    }
     // Allocated **last**: the banner's buttons came earlier and are narrower, so the band cannot eat
     // them, and every row rect is above `bg`'s top edge by construction.
     let background = ui.interact(bg, ui.scope_id().with("pane-background"), Sense::click());
@@ -952,20 +1232,32 @@ pub fn show(
     // row is gone, in which case there is nothing to menu. A debt with no key is the band's, which
     // has no row to lose.
     if let Some(owed) = model.hold.owed.take()
-        && !out
-            .iter()
-            .any(|command| matches!(command, PaneCommand::Context { .. }))
+        && !out.iter().any(|command| {
+            matches!(
+                command,
+                PaneCommand::Context { .. } | PaneCommand::ContextKey { .. }
+            )
+        })
     {
-        let ix = match owed.key.as_deref() {
-            None => Some(None),
-            Some(key) => order.entry_ix_of_key(key).map(Some),
+        // The live pointer is where the button came up; the debt's own position is the last one
+        // the row reported (the press position, if the hand did not move), which is the fallback
+        // for a frame that names no pointer at all.
+        let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(owed.at);
+        // Resolve the key against **this** frame: the page's index form while the page holds the
+        // row (the pre-Step-4 behaviour, unchanged), the key-carrying form for a Size Tree row
+        // the order still shows, and nothing for a row that has gone.
+        let command = match owed.key.as_deref() {
+            None => Some(PaneCommand::Context { ix: None, at }),
+            Some(key) => match order.entry_ix_of_key(key) {
+                Some(ix) => Some(PaneCommand::Context { ix: Some(ix), at }),
+                None => order.has_key(key).then(|| PaneCommand::ContextKey {
+                    key: key.to_string(),
+                    at,
+                }),
+            },
         };
-        if let Some(ix) = ix {
-            // The live pointer is where the button came up; the debt's own position is the last one
-            // the row reported (the press position, if the hand did not move), which is the fallback
-            // for a frame that names no pointer at all.
-            let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(owed.at);
-            out.push(PaneCommand::Context { ix, at });
+        if let Some(command) = command {
+            out.push(command);
         }
     }
     out
@@ -1051,7 +1343,15 @@ pub fn band_at(whole: Rect, share: f32) -> (Rect, Rect) {
 /// locally (`PaneCommand::Sort` → [`Tab::resort`]), which is what keeps the scroll position.
 fn header_row(ui: &mut Ui, model: &PaneModel<'_>, tokens: &Tokens, out: &mut Vec<PaneCommand>) {
     let columns = columns_of(model.tab.flat);
-    let sort = model.tab.sort;
+    // §9: in a Size Tree the arrow describes **the tree's** order, which lives in `tab.tree` and is
+    // the number `size_tree::build` sorted by. Reading `tab.sort` here would draw an arrow over a
+    // queue that is not in that order. The command emitted is still `Sort(column)`; `run_command`
+    // routes it back to the same field this reads.
+    let sort = if model.tab.flat == FlatMode::SizeTree {
+        model.tab.tree.sort()
+    } else {
+        model.tab.sort
+    };
     let (row_rect, _) = ui.allocate_at_least(
         egui::vec2(ui.available_width(), tokens.header_row_height),
         egui::Sense::hover(),
@@ -1135,6 +1435,9 @@ fn header_row(ui: &mut Ui, model: &PaneModel<'_>, tokens: &Tokens, out: &mut Vec
 pub fn columns_of(flat: FlatMode) -> RowColumns {
     match flat {
         FlatMode::Off => RowColumns::LIST,
+        // The tree's own table (`docs/size-tree-design.md` §10): no rel-path column, because the
+        // indentation says what it said, and a wider size cell, because the share bar lives there.
+        FlatMode::SizeTree => RowColumns::TREE,
         FlatMode::Mixed | FlatMode::MixedNoFolders | FlatMode::Grouped => RowColumns::FLAT,
     }
 }
@@ -1350,6 +1653,9 @@ fn paint_row(
     facts: &RowFacts<'_>,
     tokens: &Tokens,
 ) -> Option<RowEvent> {
+    if let Some(VisualRowRef::Node(_)) = order.get(ix) {
+        return paint_node_row(ui, hit, ix, order, tab, facts, tokens);
+    }
     let Some(entry) = order.entry_at(ix) else {
         // A group header row.
         let Some(VisualRowRef::Group { key, count }) = order.get(ix) else {
@@ -1401,7 +1707,160 @@ fn paint_row(
         info
     });
     let _ = key;
-    row_event(hit, entry_ix, facts.watch.swallow)
+    row_event(hit, ix, entry_ix, facts.watch.swallow)
+}
+
+/// Draw one **Size Tree** row and read its click (`docs/size-tree-design.md` §10).
+///
+/// The row is painted from the cached [`TreeRow`] and, where it has one, from its entry; the events
+/// are the interesting half, and they are read out of the row's *own* response rather than from a
+/// second interaction rect, because in this egui fork "decoration that allocates a rect over an
+/// interactive one steals the click" (see the band's note in [`show`]). The triangle is therefore
+/// geometry, not a widget: [`entry_row::twisty_rect`] says where it is, and the press position the
+/// row's response already reports says whether the click belonged to it.
+fn paint_node_row(
+    ui: &mut Ui,
+    hit: &RowHit<'_>,
+    ix: usize,
+    order: &RowOrder,
+    tab: &Tab,
+    facts: &RowFacts<'_>,
+    tokens: &Tokens,
+) -> Option<RowEvent> {
+    let Some(VisualRowRef::Node(node)) = order.get(ix) else {
+        return None;
+    };
+    if node.is_more {
+        return paint_more_row(ui, hit, node, tokens);
+    }
+    let entry = order.entry_at(ix);
+    let path = entry.and_then(|e| tab.row_abs(e));
+    let sel = row_state(path.as_ref(), tab.sel.contains(&node.key), facts.cut);
+    let twisty = entry_row::twisty_rect(hit.rect, node.depth, tokens);
+    let hot = hit.response.hovered()
+        && ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| twisty.contains(p));
+    entry_row::paint_tree_row(
+        ui,
+        hit,
+        entry_row::TreeSpec {
+            row: node,
+            entry,
+            sel,
+            twisty_hot: hot,
+            // The keyed rename editor owns this row's name cell, indent and all — the same deal
+            // [`is_renaming`] strikes with a list row (Step 4).
+            renaming: entry.is_some_and(|entry| is_renaming(tab, entry)),
+        },
+        &hit.metrics.columns,
+        tokens,
+    );
+    // One a11y node per row, labelled with the name and nothing about the indent — the same rule
+    // the listing rows keep, and the reason `query_all_by_label("a1.txt")` still finds one node.
+    let name = node.name.clone();
+    hit.response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::Button);
+        info.label = Some(name.as_str().into());
+        info
+    });
+    // Where the press *started*, which is what `interact_pointer_pos` reports — the same read
+    // [`hold_sight`] makes. A press that began on the triangle belongs to the fold and to nothing
+    // else: it must not also select, open, or start a drag out of the row.
+    //
+    // `node.has_children` is the *painter's* question (`paint_twisty` returns at once without it),
+    // and the hit test has to ask it too or the two disagree: the `tree_twisty_width` px a file
+    // row, or a listed-empty folder, reserves at its indent hold no triangle at all, and a press
+    // there was swallowed as a fold that folds nothing — a dead strip the width of the triangle
+    // down the left of every childless row, which selected nothing and opened nothing.
+    let on_twisty = node.has_children
+        && hit
+            .response
+            .interact_pointer_pos()
+            .is_some_and(|p| twisty.contains(p));
+    if on_twisty {
+        return hit.response.clicked().then(|| RowEvent::NodeToggle {
+            key: node.key.clone(),
+        });
+    }
+    node_row_event(hit, ix, order, facts.watch.swallow)
+}
+
+/// Draw one `… and N more items in <name>` row (§11) and read its click.
+///
+/// Its click is the *row's*, not a triangle's: the whole row is the target, because there is no
+/// number to press. It carries the **node's** key (`TreeRow::parent`, the node whose listing the
+/// engine truncated) rather than the row's own synthetic key, because that is the folder the shell
+/// has to read.
+fn paint_more_row(
+    ui: &mut Ui,
+    hit: &RowHit<'_>,
+    node: &TreeRow,
+    tokens: &Tokens,
+) -> Option<RowEvent> {
+    entry_row::paint_more_row(ui, hit, node, &hit.metrics.columns, tokens);
+    let name = node.name.clone();
+    hit.response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::Button);
+        info.label = Some(name.as_str().into());
+        info
+    });
+    hit.response.clicked().then(|| RowEvent::LoadMoreNode {
+        key: node.parent.clone(),
+    })
+}
+
+/// A tree row's own click, in the two index spaces the pane speaks: [`RowEvent::Select`] carries
+/// the **visual** row (which is what [`RowOrder::key_at`] and [`Selection::apply`] range over), and
+/// the commands that address the page carry the **listing** index — which only a root child has.
+///
+/// A deep row's double-click, right-click and drag answer the **key-carrying** twins (design §6:
+/// `OpenKey`, `ContextKey`, `BeginDragKey`), so a row the tree shows is a row the shell can act on;
+/// the page rows keep the index forms untouched, because every other mode — and every existing
+/// test — asserts on those.
+fn node_row_event(
+    hit: &RowHit<'_>,
+    ix: usize,
+    order: &RowOrder,
+    swallow: bool,
+) -> Option<RowEvent> {
+    let listing = order.entry_ix(ix);
+    // The row's own key, cheap to take only on the frames that need it: `entry_at` answers a deep
+    // row's entry, and `row_key` of it is the string `row_by_key` resolves back.
+    let deep_key = |order: &RowOrder| {
+        order
+            .entry_at(ix)
+            .map(|entry| Tab::row_key(entry).to_string())
+    };
+    if hit.response.double_clicked() {
+        return match listing {
+            Some(ix) => Some(RowEvent::Activate { ix }),
+            None => deep_key(order).map(|key| RowEvent::ActivateKey { key }),
+        };
+    }
+    if hit.response.secondary_clicked() {
+        if swallow {
+            return None;
+        }
+        let at = hit.response.interact_pointer_pos().unwrap_or(hit.rect.min);
+        return match listing {
+            Some(ix) => Some(RowEvent::Context { ix: Some(ix), at }),
+            None => deep_key(order).map(|key| RowEvent::ContextKey { key, at }),
+        };
+    }
+    if hit.response.clicked() {
+        return Some(RowEvent::Select {
+            ix,
+            kind: SelKind::from_modifiers(&hit.modifiers),
+        });
+    }
+    if hit.response.drag_started_by(egui::PointerButton::Primary) {
+        return match listing {
+            Some(ix) => Some(RowEvent::DndGrab { ix }),
+            None => deep_key(order).map(|key| RowEvent::DndGrabKey { key }),
+        };
+    }
+    None
 }
 
 /// `true` when the rename editor is armed on this row.
@@ -1417,25 +1876,44 @@ fn is_renaming(tab: &Tab, entry: &zenman_core::entry::FileEntry) -> bool {
 
 /// The row's own click, before the pane interprets it.
 ///
+/// `visual` is the row's index in the **visual** order and `listing` its index in the page; the two
+/// differ the moment headers are interleaved (`Grouped`) or the tree owns the row. The split is not
+/// cosmetic — it is the two consumers the pane has always had:
+///
+/// * [`RowEvent::Select`] carries the **visual** index, because `apply_events` feeds it straight to
+///   [`Selection::apply`] with `RowOrder::key_at` — a visual-addressed lookup. It used to be handed
+///   the listing index here, which is the same number only in a plain list: in `Grouped` every row
+///   below a header resolved to the row *above* its headers' worth, so a click selected the wrong
+///   row (or a header, which answers no key at all and selected nothing) by the number of headers
+///   above it — a pre-existing bug the Size Tree work found, whose tree rows already passed the
+///   visual index through [`node_row_event`].
+/// * `Activate`/`Context`/`DndGrab` keep the **listing** index, because `PaneCommand::Open{ix}` and
+///   friends address `tab.entries` with it.
+///
 /// `swallow` is the hold's answer to the click that ends a fired gesture: the row was held long
 /// enough to be measured, so it must not also be the row whose menu pops up (§11.1).
 #[must_use]
-pub fn row_event(hit: &RowHit<'_>, ix: usize, swallow: bool) -> Option<RowEvent> {
+pub fn row_event(
+    hit: &RowHit<'_>,
+    visual: usize,
+    listing: usize,
+    swallow: bool,
+) -> Option<RowEvent> {
     if hit.response.double_clicked() {
-        return Some(RowEvent::Activate { ix });
+        return Some(RowEvent::Activate { ix: listing });
     }
     if hit.response.secondary_clicked() {
         if swallow {
             return None;
         }
         return Some(RowEvent::Context {
-            ix: Some(ix),
+            ix: Some(listing),
             at: hit.response.interact_pointer_pos().unwrap_or(hit.rect.min),
         });
     }
     if hit.response.clicked() {
         return Some(RowEvent::Select {
-            ix,
+            ix: visual,
             kind: SelKind::from_modifiers(&hit.modifiers),
         });
     }
@@ -1444,7 +1922,7 @@ pub fn row_event(hit: &RowHit<'_>, ix: usize, swallow: bool) -> Option<RowEvent>
     // the hold does for 1.5 s while the hand is still. `drag_started_by` is the same flag with the
     // button asked (`response.rs:460`).
     if hit.response.drag_started_by(egui::PointerButton::Primary) {
-        return Some(RowEvent::DndGrab { ix });
+        return Some(RowEvent::DndGrab { ix: listing });
     }
     None
 }
@@ -1461,7 +1939,9 @@ fn apply_events(
         match event {
             RowEvent::Select { ix, kind } => sel.apply(kind, ix, order.len(), |i| order.key_at(i)),
             RowEvent::Activate { ix } => out.push(PaneCommand::Open { ix }),
+            RowEvent::ActivateKey { key } => out.push(PaneCommand::OpenKey { key }),
             RowEvent::Context { ix, at } => out.push(PaneCommand::Context { ix, at }),
+            RowEvent::ContextKey { key, at } => out.push(PaneCommand::ContextKey { key, at }),
             RowEvent::LoadMore => out.push(PaneCommand::LoadMore),
             RowEvent::GroupToggle { key } => {
                 // A group header is pure view state: it toggles here, no command needed.
@@ -1469,15 +1949,70 @@ fn apply_events(
                     model.tab.collapsed_groups.insert(key);
                 }
             }
+            RowEvent::NodeToggle { key } => {
+                // The fold is pure view state, exactly like a group's (§10): it toggles here, and the
+                // folded order shows up next frame — `toggle` stamps the cached order dirty, and the
+                // rebuild is on the stamp, not on the click.
+                //
+                // One case is not view state: opening a node whose children nobody has read yet.
+                // Those children are a `read_dir` (§3's D1), and `apply_events` has a tab and no
+                // `Session` — so the *fetch* leaves as a command and the fold rides along with it,
+                // which is what makes one click one fold with children in the next frame. A node
+                // that is already listed — which is every node after the first fold-out, and every
+                // fold-back — takes the toggle below and costs the engine nothing.
+                if needs_children(model.tab, &key) {
+                    // The node has never been listed, so the click *opens* it — which is not what
+                    // `toggle` would have done: an unlisted directory is painted expanded (§5.4's
+                    // "unknown" is not an answer to "is it folded", and `has_children` is true), so
+                    // a literal toggle would have *folded* a node that had nothing to hide, and the
+                    // user's first click on a folder would have done nothing at all. §14's test 5
+                    // is the case: one click, one listing, children on screen next frame.
+                    out.push(PaneCommand::FoldNode { key, expand: true });
+                } else {
+                    model.tab.tree.toggle(&key);
+                }
+            }
+            RowEvent::LoadMoreNode { key } => out.push(PaneCommand::LoadMoreNode { key }),
             RowEvent::DndGrab { ix } => {
                 // Which row the grab started on (the dock's own drag protocol still reads this), and
                 // step 10c's file drag, whose payload the shell derives from the selection.
                 model.tab.drag_row = Some(ix);
                 out.push(PaneCommand::BeginDrag { ix });
             }
+            RowEvent::DndGrabKey { key } => {
+                // A deep row has no listing slot to record, and `drag_row` is a *page* hint the
+                // dock reads; the payload comes from the selection, which is keyed (§6).
+                out.push(PaneCommand::BeginDragKey { key });
+            }
         }
     }
     model.tab.sel = sel;
+}
+
+/// Does opening this node need a listing the tab does not have?
+///
+/// The three refusals are the three ways a click that looks like a fold is not a fetch: the root
+/// (its children *are* the page, §3), a node that has been listed before (fold-out, fold-back,
+/// fold-out again — the second time costs **zero** engine calls, which is §14's test 5), and an
+/// archive tab, whose members have no host path for `Session::page_dir` to list (§B.4: the triangle
+/// never appears there, and this is the guard behind the triangle). A row that is not a directory
+/// answers `false` because a file's triangle is never painted — checked anyway, so a geometry bug
+/// cannot turn a file row into a `read_dir` on its own name.
+fn needs_children(tab: &Tab, key: &str) -> bool {
+    if key.is_empty() || tab.flat != FlatMode::SizeTree {
+        return false;
+    }
+    if matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. }) {
+        return false;
+    }
+    if tab.tree.kids(key).is_some() {
+        return false;
+    }
+    tab.tree
+        .shared()
+        .rows
+        .iter()
+        .any(|row| row.key == key && row.is_dir && !row.is_more)
 }
 
 /// The `! Loading limited…` banner (`file-list.js:179-190`, `file-list.css:115-146`).
@@ -1538,6 +2073,33 @@ fn banner(ui: &mut Ui, model: &PaneModel<'_>, tokens: &Tokens, out: &mut Vec<Pan
                     }
                 },
             );
+            ui.advance_cursor_after_rect(whole);
+        });
+}
+
+/// §8.6's notice line: `measuring sizes…`, in [`banner`]'s shape and none of its alarm.
+///
+/// The banner's frame is the idiom the pane already owns — a `tokens.banner_bg` band under the rows —
+/// and the two differences are the whole of "informational": no warning stroke, and
+/// [`Tokens::text_muted`] ink instead of [`Tokens::warning`]. It is painted while a size job this tab
+/// asked for is live, so a slow disk is explained instead of mysterious, and it goes away on its own
+/// when the walk lands (`jobs_ui` clears [`crate::state::Tab::pending_size`] on the terminal event).
+fn measuring_note(ui: &mut Ui, tokens: &Tokens) {
+    egui::Frame::new()
+        .fill(tokens.banner_bg)
+        .inner_margin(egui::Margin::symmetric(
+            tokens.cell_padding as i8,
+            tokens.row_pad_y as i8,
+        ))
+        .show(ui, |ui| {
+            let whole = ui.available_rect_before_wrap();
+            crate::widgets::in_rect(ui, whole, egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(
+                    egui::RichText::new("measuring sizes\u{2026}")
+                        .color(tokens.text_muted)
+                        .size(tokens.font_size - 1.0),
+                );
+            });
             ui.advance_cursor_after_rect(whole);
         });
 }
@@ -1620,17 +2182,43 @@ fn drop_target(
     crate::drag_drop::paint_drop_target(ui, tokens, hit.rect);
     if ui.input(|i| i.pointer.any_released()) {
         let copy = ui.input(|i| i.modifiers.ctrl);
+        // A page directory answers the index form, exactly as it always did. A Size Tree directory
+        // the page does not hold has no listing index to drop *into*, so it answers the
+        // key-carrying twin (design §6): the shell resolves the key and pastes into **that**
+        // folder. The `is_dir` gate is the call at the top of this function, which `entry_at`
+        // already answers for deep rows.
         if let Some(ix) = order.entry_ix(visual) {
             out.push(PaneCommand::DropInto { ix, copy });
+        } else if let Some(entry) = order.entry_at(visual) {
+            out.push(PaneCommand::DropIntoKey {
+                key: Tab::row_key(entry).to_string(),
+                copy,
+            });
         }
     }
 }
 
+/// What the rename editor addresses its row with: a page row by **listing index** (the command the
+/// pane has always sent, unchanged), a Size Tree row the page does not hold by **key** (design §6).
+#[derive(Clone, Debug)]
+enum RenameTarget {
+    /// `PaneCommand::CommitRename` — the row is in the page.
+    Listing(usize),
+    /// `PaneCommand::CommitRenameKey` — the row is a tree row, named by its `Tab::row_key`.
+    Key(String),
+}
+
 /// The in-cell rename editor over the row's name cell, and the two keys it owns.
+///
+/// `indent_in_name` puts the field **on** the name the row painted — `0.0` for a list row,
+/// [`entry_row::tree_name_offset`] for a Size Tree row — and `target` says how the commit addresses
+/// the row (by listing index for a page row, by key for a deep one).
+#[allow(clippy::too_many_arguments)] // same shape as `paint_row_overlay`, which it serves
 fn rename_field(
     ui: &mut Ui,
     hit: &RowHit<'_>,
-    entry_ix: usize,
+    indent_in_name: f32,
+    target: RenameTarget,
     editor: &mut RenameEditor,
     sel: SelectionState,
     tokens: &Tokens,
@@ -1646,7 +2234,7 @@ fn rename_field(
     // The editor *is* the name text: the glyph box is the rect [`entry_row::paint_list_row`] painted
     // the name into, and the frame is that box's line height, starting right of the icon the row keeps
     // drawing (`entry_row::rename_rects`, and the test that measures it there).
-    let rects = entry_row::rename_rects(hit.rect, &hit.metrics.columns, tokens);
+    let rects = entry_row::rename_rects(hit.rect, &hit.metrics.columns, indent_in_name, tokens);
     let field = ui
         .put(
             rects.edit,
@@ -1699,10 +2287,16 @@ fn rename_field(
         );
     }
     if enter {
-        out.push(PaneCommand::CommitRename {
-            ix: entry_ix,
-            name: editor.buf.clone(),
-        });
+        match target {
+            RenameTarget::Listing(ix) => out.push(PaneCommand::CommitRename {
+                ix,
+                name: editor.buf.clone(),
+            }),
+            RenameTarget::Key(key) => out.push(PaneCommand::CommitRenameKey {
+                key,
+                name: editor.buf.clone(),
+            }),
+        }
     } else if escape {
         out.push(PaneCommand::CancelRename);
     }
@@ -1745,9 +2339,20 @@ fn paint_row_overlay(
         tab.sel.contains(Tab::row_key(entry)),
         facts.cut,
     );
-    if let Some(ix) = order.entry_ix(visual) {
-        rename_field(ui, hit, ix, editor, sel, tokens, out);
-    }
+    // Step 4: the editor is keyed, so it works on a tree row too. The commit addresses a page row by
+    // its listing index (unchanged) and a deep row by its key, and the field lands **on** the
+    // name: the same `tree_name_offset` the painter indented through, so the indent cannot push
+    // the glyph box under the row's own prefix (`rename_rects` takes the offset from the same
+    // [`entry_row::name_cells`] walk the painter used).
+    let indent = match order.get(visual) {
+        Some(VisualRowRef::Node(node)) => entry_row::tree_name_offset(node.depth, tokens),
+        _ => 0.0,
+    };
+    let target = match order.entry_ix(visual) {
+        Some(ix) => RenameTarget::Listing(ix),
+        None => RenameTarget::Key(editor.key.clone()),
+    };
+    rename_field(ui, hit, indent, target, editor, sel, tokens, out);
 }
 
 /// Keep [`Tab::rename_target`] and the editor in step, and seed a freshly armed one.
@@ -1760,21 +2365,16 @@ fn finish_editor(tab: &mut Tab, editor: &mut Option<RenameEditor>) {
     if editor.as_ref().is_some_and(|e| e.key == key) {
         return;
     }
-    let Some(name) = tab
-        .entries
-        .entries
-        .iter()
-        .find(|entry| Tab::row_key(entry) == key.as_str())
-        .map(|entry| entry.name.clone())
-    else {
+    // The row's name, wherever the tab can find it: the page for a listing row, the opened node
+    // for a deep one (Step 4's keyed rename — `row_by_key` is design §6's resolver and answers
+    // both). A key that names nothing is a stale arming, and the arming goes.
+    let Some(name) = tab.row_by_key(&key).map(|entry| entry.name.clone()) else {
         tab.rename_target = None;
         *editor = None;
         return;
     };
     let taken: Vec<String> = tab
-        .entries
-        .entries
-        .iter()
+        .all_rows()
         .filter(|entry| Tab::row_key(entry) != key.as_str())
         .map(|entry| entry.name.clone())
         .collect();
@@ -1874,6 +2474,95 @@ mod tests {
             "an archive row keeps the selection colour and no dimming"
         );
         assert_eq!(row_state(None, false, Some(&rows)), SelectionState::Normal);
+    }
+
+    /// §7's cost, asserted where it can fail. The old version of this test compared two
+    /// compile-time constants (`size_of::<VisualRow>() < size_of::<TreeRow>()`), which no code
+    /// change could redden. The claim that matters is that **the frame allocates nothing per row**:
+    /// [`RowOrder::build`] for a Tree tab must leave its own `rows` Vec empty — the visual order
+    /// lives on the stamp, in [`crate::state::TreeShared::order`], written by `set_rows` beside the
+    /// rows it indexes — and every accessor must still answer, borrowing the pair. If `build`
+    /// ever grows a `collect()` back, the first assertion reddens; if `order` and `rows` drift,
+    /// the `get(ix)` walk reddens.
+    ///
+    /// (A counting `GlobalAlloc` would measure the same claim end-to-end, but a global allocator
+    /// is one per test binary and cargo runs these tests on threads that share it — the count
+    /// would be every *other* test's allocations too, which is noise, not a gate. The empty-Vec
+    /// assertion is the same fact without the cross-talk.)
+    #[test]
+    fn a_tree_frame_borrows_the_cached_order_and_builds_no_rows_vec() {
+        let entry = |name: &str, is_dir: bool, size: i64| FileEntry {
+            name: name.into(),
+            is_dir,
+            is_symlink: false,
+            size,
+            mod_time: None,
+            mode: String::new(),
+            rel_path: String::new(),
+            depth: 0,
+            files_count: None,
+        };
+        let mut tab = Tab::new(
+            crate::state::TabId(1),
+            FsPath::fs("/data/tree").expect("a fixture path parses"),
+            "tree",
+        );
+        tab.flat = crate::state::FlatMode::SizeTree;
+        tab.set_page(Arc::new(DirPage {
+            entries: vec![
+                entry("big.bin", false, 4000),
+                entry("logs", true, 0),
+                entry("notes.md", false, 20),
+            ],
+            ..crate::state::empty_page(tab.path.clone())
+        }));
+        // The stamp's write: the order the frames will read.
+        crate::panels::size_tree::refresh(&mut tab);
+        let shared = tab.tree.shared().clone();
+        assert!(
+            shared.rows.len() >= 4 && !shared.order.is_empty(),
+            "refresh wrote rows ({}) and the frame order ({})",
+            shared.rows.len(),
+            shared.order.len()
+        );
+        // The frame's build: one `Arc` clone, no `Vec`.
+        let order = RowOrder::build(&tab);
+        assert_eq!(
+            order.len(),
+            shared.order.len(),
+            "the Tree frame's length is the cached order's length"
+        );
+        assert!(
+            order.rows.is_empty(),
+            "a Tree frame built {} visual rows of its own: the per-frame allocation §7 forbids \
+             is back (the order belongs on the stamp, in TreeShared::order)",
+            order.rows.len()
+        );
+        // And borrowing still answers: every visual row resolves through `order[ix]` into
+        // `rows[..]`, keys included, so selection, entry lookup and paint see the same rows the
+        // stamp built.
+        for ix in 0..order.len() {
+            let node = shared.order[ix] as usize;
+            match order.get(ix) {
+                Some(crate::panels::file_pane::VisualRowRef::Node(row)) => {
+                    assert_eq!(row.key, shared.rows[node].key, "visual row {ix}");
+                }
+                other => panic!("visual row {ix} is not a borrowed tree row: {other:?}"),
+            }
+            assert_eq!(
+                order.key_at(ix),
+                (!shared.rows[node].key.is_empty() && !shared.rows[node].is_more)
+                    .then_some(shared.rows[node].key.as_str()),
+                "key_at borrows the cached row's key at visual {ix}"
+            );
+        }
+        // A plain and a Grouped tab are untouched by the caching: `Plain` already built no Vec,
+        // and `Grouped` still builds its bounded one.
+        let mut plain = tab.clone();
+        plain.flat = crate::state::FlatMode::Off;
+        let plain = RowOrder::build(&plain);
+        assert_eq!(plain.len(), 3, "one row per page entry");
+        assert!(plain.rows.is_empty(), "and no Vec for that either");
     }
 
     #[test]

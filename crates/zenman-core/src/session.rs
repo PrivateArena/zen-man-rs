@@ -1433,16 +1433,33 @@ impl Session {
     /// The batch the UI reads a listing's size cells from (§10.2): the same cache answer as
     /// [`Self::cached_dir_sizes`] in the `(bytes, files)` pair the row renders, without the
     /// `AbsPath` the caller already holds. One call per page, never one per row per frame.
+    ///
+    /// This is [`Self::dir_size_records`] with each row projected through [`SizeRecord::sizes`],
+    /// which is exactly what loses the row's `dirs` and `flags` — a caller that has to know whether
+    /// a total is a **lower bound** (`F_PARTIAL`, §12/D10) asks the other question.
     #[must_use]
     pub fn dir_sizes(&self, dirs: &[&AbsPath]) -> Vec<Option<crate::metrics::FileSizes>> {
-        let keys: Vec<SizeKey> = dirs.iter().map(|path| SizeKey::host(path)).collect();
-        let refs: Vec<&SizeKey> = keys.iter().collect();
-        self.inner
-            .sizes
-            .resolve(&refs)
+        self.dir_size_records(dirs)
             .into_iter()
             .map(|row| row.map(SizeRecord::sizes))
             .collect()
+    }
+
+    /// The batch behind [`Self::dir_sizes`], in the `SizeRecord` the store actually holds: bytes,
+    /// file count, descendant-directory count, `walked_at` and the `F_*` flags — no projection.
+    ///
+    /// §12/D10 exists because two of §12's callers can do nothing with a number that has lost its
+    /// flags. The Size Tree paints a lower bound with `~` (`docs/size-tree-design.md` §10), which
+    /// needs [`F_PARTIAL`](crate::store::sizes::F_PARTIAL); and §12's completeness question needs
+    /// [`F_SUBTREE_KNOWN`](crate::store::sizes::F_SUBTREE_KNOWN), which [`Self::size_subtree_known`]
+    /// answers for one root. [`Self::dir_sizes`] is `dir_size_records(..).map(SizeRecord::sizes)`,
+    /// so the two answers cannot disagree about which row they came from — one `SizeService::resolve`
+    /// batch, one store transaction, the same order as the request.
+    #[must_use]
+    pub fn dir_size_records(&self, dirs: &[&AbsPath]) -> Vec<Option<SizeRecord>> {
+        let keys: Vec<SizeKey> = dirs.iter().map(|path| SizeKey::host(path)).collect();
+        let refs: Vec<&SizeKey> = keys.iter().collect();
+        self.inner.sizes.resolve(&refs)
     }
 
     /// §12's Size Tree read: `root` and every directory beneath it that has a row, **pre-order**,

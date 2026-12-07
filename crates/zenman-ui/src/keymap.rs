@@ -212,6 +212,14 @@ pub enum Command {
     MoveUp,
     /// `Down`. **No Go binding.**
     MoveDown,
+    /// `Left` — in a Size Tree tab: fold the cursor's directory, or step the cursor to its parent
+    /// row; in every other mode, **nothing** (`docs/size-tree-design.md` §10/D8: the arrow pair is
+    /// why the two keys were free — nothing in this repo or in Go names either arrow today).
+    FoldNode,
+    /// `Right` — the twin: unfold the cursor's directory (fetching its children on the first
+    /// fold-out, the same path a triangle click takes), or step the cursor to its first child.
+    /// Outside a Size Tree tab: nothing.
+    UnfoldNode,
     /// `Home` — the first row. **No Go binding.**
     MoveTop,
     /// `End` — the last row. **No Go binding.**
@@ -277,6 +285,8 @@ impl Command {
         Self::Quit,
         Self::MoveUp,
         Self::MoveDown,
+        Self::FoldNode,
+        Self::UnfoldNode,
         Self::MoveTop,
         Self::MoveBottom,
         Self::PageUp,
@@ -339,6 +349,8 @@ impl Command {
             Self::Quit => "Quit",
             Self::MoveUp => "Move up",
             Self::MoveDown => "Move down",
+            Self::FoldNode => "Fold folder",
+            Self::UnfoldNode => "Unfold folder",
             Self::MoveTop => "First row",
             Self::MoveBottom => "Last row",
             Self::PageUp => "Page up",
@@ -852,6 +864,11 @@ const TABLE: &[(Command, &[Chord])] = &[
     (Command::Extract, &[Chord::ctrl(Key::E)]),
     (Command::MoveUp, &[Chord::key(Key::ArrowUp)]),
     (Command::MoveDown, &[Chord::key(Key::ArrowDown)]),
+    // Size Tree folding, the Dolphin pair (`size-tree-design` §10/D8): unbound in Go — nothing in
+    // this repo named either arrow before this — and a no-op outside a Size Tree tab, which is
+    // what keeps them safe to take.
+    (Command::FoldNode, &[Chord::key(Key::ArrowLeft)]),
+    (Command::UnfoldNode, &[Chord::key(Key::ArrowRight)]),
     (Command::MoveTop, &[Chord::key(Key::Home)]),
     (Command::MoveBottom, &[Chord::key(Key::End)]),
     (Command::PageUp, &[Chord::key(Key::PageUp)]),

@@ -1096,42 +1096,48 @@ impl SizeService {
         lock(&self.shared.note).clone()
     }
 
-    /// Keys that fell through to a store read so far (the read-path test's assertion).
-    #[cfg(test)]
+    /// Keys that fell through to a store read so far (the read-path test's assertion). Part of
+    /// the diagnostic-counter family (`store_fallback_reads`, [`store_read_txns`](Self::store_read_txns),
+    /// [`durable_commits`](Self::durable_commits), [`lazy_commits`](Self::lazy_commits),
+    /// [`durable_removed_keys`](Self::durable_removed_keys)): all `pub` on one rule, because they
+    /// are the seams a cost/behaviour test counts on — including integration tests outside this
+    /// crate (`tests/size_tree.rs` counts `store_read_txns`).
     #[must_use]
-    pub(crate) fn store_fallback_reads(&self) -> u64 {
+    pub fn store_fallback_reads(&self) -> u64 {
         self.store_fallbacks.load(AtomicOrdering::Acquire)
     }
 
-    /// Read transactions this service opened (F8's bound: a page, not a row).
-    #[cfg(test)]
+    /// Read transactions this service opened (F8's bound: a page, not a row). Also the seam a
+    /// frame-cost test counts on: `Size Tree` §8's pass must not open one per logic frame, and a
+    /// miss in [`lookup`](Self::lookup) is exactly such a transaction. Same family and same rule
+    /// as [`store_fallback_reads`](Self::store_fallback_reads).
     #[must_use]
-    pub(crate) fn store_read_txns(&self) -> u64 {
+    pub fn store_read_txns(&self) -> u64 {
         self.store_txns.load(AtomicOrdering::Acquire)
     }
 
     /// Commits the worker made with the `Immediate` (fsync) policy (§9.3). The policy applied,
     /// counted by the store that applied it; a swapped policy makes this and
-    /// [`lazy_commits`](Self::lazy_commits) disagree with the batch shapes in the tests.
-    #[cfg(test)]
+    /// [`lazy_commits`](Self::lazy_commits) disagree with the batch shapes in the tests. Same
+    /// diagnostic-counter family as [`store_fallback_reads`](Self::store_fallback_reads).
     #[must_use]
-    pub(crate) fn durable_commits(&self) -> u64 {
+    pub fn durable_commits(&self) -> u64 {
         self.shared.durable_commits.load(AtomicOrdering::Acquire)
     }
 
-    /// Commits the worker made with `Durability::None` (upsert-only batches).
-    #[cfg(test)]
+    /// Commits the worker made with `Durability::None` (upsert-only batches). Same family as
+    /// [`store_fallback_reads`](Self::store_fallback_reads).
     #[must_use]
-    pub(crate) fn lazy_commits(&self) -> u64 {
+    pub fn lazy_commits(&self) -> u64 {
         self.shared.lazy_commits.load(AtomicOrdering::Acquire)
     }
 
     /// Rows the store actually deleted across every committed batch: the number §9.3's "~depth
     /// deletes" claim is about, which "rows that remain" cannot distinguish from "nothing was
-    /// attempted".
-    #[cfg(test)]
+    /// attempted". Same diagnostic-counter family as
+    /// [`store_fallback_reads`](Self::store_fallback_reads).
     #[must_use]
-    pub(crate) fn durable_removed_keys(&self) -> u64 {
+    pub fn durable_removed_keys(&self) -> u64 {
         self.shared.removed_keys.load(AtomicOrdering::Acquire)
     }
 

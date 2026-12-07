@@ -21,7 +21,7 @@ use zenman_core::error::CoreError;
 use zenman_core::metrics::FileSizes;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::session::Origin;
-use zenman_core::store::config::SortSpec;
+use zenman_core::store::config::{SortColumn, SortSpec};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,20 +55,38 @@ pub enum FlatMode {
     MixedNoFolders,
     /// Every descendant, files only, grouped under their directory (Go's `grouped`).
     Grouped,
+    /// The size tree: one row per file and directory, indented under its parent, every directory row
+    /// carrying its recursive total with siblings ordered biggest first (`docs/size-tree-design.md` §1).
+    ///
+    /// A **view** mode and not a flat one (§4): its rows come from one plain listing per opened node
+    /// (§3, decision D1), not from a recursive walk, so nothing about the engine's request is recursive
+    /// and nothing about its rows carries a `rel_path` the engine wrote.
+    SizeTree,
 }
 
 impl FlatMode {
     /// The persisted spelling of this mode (`Flat` is "some flat mode", whichever the tab chose).
+    ///
+    /// `SizeTree` answers `List` **on purpose** (§4): the session store has one `view` field and no
+    /// fifth spelling to write, and `ViewMode::Flat` restores through [`FlatMode::from_view`] as
+    /// `Mixed`. A saved Size Tree tab coming back as a whole-tree recursive walk is the surprise this
+    /// refuses to cause, so it comes back as a plain listing of the same folder: the same rows, no
+    /// surprise IO.
     #[must_use]
     pub const fn to_view(self) -> ViewMode {
         match self {
-            Self::Off => ViewMode::List,
+            Self::Off | Self::SizeTree => ViewMode::List,
             Self::Mixed | Self::MixedNoFolders | Self::Grouped => ViewMode::Flat,
         }
     }
 
     /// The live mode a persisted value restores. The stored enum cannot tell the three flat modes
     /// apart, so a migrated session comes back in Go's own default, `mixed`.
+    ///
+    /// `SizeTree` is deliberately **not reachable from here** (§4, §17.1): the wire has one `view`
+    /// field, and any mapping that could produce the tree would have to come from a spelling
+    /// `config.json` has never held. A follow-up that adds one adds the arm; a wrong guess here
+    /// would restore a plain tab as a tree the user never asked for.
     #[must_use]
     pub const fn from_view(view: ViewMode) -> Self {
         match view {
@@ -78,16 +96,22 @@ impl FlatMode {
     }
 
     /// `true` when the listing is recursive, i.e. when rows carry a `rel_path`.
+    ///
+    /// `SizeTree` is `false` (§4): its rows are one plain listing per opened node, so a tree row has
+    /// no engine-written `rel_path`, and every caller of this predicate (`columns_of`, the rel-path
+    /// column, `list_at`'s request) asks "is the walk recursive", which the tree answers "no".
     #[must_use]
     pub const fn is_flat(self) -> bool {
-        !matches!(self, Self::Off)
+        matches!(self, Self::Mixed | Self::MixedNoFolders | Self::Grouped)
     }
 
     /// The navigation bar's recursive-listing rows: `(mode, label, tooltip)`, in Go's own words
     /// (`main.js`'s flat-view dropdown: *mixed*, *mixed_no_folders*, *grouped*) with the mode Go's
-    /// plain listing had and its dropdown could not go back to.
+    /// plain listing had and its dropdown could not go back to. The fifth row is the Size Tree,
+    /// which is this repo's own feature (`docs/size-tree-design.md` §4); the array length is part
+    /// of the type, so `nav_bar::flat_rows` and its overflow twin pick a new row up unchanged.
     #[must_use]
-    pub const fn rows() -> [(Self, &'static str, &'static str); 4] {
+    pub const fn rows() -> [(Self, &'static str, &'static str); 5] {
         [
             (
                 Self::Off,
@@ -109,6 +133,11 @@ impl FlatMode {
                 "Grouped",
                 "The recursive listing, grouped by its own folder",
             ),
+            (
+                Self::SizeTree,
+                "Size Tree",
+                "Size every folder, biggest first, to find what eats the disk",
+            ),
         ]
     }
 
@@ -120,6 +149,7 @@ impl FlatMode {
             Self::Mixed => "mixed",
             Self::MixedNoFolders => "no folders",
             Self::Grouped => "grouped",
+            Self::SizeTree => "size tree",
         }
     }
 
@@ -133,10 +163,16 @@ impl FlatMode {
     /// [`crate::panels::file_pane::RowOrder`] does with it. Sharing the mode therefore shares the
     /// cache entry, which is the parity answer: two panes, one walk. (Core's own `Grouped` arm
     /// behaves the same way; the shell simply never needs to name it.)
+    ///
+    /// `SizeTree` maps to `Off` (§3's decision D1): the tree's root node *is* the tab's plain
+    /// listing, so the mode shares that cache entry too, and a node the user opens costs one
+    /// `readdir` and nothing else. Mapping it to a recursive mode instead would ask the engine for a
+    /// walk whose page the tree then could not complete — a folder whose triangle is missing because
+    /// its children were on page 3 is the broken control D1 rejects.
     #[must_use]
     pub const fn to_core(self) -> zenman_core::services::dirs::FlatMode {
         match self {
-            Self::Off => zenman_core::services::dirs::FlatMode::Off,
+            Self::Off | Self::SizeTree => zenman_core::services::dirs::FlatMode::Off,
             Self::Mixed | Self::Grouped => zenman_core::services::dirs::FlatMode::Mixed,
             Self::MixedNoFolders => zenman_core::services::dirs::FlatMode::MixedNoFolders,
         }
@@ -299,6 +335,27 @@ impl Selection {
         true
     }
 
+    /// The keyed form of [`Self::fold_right_click`] (design §6): a right-click on a row the visual
+    /// order may not even have an index for — a Size Tree row reached by key — applies Go's rule
+    /// unchanged: a key already in the set leaves the set and the range anchor exactly where the
+    /// last click left them (the multi-selection a ctrl-click ladder built is what the menu acts
+    /// on), a key outside it becomes the whole selection *with itself as the anchor*, exactly like
+    /// the index form's unselected branch.
+    ///
+    /// Answers `true` for **every** key, which is the one place the two forms differ and the
+    /// reason the comment used to read the other way round: `fold_right_click` can answer `false`
+    /// because an index the order does not have names nothing, and this form has no row resolver to
+    /// ask — it is handed a key its caller has just resolved. A key that in fact names no row ends
+    /// up in the set until the next prune, which is the same state a click between two reloads can
+    /// leave, and [`Tab::prune_selection`] clears it.
+    pub fn fold_right_click_key(&mut self, key: &str) -> bool {
+        if self.keys.contains(key) {
+            return true;
+        }
+        self.select_key(key);
+        true
+    }
+
     /// Select one key, by name, and make it the range anchor.
     ///
     /// The index-taking [`Self::apply`] is the right seam for a click, because the row the pointer
@@ -344,6 +401,622 @@ impl Selection {
     }
 }
 
+// --------------------------------------------------------------------- size tree (design §5-§7)
+
+/// The key of a node's child in the tab's own coordinates: `parent/name`, or the bare `name` under
+/// the root (`docs/size-tree-design.md` §5.1).
+///
+/// One function because the two spellings have to agree forever: [`SizeTree::note_kids`] writes it
+/// into the child's `rel_path` and [`Tab::row_by_key`] reads it back to find the child.
+/// A second implementation is how a deep row stops resolving — the key that selects a row would
+/// stop being the key that finds it.
+#[must_use]
+pub fn tree_child_key(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// What one opened node of the size tree holds: the children the engine listed for it, and how much
+/// of that node's own listing is still on disk (`docs/size-tree-design.md` §11).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeKids {
+    /// The node's children, `rel_path` rewritten to the child's tree key by [`SizeTree::note_kids`]
+    /// (§5.2). That one rewrite is what makes [`Tab::row_key`], [`Tab::row_fs`] and [`Tab::row_abs`]
+    /// answer correctly for a row that is not on the tab's page, so a deep row is deletable,
+    /// renameable and sizeable with no new key space (§6's "a row the tree shows is a row the tab
+    /// can name").
+    pub entries: Arc<Vec<zenman_core::entry::FileEntry>>,
+    /// The node's child count as the page answered it — the number the `… and N more` row quotes.
+    pub total: usize,
+    /// The engine's next-page cursor for *this* node, `None` when the node is fully loaded (§11).
+    pub next: Option<zenman_core::cursor::Cursor>,
+}
+
+impl TreeKids {
+    /// The children of a node that was just listed.
+    #[must_use]
+    pub fn new(
+        entries: Arc<Vec<zenman_core::entry::FileEntry>>,
+        total: usize,
+        next: Option<zenman_core::cursor::Cursor>,
+    ) -> Self {
+        Self {
+            entries,
+            total,
+            next,
+        }
+    }
+}
+
+/// Where a [`TreeRow`]'s backing entry lives, and at which index — the arena handle §7 asks the
+/// painter for, so a frame indexes instead of searching, **allocating nothing**: each arm answers
+/// "which slice, which index", and a row can be resolved to its entry without an allocation.
+///
+/// The index is only meaningful for the rows built from the *current* listings, which is the reason
+/// every change to those listings stamps [`SizeTree::dirty`] (§7): a stale index is a row of the
+/// wrong file, which is worse than no row at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeSrc {
+    /// No entry at all: the synthetic root row (§5's step 5 of the order builder) is the tab's own
+    /// folder, which has no backing [`zenman_core::entry::FileEntry`] and resolves through
+    /// [`Tab::path`] instead.
+    Root,
+    /// `tab.entries.entries[n]` — a root child, from the tab's own plain listing (§3: the root
+    /// node's listing *is* the page, so entering the mode costs no IO).
+    Page(usize),
+    /// `tab.tree.shared().kids[&row.parent].entries[n]` — a child of an opened node, `n` addressing
+    /// it inside *its own* owner's listing ([`TreeRow::parent`], even for the re-parented
+    /// rows [`crate::panels::size_tree`] attaches to a surviving ancestor).
+    Kids(usize),
+}
+
+/// One row of the tree's cached visual order (`docs/size-tree-design.md` §6).
+///
+/// A row is *data*, not a question: the painter reads `bytes`/`share`/`depth` straight off it and
+/// never touches the size map, the engine or the allocator (§7), which is the whole reason the order
+/// is built on a stamp instead of per frame. `PartialEq` and not `Eq` because [`TreeRow::share`] is
+/// an `f32`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeRow {
+    /// The node's key in tab coordinates (§5.1) — the string [`Tab::row_key`] answers for the
+    /// backing entry, the string [`Selection`] is keyed by, and the string a fold is stored under.
+    pub key: String,
+    /// The row's own name: the entry's name, or the last key segment for the synthetic root row.
+    pub name: String,
+    /// The key of the node whose *listing* holds this row's entry, `""` for a root child. It is the
+    /// owner and not necessarily the indent parent: a node whose own row vanished out of a re-listed
+    /// page has its children shown one level up, and they still live in the vanished node's listing
+    /// (`crate::panels::size_tree`'s orphan rule, design §5).
+    pub parent: String,
+    /// Which listing holds the entry and where (§7's arena handle).
+    pub src: TreeSrc,
+    /// The indent level: 0 is the root row, its children are 1, and a re-parented orphan's children
+    /// sit at their surviving ancestor's level + 1.
+    pub depth: u32,
+    /// `true` for the synthetic root row only: the tab's own folder, which is the fold-all target
+    /// (`key == ""`) and the 100% anchor every share is measured against (§D8).
+    pub is_root: bool,
+    /// `true` for a directory row (plan F5: a link to a directory counts).
+    pub is_dir: bool,
+    /// `true` when this node's subtree is folded, i.e. `collapsed` holds its key (§5.3).
+    pub folded: bool,
+    /// `true` when the row may be opened — "listed and non-empty", or *unknown* for a directory that
+    /// has never been listed (§5.4). A triangle on an empty folder that reveals nothing after one
+    /// click is honest; a folder that shows no triangle and cannot be opened by the tree is not.
+    pub has_children: bool,
+    /// `true` for the `… and N more items in <name>` row of a node whose listing is truncated
+    /// (§11). It owns no entry: [`RowOrder::entry_at`](crate::panels::file_pane::RowOrder),
+    /// `key_at` and `entry_ix` all answer `None` for it, so it is not selectable, not openable and
+    /// not a keyboard stop — it is a button shaped like a row, and its click fetches the next page
+    /// of the node named by [`TreeRow::parent`]. Its [`TreeRow::name`] is the whole label, built by
+    /// the order builder on the stamp.
+    pub is_more: bool,
+    /// The row's bytes: a directory's cached recursive total from [`Tab::sizes`], a file's `lstat`
+    /// size. `None` means the tree has no number and paints `--` — never `Some(0)` for unknown,
+    /// because §2's rule is that a row it paints is a row it believes, and 0 is a claim.
+    pub bytes: Option<u64>,
+    /// `bytes` over the nearest *measured* ancestor's bytes (§D8): `0.0` when either side is unknown
+    /// or the ancestor measured 0, `1.0` for the root row. The bar's width, nothing else.
+    pub share: f32,
+    /// `true` when the directory total is a lower bound (a partial walk's `F_PARTIAL`).
+    ///
+    /// Read off [`Tab::sizes_partial`] by the order builder: the flag lives there and not in
+    /// [`Tab::sizes`] because [`FileSizes`] carries bytes and a count and no flags — the projection
+    /// `Session::dir_sizes` makes of `Session::dir_size_records`, which loses exactly this
+    /// (`size-cache` §12/D10). The painter renders it as the properties card's `~` prefix
+    /// (`entry_row::PARTIAL_SIZE`), so a `--`-free screen is never a lie (§10).
+    pub partial: bool,
+}
+
+/// The shareable half of a [`SizeTree`]: everything a painter reads, in one `Arc`.
+///
+/// This is §7's shape, and it exists for one caller: [`RowOrder::build`] runs **every frame** and
+/// already keeps an `Arc<DirPage>` instead of a page copy for exactly that reason. A `TreeRow`
+/// owns two `String`s, so copying a fully expanded order would be a *pair* of allocations per row
+/// per frame — thousands a second, which is the violation §7 forbids. A frame clones this struct's
+/// `Arc` (one refcount bump) and borrows its rows out of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeShared {
+    /// Every opened node's children, keyed by the node's key — never `""`, because the root's
+    /// children are [`Tab::entries`] (§6). An `Arc` per node, so [`SizeTree::append_kids`] can
+    /// clone-on-write **one** listing instead of every listing in the map.
+    pub kids: BTreeMap<String, Arc<TreeKids>>,
+    /// Folded nodes, by directory key; `""` folds the root row's subtree, which is the collapse-all
+    /// gesture (§5.3). Kept apart from [`Tab::collapsed_groups`] on purpose: those keys are
+    /// `group_of`'s one-level parent paths, and the two modes mean different things by the same
+    /// spelling.
+    pub collapsed: BTreeSet<String>,
+    /// The cached visual order (§7), written by
+    /// [`crate::panels::size_tree::refresh`] and read by every painter.
+    pub rows: Vec<TreeRow>,
+    /// The **frame** order over `rows` (§7): `order[i]` is the index into [`Self::rows`] that the
+    /// pane's visual row `i` shows. Written by [`SizeTree::set_rows`] on the same stamp as `rows`,
+    /// so a frame that clones this `Arc` gets the whole visual order for a refcount bump —
+    /// [`crate::panels::file_pane::RowOrder::build`] builds **no** per-frame `Vec` for a Tree tab
+    /// and `get`/`entry_at`/`key_at` borrow `order[ix]` + `rows[..]` instead. Today the order is
+    /// the identity (every cached row is a painted row); it is a field and not an assumption so
+    /// a future filter or scrollback lives on the stamp, not in the frame.
+    pub order: Vec<u32>,
+    /// The order the rows are sorted by (§9's D7), and the reason a `Tab::sort` is **not** read by
+    /// the builder: the engine's sort is dirs-first-by-base-name and its `Size` arm asks the cache
+    /// per row, and §9 forbids both. It lives here rather than on the tab so [`RowOrder::build`]
+    /// and `header_row` read the one number that describes the order they are painting, and so
+    /// [`SizeTree::reset`] takes it back to the mode's default with the rest of the state.
+    pub sort: SortSpec,
+}
+
+impl TreeShared {
+    /// §9's default order: **biggest first**. A fresh `SortSpec` is name-ascending (Go's listing
+    /// default, and the one `Tab::sort` starts on), which is why [`TreeShared`] cannot derive
+    /// [`Default`] and why the tree's arrow has to be set rather than inherited.
+    const DEFAULT_SORT: SortSpec = SortSpec {
+        column: SortColumn::Size,
+        descending: true,
+    };
+}
+
+/// [`TreeShared::sort`]'s default, in the one place that says so (§9).
+impl Default for TreeShared {
+    fn default() -> Self {
+        Self {
+            kids: BTreeMap::new(),
+            collapsed: BTreeSet::new(),
+            rows: Vec::new(),
+            order: Vec::new(),
+            sort: Self::DEFAULT_SORT,
+        }
+    }
+}
+
+/// One tab's size-tree state: the opened nodes, the folds, and the cached order (`design §6`).
+///
+/// The tree is *view* state on the tab, not a second listing: the root's children are
+/// [`Tab::entries`] and are never copied here, and every deeper node is one plain listing the
+/// engine already gave (§3). Dropping the whole struct is what leaving the mode means (§12), and
+/// [`Tab::duplicate`] gives the copy a fresh one.
+///
+/// The painted state lives behind one [`Arc`] ([`TreeShared`], §7): [`SizeTree::shared`] hands a
+/// frame a refcount clone, and **every** mutation goes through `Arc::make_mut`, so a toggle or a
+/// `note_kids` copies the state once, at the moment it changes, and never per frame. A frame that
+/// holds the handle while the tab mutates keeps looking at the order it painted — which is what
+/// makes "paint from the cache" a safe rule instead of a race.
+#[derive(Clone, Debug)]
+pub struct SizeTree {
+    shared: Arc<TreeShared>,
+    /// `true` when `rows` no longer describes the tree. Set by every write §7 names — a page swap or
+    /// append, a `kids` insert, append **or delete**, a fold, a sort, a `sizes` change, a navigate
+    /// (`reset`) — which is what lets the paint pass allocate nothing. Outside the `Arc` because it
+    /// is the *stamp*, not the painted state: a frame that clones the handle must never inherit a
+    /// rebuild request it did not cause.
+    pub dirty: bool,
+    /// `true` when the last root walk came back with nothing to show — §8.4's loop-proof, so a
+    /// folder the engine cannot measure asks once and not once per frame.
+    pub walk_failed: bool,
+    /// A root walk is **outstanding**: set when the §8 pass asked, cleared when it answered (or
+    /// when the latch tripped). `walk_failed` alone cannot tell "the walk failed" from "nobody has
+    /// asked yet", and asking from a cold start is the one thing the pass must do.
+    asked: bool,
+}
+
+impl SizeTree {
+    /// An empty tree that has never been built: `rows` is empty and `dirty` is `true`, because "no
+    /// rows yet" must never be mistaken for "the cached order is up to date" — a tab that entered
+    /// the mode and stamped nothing would otherwise paint an empty pane forever.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shared: SizeTree::empty_shared(),
+            dirty: true,
+            walk_failed: false,
+            asked: false,
+        }
+    }
+
+    /// The handle every non-tree frame clones. One allocation for the whole process, on first use;
+    /// a refcount bump after that. [`RowOrder::build`] runs every frame for *every* tab, and a fresh
+    /// `Vec`/`BTreeMap` pair per frame would make the mode's cost a tax on the modes that are not
+    /// it — which is the §7 rule, read from the other side.
+    #[must_use]
+    pub fn empty_shared() -> Arc<TreeShared> {
+        // `LazyLock` rather than `Arc::new` at the call site, because the point of the function is
+        // that it allocates nothing; a `static` of an `Arc` cannot be a plain const (the maps own
+        // heap), so the initialisation is lazy and thread-safe.
+        static EMPTY: std::sync::LazyLock<Arc<TreeShared>> =
+            std::sync::LazyLock::new(|| Arc::new(TreeShared::default()));
+        Arc::clone(&EMPTY)
+    }
+
+    /// The painter's handle: clone it once per frame, borrow rows out of it, allocate nothing.
+    #[must_use]
+    pub fn shared(&self) -> &Arc<TreeShared> {
+        &self.shared
+    }
+
+    /// §7's write: the rebuilt order **and its frame index**, installed behind the `Arc` for the
+    /// frames to come. The one caller is [`crate::panels::size_tree::refresh`] — it takes the
+    /// whole `Vec` rather than a closure because the builder cannot hold `tab` borrowed while it
+    /// writes back into it. The frame order is written here and not by the caller so the two
+    /// halves cannot drift: `order.len() == rows.len()` always, and a frame reads the pair as one
+    /// `Arc` clone (§7's "allocates nothing" rule, which rev 2.1's review found the per-frame
+    /// `Vec<VisualRow>` in `RowOrder::build` was breaking — a slot per row, three times a frame).
+    pub fn set_rows(&mut self, rows: Vec<TreeRow>) {
+        let n = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.order = (0..n).collect();
+        shared.rows = rows;
+    }
+
+    /// `true` when the node `key` is folded (§5.3).
+    #[must_use]
+    pub fn is_folded(&self, key: &str) -> bool {
+        self.shared.collapsed.contains(key)
+    }
+
+    /// Flip one node's fold, which is the triangle's whole job (§10). Stamps the order dirty: a
+    /// folded subtree's rows disappear, so the cached order is wrong the moment the set changes.
+    pub fn toggle(&mut self, key: &str) {
+        self.set_folded(key, !self.is_folded(key));
+    }
+
+    /// Put one node's fold into a known state (the arrow keys' `FoldNode`/`UnfoldNode`), stamping
+    /// the order dirty only when something actually moved.
+    pub fn set_folded(&mut self, key: &str, folded: bool) {
+        // Asked *before* the clone: a fold that changes nothing must not copy the shared state out
+        // from under a frame that is painting from it. `set_folded(_, false)` on a node that was
+        // never folded — an unfold chord over a leaf — is the case that pays for the test.
+        if self.is_folded(key) == folded {
+            return;
+        }
+        let collapsed = &mut Arc::make_mut(&mut self.shared).collapsed;
+        if folded {
+            collapsed.insert(key.to_string());
+        } else {
+            collapsed.remove(key);
+        }
+        self.dirty = true;
+    }
+
+    /// The §9 order this tree paints in. `Tab::sort` is a **different** number and stays the
+    /// listing's: the engine is never asked to stat rows for the tree's order (§9), so the two
+    /// sorts are kept apart by keeping them in different structs.
+    #[must_use]
+    pub fn sort(&self) -> SortSpec {
+        self.shared.sort
+    }
+
+    /// The header's click (§9): the column already in play flips its direction — the same rule
+    /// `run_command`'s `Sort` arm applies to `Tab::sort` — and a fresh column starts ascending.
+    /// Stamps the order dirty, which is §7's *sort* stamp with a new owner.
+    pub fn set_sort(&mut self, column: SortColumn) {
+        let current = self.shared.sort;
+        let descending = current.column == column && !current.descending;
+        let sort = SortSpec { column, descending };
+        if sort == current {
+            return;
+        }
+        Arc::make_mut(&mut self.shared).sort = sort;
+        self.dirty = true;
+    }
+
+    /// §8.4's other half: "a root walk for this tab is outstanding". The pass that asks sets it,
+    /// and the same pass clears it when the walk answers, which is what lets it tell a finished
+    /// walk from one that was never started — the difference between asking once and asking every
+    /// frame.
+    pub fn note_root_walk(&mut self) {
+        self.asked = true;
+    }
+
+    /// The walk is over. `answered` is `true` when the picture is now what §8.4's gate would
+    /// accept (`size_subtree_known(root)` and a root row), which is the case that must stay
+    /// unlatched so §8.5's self-healing can ask again after a delete.
+    pub fn finish_root_walk(&mut self, answered: bool) {
+        self.asked = false;
+        self.walk_failed = !answered;
+    }
+
+    /// The latch is off: ask again. `Refresh`, re-entering the mode and an explicit
+    /// `Folder size` on the root all mean "I know something you don't", which is exactly what the
+    /// latch assumed was not true.
+    pub fn allow_remeasure(&mut self) {
+        self.walk_failed = false;
+        self.asked = false;
+    }
+
+    /// `true` when a root walk is outstanding (§8.4).
+    #[must_use]
+    pub fn root_walk_asked(&self) -> bool {
+        self.asked
+    }
+
+    /// Fold every directory row the tree currently shows, except the root row — the root's own fold
+    /// would hide the very rows the user is looking at, and Dolphin's collapse-all keeps the pane's
+    /// folder on screen for the same reason.
+    pub fn fold_all(&mut self) {
+        // Collected first: `rows` and the `collapsed` set live in the same `Arc`, so the borrow of
+        // one cannot outlive the `Arc::make_mut` of the other. The keys are the *painted* directory
+        // rows, which is the honest scope of "fold everything the user can see".
+        let keys: Vec<String> = self
+            .shared
+            .rows
+            .iter()
+            .filter(|row| row.is_dir && !row.is_root)
+            .map(|row| row.key.clone())
+            .collect();
+        if !keys.is_empty() {
+            Arc::make_mut(&mut self.shared).collapsed.extend(keys);
+        }
+        self.dirty = true;
+    }
+
+    /// Unfold everything. Clearing the set instead of walking `rows` is the point: a node inside a
+    /// folded subtree is not in `rows` at all, and "unfold all" that left it folded would be a lie.
+    pub fn unfold_all(&mut self) {
+        if !self.shared.collapsed.is_empty() {
+            Arc::make_mut(&mut self.shared).collapsed.clear();
+        }
+        self.dirty = true;
+    }
+
+    /// `true` when the row may carry a triangle (§5.4): a directory whose listing was fetched and
+    /// had rows in it, or one that was never fetched at all. A file never has children, and a node
+    /// listed empty is genuinely empty — that answer is worth a missing triangle.
+    #[must_use]
+    pub fn has_children(&self, key: &str, is_dir: bool) -> bool {
+        if !is_dir {
+            return false;
+        }
+        self.shared
+            .kids
+            .get(key)
+            .is_none_or(|kids| !kids.entries.is_empty())
+    }
+
+    /// The key of the node a change *names*, in this tree's coordinates: `abs` is the directory the
+    /// engine says it re-reads (`EngineEvent::DirChanged::path`, which every op raises with the
+    /// **parent** of what it touched — `ops::delete::affected_parents`, `Session::rename`'s
+    /// `from.parent()`, `paste`'s `report.dest`), and `root` is the tab's folder.
+    ///
+    /// `None` for the two spellings the tree must not act on: a directory outside the tab's folder
+    /// (a different tree entirely), and the root's own directory — the root's children are the
+    /// page, so a change there is the *re-list*'s business, not a node re-fetch's (§15 step 5).
+    /// A method on the tree rather than a free function because it is the key grammar speaking,
+    /// and the grammar has exactly one owner ([`tree_child_key`] is its join, this is its read).
+    #[must_use]
+    pub fn node_key_for(&self, abs: &AbsPath, root: &AbsPath) -> Option<String> {
+        // `relative_to` is the same component-wise compare that wrote the keys: `""` when the two
+        // are the same directory, `None` when `root` is not an ancestor at all.
+        let rel = abs.relative_to(root)?;
+        (!rel.is_empty()).then_some(rel)
+    }
+
+    /// Forget the opened nodes that `parent_key`'s **fresh, complete** listing proves are gone
+    /// (`docs/size-tree-design.md` §15 step 5, the other half of a re-fetch).
+    ///
+    /// [`crate::panels::size_tree`]'s orphan rule re-attaches the children of a vanished row one
+    /// level up, and that is right for *truncation* — a row that is off the loaded page is still a
+    /// row. It is wrong for a deletion: the re-listed parent no longer names `beta/inner`, so
+    /// `beta/inner`'s own children are rows for files that do not exist, and showing them is the
+    /// lie §2 forbids. The only state that proves the difference is a listing the engine says it
+    /// finished (`next == None`), so an unfinished one re-fetches nothing away.
+    pub fn forget_gone_children(&mut self, parent_key: &str) {
+        // Read the listing first and drop the borrow: the removal writes through `Arc::make_mut`.
+        let Some(kids) = self.shared.kids.get(parent_key) else {
+            return;
+        };
+        if kids.next.is_some() {
+            // Page 1 of N: a child the page does not show may simply be further down.
+            return;
+        }
+        let named: BTreeSet<String> = kids
+            .entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| tree_child_key(parent_key, &entry.name))
+            .collect();
+        self.forget_gone_under(parent_key, &named);
+    }
+
+    /// The root's half of [`Self::forget_gone_children`], for the one parent the tree does not
+    /// keep a listing for.
+    ///
+    /// `entries` is the tab's **fresh, complete** root page. `kids` never holds a `""` key (its
+    /// documented invariant — the root's children *are* [`Tab::entries`]), so
+    /// [`SizeTree::forget_gone_children`] cannot reach this level: it looks `""` up, finds no node,
+    /// and returns. Without this, deleting (or renaming) an **opened** folder of the tab's own
+    /// folder re-lists the root, the opened node stops being a shown row, and the orphan rule
+    /// re-attaches its children one level up — rows for files whose parent is gone, which is the
+    /// lie §2 forbids and the hole a root re-list used to fall straight through.
+    pub fn forget_gone_root_children(&mut self, entries: &[zenman_core::entry::FileEntry]) {
+        let named: BTreeSet<String> = entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| tree_child_key("", &entry.name))
+            .collect();
+        self.forget_gone_under("", &named);
+    }
+
+    /// The drop the two listings above share: every opened node keyed directly under `parent_key`
+    /// that `named` does not list, and each of those nodes' **own subtrees**.
+    fn forget_gone_under(&mut self, parent_key: &str, named: &BTreeSet<String>) {
+        // Opened nodes hanging directly under `parent_key` that the listing does not name.
+        let gone: Vec<String> = self
+            .shared
+            .kids
+            .keys()
+            .filter(|key| {
+                key.rsplit_once('/').map_or("", |(parent, _)| parent) == parent_key
+                    && !named.contains(key.as_str())
+            })
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        // A deleted node takes its own subtree with it: `gone` is decided one level down, and the
+        // grandchildren's parent is no longer a row either.
+        let prefixes: Vec<String> = gone.iter().map(|key| format!("{key}/")).collect();
+        {
+            let shared = Arc::make_mut(&mut self.shared);
+            shared.kids.retain(|key, _| {
+                !gone
+                    .iter()
+                    .any(|dead| key == dead || prefixes.iter().any(|p| key.starts_with(p.as_str())))
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// The children of the opened node `key`. An `Arc`, so a reader can hold one node's listing
+    /// across a later mutation of the map it came from.
+    #[must_use]
+    pub fn kids(&self, key: &str) -> Option<&Arc<TreeKids>> {
+        self.shared.kids.get(key)
+    }
+
+    /// Every opened node's listing, in key order — a `BTreeMap`, so parents before their own
+    /// children. The union in [`Tab::dir_rows`] and the row iterator [`Tab::all_rows`] are the two
+    /// callers that want all of them rather than one.
+    pub fn all_kids(&self) -> impl Iterator<Item = &Arc<TreeKids>> {
+        self.shared.kids.values()
+    }
+
+    /// Record that a node was listed (§6). This is the one place a node's children enter the tree,
+    /// so it is also the one place §5.2's `rel_path` rewrite happens: whatever the engine handed
+    /// back, the child's `rel_path` becomes its tree key, and a fetch site cannot forget it.
+    pub fn note_kids(&mut self, parent: String, mut kids: TreeKids) {
+        let entries = Arc::make_mut(&mut kids.entries);
+        rewrite_keys(parent.as_str(), entries);
+        Arc::make_mut(&mut self.shared)
+            .kids
+            .insert(parent, Arc::new(kids));
+        self.dirty = true;
+    }
+
+    /// Append a node's next page (§11's `… and N more` click), same rewrite as
+    /// [`SizeTree::note_kids`] so an appended row keys and resolves exactly like a first-page one.
+    /// A node that was never noted is created — an append that races a fetch has to land somewhere.
+    pub fn append_kids(
+        &mut self,
+        parent: &str,
+        more: &[zenman_core::entry::FileEntry],
+        next: Option<zenman_core::cursor::Cursor>,
+        total: usize,
+    ) {
+        {
+            let shared = Arc::make_mut(&mut self.shared);
+            let node = shared.kids.entry(parent.to_string()).or_insert_with(|| {
+                Arc::new(TreeKids {
+                    entries: Arc::new(Vec::new()),
+                    total: 0,
+                    next: None,
+                })
+            });
+            // The *node's* `Arc`, not the map's values: an append to one folder must not copy
+            // another folder's children out from under a frame that is painting them.
+            let kids = Arc::make_mut(node);
+            {
+                let slot = Arc::make_mut(&mut kids.entries);
+                let first_new = slot.len();
+                slot.extend(more.iter().cloned());
+                rewrite_keys(parent, &mut slot[first_new..]);
+            }
+            kids.next = next;
+            kids.total = total;
+        }
+        self.dirty = true;
+    }
+
+    /// §12's `Refresh`: forget **what was listed**, keep **how it was folded**.
+    ///
+    /// A re-list is a reason to doubt a node's children — something may have moved in or out — and
+    /// no reason at all to forget that the user folded `logs` three clicks ago. The folds stay, the
+    /// `kids` listings go, and the walk latch goes with them (§8.4's "Refresh unlatches"); the
+    /// children come back on the next fold-out, which is the same read a first opening makes.
+    ///
+    /// The outstanding root walk, if there is one, is *not* cancelled: it answers a question about
+    /// the folder that has not changed, and pretending otherwise would ask the engine twice.
+    pub fn forget_listed(&mut self) {
+        if !self.shared.kids.is_empty() || !self.shared.rows.is_empty() {
+            let shared = Arc::make_mut(&mut self.shared);
+            shared.kids.clear();
+            shared.rows.clear();
+            // The frame index goes with the rows it indexes (§7: `order.len() == rows.len()`).
+            shared.order.clear();
+        }
+        self.walk_failed = false;
+        self.dirty = true;
+    }
+
+    /// The §7 stamp: "the cached order is not the tree any more". Cheap and unconditional by
+    /// design — a stamp guarded on `flat == SizeTree` is one more thing that can drift, and a bool
+    /// write on a tab that is not a tree costs nothing.
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    /// `true` when the order must be rebuilt (§7).
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Answer "does the order need rebuilding?" and clear the stamp in the same breath, so a
+    /// rebuild cannot be missed by the caller that checked. Step 2's `refresh` is the only caller
+    /// that matters; a `is_dirty`/`dirty = false` pair is a lost update waiting to happen.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// Forget the opened nodes, the folds, the order and the latched walk failure: what navigating
+    /// to a new folder does (§12's double-click row), what `Refresh` and leaving the mode do, and
+    /// what [`Tab::duplicate`] starts from.
+    ///
+    /// The children of a node that is not re-opened are gone rather than kept-and-orphaned: they
+    /// are numbers and rows for a folder the tab no longer shows, and §10.2's rule for a stale row
+    /// is that it is a wrong answer, not a cheap one.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+impl Default for SizeTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Rewrite a node's children to the keys §5.2 says they carry. Idempotent by construction: the
+/// rewrite reads the entry's *name* and the parent's key, never the `rel_path` it overwrites, so a
+/// page that was already rewritten (or arrived pre-rewritten from a re-list) comes out the same.
+fn rewrite_keys(parent: &str, entries: &mut [zenman_core::entry::FileEntry]) {
+    for entry in entries {
+        entry.rel_path = tree_child_key(parent, &entry.name);
+    }
+}
+
 /// One tab: a directory, a selection, a pending-job set (plan §4.3's field list).
 #[derive(Clone, Debug)]
 pub struct Tab {
@@ -372,6 +1045,12 @@ pub struct Tab {
     pub sort: SortSpec,
     /// The flat listing's collapsed groups, by directory key (Go's `collapsedFileGroups`).
     pub collapsed_groups: BTreeSet<String>,
+    /// The size tree: opened nodes, folds, and the cached visual order
+    /// (`docs/size-tree-design.md` §6). Only meaningful while [`Tab::flat`] is
+    /// [`FlatMode::SizeTree`], and dropped when the tab navigates ([`Tab::navigate_to`], §12) or
+    /// leaves the mode (Step 3's `SetFlat`, which calls [`SizeTree::reset`] the way it calls
+    /// [`BTreeSet::clear`] on the field above).
+    pub tree: SizeTree,
     /// The scroller's state (plan §5.8's `scroll: &mut ScrollState`).
     pub scroll: ScrollState,
     /// The current page; shared, never cloned per frame (plan §4.3 rule 1).
@@ -394,6 +1073,20 @@ pub struct Tab {
     /// holds rather than only the ones it lacks: §2's "presence means believed" has to hold in this
     /// layer too, or the UI paints a total the engine threw away (§10.4, review finding 1).
     pub sizes: BTreeMap<AbsPath, FileSizes>,
+    /// The subset of [`Tab::sizes`] whose total is a **lower bound** — the engine's
+    /// [`F_PARTIAL`](zenman_core::store::sizes::F_PARTIAL) flag, which [`FileSizes`] has no room
+    /// for (`dir_sizes` is `dir_size_records(..).map(SizeRecord::sizes)`, and the projection loses
+    /// the flags: `docs/size-cache-design.md` §12/D10).
+    ///
+    /// The invariant is `sizes_partial ⊆ sizes.keys()`, and the one writer is
+    /// [`ZenApp::resolve_tab_sizes`](crate::app::ZenApp::resolve_tab_sizes), which fills it from the
+    /// same batch that fills `sizes`. That is also why it is cleared everywhere `sizes` is cleared:
+    /// §10.7's re-ask rule says a refresh **deletes** the keys the engine deleted, and a partial set
+    /// that outlived its number would paint `~` on a `--`.
+    ///
+    /// Only the Size Tree reads it (§10's `~12.4 GiB (318 files)`); every other mode renders the
+    /// plain number, as it did before this field existed.
+    pub sizes_partial: BTreeSet<AbsPath>,
     /// `true` when the tab's rows must be re-read from the size cache before they are painted
     /// (§10.4): set when a page lands and when a walk finishes, cleared by the resolve pass in
     /// `ZenApp::resolve_tab_sizes`. A frame never asks the engine on behalf of one row.
@@ -463,9 +1156,11 @@ impl Tab {
             flat: FlatMode::default(),
             sort: SortSpec::DEFAULT_SORT,
             collapsed_groups: BTreeSet::new(),
+            tree: SizeTree::new(),
             scroll: ScrollState::default(),
             entries: empty,
             sizes: BTreeMap::new(),
+            sizes_partial: BTreeSet::new(),
             sizes_stale: false,
             pending_size: BTreeMap::new(),
             total: 0,
@@ -485,6 +1180,11 @@ impl Tab {
     /// (`view`, `flat`, `sort`, colour) because duplicating a red grid tab is how you make a second red
     /// grid tab; the listing, selection, scroll, history and group-collapse set do not, because the
     /// duplicate refetches and a copied page would be stale the moment either tab refreshed.
+    ///
+    /// The [`SizeTree`] is fresh for the same reason and one more: its `kids` are keyed by *this* tab's
+    /// coordinates and its `rows` carry [`TreeSrc`] indexes into the page the duplicate does not have,
+    /// so inheriting either would let the two tabs share a fold the other never made and paint a row
+    /// that points at the wrong file (`docs/size-tree-design.md` §7's staleness rule).
     #[must_use]
     pub fn duplicate(&self, id: TabId) -> Self {
         let mut tab = Self::new(id, self.path.clone(), self.title.clone());
@@ -590,6 +1290,9 @@ impl Tab {
         self.sel.reset();
         self.scroll = ScrollState::default();
         self.collapsed_groups.clear();
+        // A new root is a new tree: every key in `kids` and every fold was spelled for the folder
+        // the tab is leaving, and the same spelling in the new one names something else (§12).
+        self.tree.reset();
         (previous != self.path).then_some(previous)
     }
 
@@ -702,26 +1405,136 @@ impl Tab {
 
     /// The listing's directory rows as absolute paths — the question both batches above ask, and
     /// the reason they cannot drift apart on the two guards (§1.7, §1.8).
+    ///
+    /// In Size Tree mode the answer is §8.3's union: the page's directory rows *plus* every opened
+    /// node's, because the tree's numbers come from the one root walk and a walk only fans out to
+    /// the rows a pass asks for. The order is the union's, and it is **deterministic and
+    /// duplicate-free** because `resolve_tab_sizes` zips this list against the engine's answers:
+    /// the page in listing order, then the nodes in `kids` key order (a `BTreeMap`, so parents
+    /// before their own children), each path kept once. A path can only appear twice if the same
+    /// directory were listed under two keys, which the key grammar forbids — the guard against it is
+    /// here because a duplicate key would make the zip answer the wrong row, not because it can
+    /// normally happen.
+    ///
+    /// Two Size-Tree-only additions the mode cannot do without. **The tab's own folder is a row**
+    /// (§5's synthetic root, the 100 % anchor of every bar): nothing else in the shell ever asked
+    /// for its number, and §8.4's gate asks "is the root measured" of exactly this map — a root that
+    /// could not be found here would read `--` forever *and* re-ask forever, which is why the line
+    /// is not merely cosmetic. And an opened-then-**collapsed** node keeps its rows in the union, because
+    /// `kids` is not touched by a fold: re-folding must not make numbers disappear, and the batch is
+    /// bounded by what the user has opened, not by the whole tree.
     #[must_use]
     fn dir_rows(&self) -> Vec<AbsPath> {
         if matches!(self.path.store, zenman_core::path::VfsKind::Archive { .. }) {
             return Vec::new();
         }
+        let mut rows: Vec<&zenman_core::entry::FileEntry> =
+            self.entries.entries.iter().filter(|e| e.is_dir).collect();
+        if self.flat == FlatMode::SizeTree {
+            rows.extend(
+                self.tree
+                    .all_kids()
+                    .flat_map(|kids| kids.entries.iter())
+                    .filter(|e| e.is_dir),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(rows.len() + 1);
+        if self.flat == FlatMode::SizeTree
+            && let Some(abs) = self.path.host_abs()
+            && seen.insert(abs.clone())
+        {
+            out.push(abs);
+        }
+        for entry in rows {
+            let Some(abs) = self.row_abs(entry) else {
+                continue;
+            };
+            if seen.insert(abs.clone()) {
+                out.push(abs);
+            }
+        }
+        out
+    }
+
+    /// Every row the tab can name: the page's, then every opened node's children (§6).
+    ///
+    /// The order is the tree's own reading order — the page in listing order, then the `kids` nodes
+    /// in key order, which a `BTreeMap` keeps parents-before-children (§5.1's keys are paths, and a
+    /// parent's key is a prefix of its children's). That is the order a paste wants, and it is
+    /// deterministic because both halves are.
+    pub fn all_rows(&self) -> impl Iterator<Item = &zenman_core::entry::FileEntry> + '_ {
         self.entries
             .entries
             .iter()
-            .filter(|entry| entry.is_dir)
-            .filter_map(|entry| self.row_abs(entry))
-            .collect()
+            .chain(self.tree.all_kids().flat_map(|kids| kids.entries.iter()))
+    }
+
+    /// The row a key names — the page first, then the node the key's parent prefix points at (§6).
+    ///
+    /// A tree row's `rel_path` is its key, rewritten once by [`SizeTree::note_kids`] (§5.2), which is
+    /// what lets this method, [`Tab::row_key`], [`Tab::row_fs`] and [`Tab::row_abs`] serve a row three
+    /// levels deep with no new code and no second key space. The child scan is linear in *one node's*
+    /// children and is called per command, never per frame; the `tree_child_key` re-check is what
+    /// makes a disagreement between the split here and the join there answer `None` instead of
+    /// naming the wrong file.
+    #[must_use]
+    pub fn row_by_key(&self, key: &str) -> Option<&zenman_core::entry::FileEntry> {
+        if let Some(entry) = self
+            .entries
+            .entries
+            .iter()
+            .find(|e| Self::row_key(e) == key)
+        {
+            return Some(entry);
+        }
+        let (parent, name) = match key.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", key),
+        };
+        self.tree
+            .kids(parent)?
+            .entries
+            .iter()
+            .find(|entry| entry.name == name && tree_child_key(parent, &entry.name) == key)
+    }
+
+    /// §7's *sizes* stamp: [`Tab::sizes`] changed, so every `bytes` and `share` in [`SizeTree::rows`]
+    /// is a number the cached order may no longer answer with.
+    ///
+    /// Called by the one writer of the map — `ZenApp::resolve_tab_sizes` — for **every** mode, which
+    /// is why the stamp is unconditional and cheap: a `flat == SizeTree` test here would be one more
+    /// thing that can drift, and a bool write on a tab that is not a tree costs nothing.
+    pub fn note_sizes_changed(&mut self) {
+        self.tree.invalidate();
+    }
+
+    /// The keyboard path's defensive rebuild (rev 2.2's F2): make [`SizeTree::rows`] — and with it
+    /// [`crate::panels::file_pane::RowOrder`]'s borrowed order — describe **this** page before it
+    /// is read.
+    ///
+    /// The logic pass owns the *paint* rebuild: [`ZenApp::tick_size_trees`] refreshes after
+    /// `handle_keys`, so a key pressed in the pass right after a **synchronous** page swap
+    /// (`Refresh`/`Open` answering `Receipt::Done` → `Tab::set_page`) would otherwise move the
+    /// cursor over the order of the page that is gone, and [`crate::widgets::virtual_list::Selection`]
+    /// would be handed a key the tab can no longer name — a wrong row for Copy/Delete, bounded and
+    /// self-healing at paint but not in the selection. The rebuild is the same one the stamp owns
+    /// (`crate::panels::size_tree::refresh`), so on every *ordinary* keypress — and on every
+    /// non-tree tab — this is a bool read and a mode compare.
+    ///
+    /// [`ZenApp::tick_size_trees`]: crate::app::ZenApp
+    pub fn tree_rows_ready(&mut self) {
+        if self.flat == FlatMode::SizeTree {
+            crate::panels::size_tree::refresh(self);
+        }
     }
 
     /// The selected rows' names, in listing order (the status bar's tooltip; Go's was insertion
-    /// order, plan §5.8's fix).
+    /// order, plan §5.8's fix). [`Tab::all_rows`] (design §6), so a selected deep tree row is named
+    /// like any other — the order is the page's, then the opened nodes'.
     #[must_use]
     pub fn selected_names(&self) -> Vec<String> {
-        self.entries
-            .entries
-            .iter()
+        self.all_rows()
             .filter(|entry| self.sel.contains(Self::row_key(entry)))
             .map(|entry| entry.name.clone())
             .collect()
@@ -743,7 +1556,31 @@ impl Tab {
         // A swap replaces every row, so every resolved size it carried is now a number for a row
         // that may not exist; the re-read starts empty (§10.2's "stale entry is a wrong number").
         self.sizes.clear();
+        self.sizes_partial.clear();
         self.sizes_stale = true;
+        // §7's *page-swap* stamp: the swap replaced the root's children, so the cached order's `Page(i)`
+        // handles and root-level rows are both wrong now. Unconditional: it is a bool write, and a
+        // `flat == SizeTree` test here is one more thing that can drift out of date.
+        self.tree.invalidate();
+        // …and the same swap is a **root re-fetch**, so it owes §15 step 5's other half: the opened
+        // nodes this fresh listing no longer names go with the rows they used to have.
+        self.forget_gone_root_children();
+    }
+
+    /// §15 step 5's **root** half, for the one listing [`SizeTree::forget_gone_children`] cannot
+    /// read: the tab's own folder, whose children are [`Tab::entries`] and never a `kids` key.
+    ///
+    /// A no-op outside the Size Tree (a tab in another mode has no tree to correct) and on an
+    /// **incomplete** page — a truncated listing does not *name* the folders it left out, so it
+    /// proves nothing and drops nothing, exactly the `next == None` rule a node re-fetch applies.
+    /// Called by both places a fresh root page is installed: [`Tab::set_page`] and the
+    /// `DirPageReady` swap in `jobs_ui::route` (which cannot call `set_page`, and did not even
+    /// stamp the tree until this site's sibling was found).
+    pub fn forget_gone_root_children(&mut self) {
+        if self.flat != FlatMode::SizeTree || self.has_more {
+            return;
+        }
+        self.tree.forget_gone_root_children(&self.entries.entries);
     }
 
     /// Replace the page *and* keep the selection honest (plan F21's second half): every key the new
@@ -756,9 +1593,18 @@ impl Tab {
 
     /// Forget the selected rows this listing does not have. Called on a page *replacement*, never on
     /// an append, and keyed by row path — so a re-sort cannot prune anything (plan F21).
+    ///
+    /// The live set is [`Tab::all_rows`] since Step 4: a page swap may drop a *page* row, but a key
+    /// an opened node still holds is a row the tab can still name, and pruning it because the root
+    /// page changed would delete the selection a deep right-click just made.
     pub fn prune_selection(&mut self) {
-        let keys: Vec<&str> = self.entries.entries.iter().map(Self::row_key).collect();
-        self.sel.retain(keys.len(), |ix| keys.get(ix).copied());
+        let keys: Vec<String> = self
+            .all_rows()
+            .map(Self::row_key)
+            .map(str::to_string)
+            .collect();
+        self.sel
+            .retain(keys.len(), |ix| keys.get(ix).map(String::as_str));
     }
 
     /// Append a `load-more` page (Go's `tab.loadedEntries.concat(data.entries)`).
@@ -778,6 +1624,8 @@ impl Tab {
         // The rows already resolved keep their numbers (an append does not invalidate them); only
         // the newly arrived rows still need asking, which is what a `sizes_stale` pass resolves.
         self.sizes_stale = true;
+        // §7's *append* stamp: the root's children grew, so the tree's tail is missing rows.
+        self.tree.invalidate();
     }
 
     /// Re-sort the loaded rows in place (the header click's "without a refetch", plan §5.8).
@@ -786,6 +1634,10 @@ impl Tab {
         let mut rows = (*self.entries).clone();
         zenman_core::services::sort::sort_entries(&mut rows.entries, sort);
         self.entries = Arc::new(rows);
+        // §7's *sort* stamp (§9): the tree's comparator is its own and reads `tab.sort`, so a header
+        // click changes the order without changing a single row — and a tree that kept its old rows
+        // would show an order the arrow no longer claims.
+        self.tree.invalidate();
     }
 }
 
@@ -2007,6 +2859,14 @@ pub struct AppModel {
     /// have not been re-listed yet (see [`AppModel::mark_stale`]). A *set* — that is what coalesces
     /// ten events of one paste into one reload per tab.
     pub stale: BTreeSet<TabId>,
+    /// The directories a [`DirChanged`](zenman_core::events::EngineEvent::DirChanged) named since
+    /// the last logic pass, for the Size Tree's re-fetch rule (see [`AppModel::mark_tree_stale`]
+    /// and `ZenApp::refresh_stale_tree_nodes`). Kept apart from [`AppModel::stale`] because the two
+    /// questions differ: `stale` asks *who lists this directory*, this asks *who shows it as a
+    /// node*. A set for the same coalescing reason, and drained by the same kind of pass. An
+    /// [`AbsPath`] because that is the coordinate the tree is keyed in — the archive-store events
+    /// the size queue also skips never reach here.
+    pub tree_stale: BTreeSet<AbsPath>,
     /// Tab-id allocator (see [`AppModel::next_tab_id`]).
     next_tab: u64,
     /// Tab-group-id allocator (see [`AppModel::next_group_id`]).
@@ -2024,6 +2884,7 @@ impl Default for AppModel {
             log_panel: DrawerState::default(),
             left_sections: SectionFold::default(),
             stale: BTreeSet::new(),
+            tree_stale: BTreeSet::new(),
             next_tab: 1,
             next_group: 1,
         }
@@ -2158,6 +3019,21 @@ impl AppModel {
     /// queued for the next one instead of being lost or double-run).
     pub fn take_stale(&mut self) -> Vec<TabId> {
         std::mem::take(&mut self.stale).into_iter().collect()
+    }
+
+    /// Note that `path`'s listing just changed, for the Size Tree tabs that may be showing it as an
+    /// **opened node** ([`AppModel::mark_stale`]'s sibling, and the same coalescing set: a paste of
+    /// ten files into `beta` is one re-fetch of `beta`, not ten).
+    ///
+    /// Answering with `true` when the directory was not already queued is the coalescing half — the
+    /// caller does not care how many events named the same folder, only that it is on the list.
+    pub fn mark_tree_stale(&mut self, path: &AbsPath) -> bool {
+        self.tree_stale.insert(path.clone())
+    }
+
+    /// Drain the changed-directory queue, in path order (see [`AppModel::mark_tree_stale`]).
+    pub fn take_tree_stale(&mut self) -> Vec<AbsPath> {
+        std::mem::take(&mut self.tree_stale).into_iter().collect()
     }
 
     /// Mark every tab that could be **showing a row for** the directory `walked` as needing a size
@@ -2628,9 +3504,55 @@ mod tests {
             "grouped walks like mixed: the grouping is the pane's render over `rel_path`"
         );
         assert_eq!(FlatMode::MixedNoFolders.to_core(), Core::MixedNoFolders);
+        // §3's decision D1: the tree is a sequence of plain listings, so the engine is asked for
+        // `Off` and the tab's own page is the root node's children.
+        assert_eq!(
+            FlatMode::SizeTree.to_core(),
+            Core::Off,
+            "the tree's root node shares `This folder`'s listing and cache entry"
+        );
+        // §4's decision D2: a saved tree restores as a plain listing, never as a whole-tree walk
+        // (`ViewMode::Flat` would come back through `from_view` as `Mixed`).
+        assert_eq!(
+            FlatMode::SizeTree.to_view(),
+            ViewMode::List,
+            "a restored Size Tree tab must not become a recursive walk"
+        );
+        assert!(
+            !FlatMode::SizeTree.is_flat(),
+            "a tree row is not recursive and carries no engine-written `rel_path`"
+        );
         // The one question the engine answers differently — rows, not recursion.
         assert!(!Core::MixedNoFolders.includes_dirs());
         assert!(Core::MixedNoFolders.is_flat());
+    }
+
+    /// The dropdown's table is the mode list, and its length is part of the type: `nav_bar`
+    /// iterates it twice (the popup and its overflow twin) and nothing else has to know a fifth
+    /// mode exists (`docs/size-tree-design.md` §4).
+    #[test]
+    fn the_recursive_listing_dropdown_lists_every_mode_once() {
+        let rows = FlatMode::rows();
+        assert_eq!(rows.len(), 5);
+        for (ix, (mode, label, tip)) in rows.iter().enumerate() {
+            assert!(
+                rows[..ix].iter().all(|(earlier, _, _)| earlier != mode),
+                "{label} is listed twice"
+            );
+            assert!(
+                !label.is_empty() && !tip.is_empty(),
+                "a row that says nothing"
+            );
+        }
+        assert_eq!(FlatMode::SizeTree.label(), "size tree");
+        // §17.1: the mode has no wire spelling, so nothing that reads a session can produce it.
+        for view in [ViewMode::List, ViewMode::Grid, ViewMode::Flat] {
+            assert_ne!(
+                FlatMode::from_view(view),
+                FlatMode::SizeTree,
+                "the tree is not reachable from the persisted enum"
+            );
+        }
     }
 
     #[test]
@@ -2695,12 +3617,245 @@ mod tests {
         assert_eq!(sel.len(), 1);
     }
 
+    /// F4: the keyed form's *behaviour* is the index form's, and its doc comment used to promise a
+    /// `false` it can never answer. Pinned here so the comment is now the thing that can drift, and
+    /// the rule the pane depends on (right-click inside a ladder keeps the ladder, right-click
+    /// outside it replaces the subject and the anchor) is a test and not a reading.
+    #[test]
+    fn the_keyed_right_click_follows_the_index_forms_rule_and_always_reports_applied() {
+        let mut sel = Selection::new();
+        sel.select_key("a");
+        sel.fold_right_click_key("c");
+        // Built by hand rather than through `apply`, so the two forms start from the same set with
+        // the same anchor: `c` is the subject the last fold left, `a` was its predecessor.
+        sel.select_key("a");
+        assert_eq!(sel.len(), 1);
+        // Inside the set: untouched.
+        assert!(
+            sel.fold_right_click_key("a"),
+            "a key that is already in the set is 'applied', which is what the index form answers \n             too"
+        );
+        assert_eq!(sel.len(), 1, "and the set did not grow");
+        assert_eq!(sel.origin(), Some("a"), "nor did the anchor move");
+        // Outside the set: the pointer names the new subject, alone.
+        assert!(sel.fold_right_click_key("z.txt"));
+        assert_eq!(sel.len(), 1, "one row, not two");
+        assert!(sel.contains("z.txt"));
+        assert_eq!(
+            sel.origin(),
+            Some("z.txt"),
+            "a fresh anchor for a fresh subject"
+        );
+        // …and a key that names nothing is still `true`, which is the whole of the difference from
+        // the index form and the sentence the comment used to get backwards.
+        assert!(
+            sel.fold_right_click_key("nowhere/at-all"),
+            "there is no row resolver here to answer `false`"
+        );
+    }
+
     #[test]
     fn empty_tab_page_has_no_rows_and_no_more() {
         let tab = Tab::new(TabId(1), FsPath::ROOT, "/");
         assert!(tab.entries.entries.is_empty());
         assert!(!tab.entries.has_more);
         assert_eq!(tab.total, 0);
+    }
+
+    // ==================================================== the size tree's change address (§15 step 5)
+
+    /// A tree with `beta` and `beta/inner` opened — the two facts the change-address tests need,
+    /// because the helper answers the *key*, and the key is a key whether or not anyone opened it.
+    fn opened_tree() -> SizeTree {
+        let mut tree = SizeTree::new();
+        tree.note_kids(
+            "beta".into(),
+            TreeKids::new(
+                Arc::new(vec![entry("inner", "", true), entry("b1.txt", "", false)]),
+                2,
+                None,
+            ),
+        );
+        tree.note_kids(
+            "beta/inner".into(),
+            TreeKids::new(Arc::new(vec![entry("x.txt", "", false)]), 1, None),
+        );
+        tree
+    }
+
+    #[test]
+    fn a_change_deep_in_the_tree_names_the_node_whose_listing_it_touched() {
+        let root = AbsPath::from_path("/data/tree").expect("abs");
+        let tree = opened_tree();
+        // The engine reports the *parent* of what it changed — `affected_parents`, `rename`'s
+        // `from.parent()`, the watcher's `event.path().parent()` — so a change to
+        // `beta/inner/x.txt` arrives as an event naming `beta/inner`, and that is the node whose
+        // listing holds the rows that just went stale.
+        let changed = AbsPath::from_path("/data/tree/beta/inner").expect("abs");
+        let key = tree.node_key_for(&changed, &root).expect("a node");
+        assert_eq!(key, "beta/inner", "the key `tree_child_key` wrote");
+        assert!(
+            tree.kids(&key).is_some(),
+            "and the key `kids` is filed under, not a spelling that only looks right"
+        );
+        assert_eq!(
+            tree.node_key_for(&AbsPath::from_path("/data/tree/beta").expect("abs"), &root)
+                .as_deref(),
+            Some("beta"),
+            "a root child, the shallowest answer there is"
+        );
+    }
+
+    #[test]
+    fn a_change_the_tree_has_no_node_for_names_no_node() {
+        let root = AbsPath::from_path("/data/tree").expect("abs");
+        let tree = opened_tree();
+        // Outside the tab's folder entirely: a different tree.
+        assert_eq!(
+            tree.node_key_for(&AbsPath::from_path("/elsewhere/beta").expect("abs"), &root),
+            None,
+            "a change beside the root is not this tree's business"
+        );
+        // The root's own directory: its children are the *page*, and the re-list covers them.
+        assert_eq!(
+            tree.node_key_for(&root, &root),
+            None,
+            "`\"\"` is the root, and the root is never in `kids` (§6)"
+        );
+        // A sibling whose name starts with the root's, which a string prefix would accept.
+        assert_eq!(
+            tree.node_key_for(
+                &AbsPath::from_path("/data/treehouse/beta").expect("abs"),
+                &root
+            ),
+            None,
+            "component-wise, the way `AbsPath::relative_to` compares"
+        );
+    }
+
+    #[test]
+    fn three_changes_inside_one_node_are_one_re_fetch() {
+        // The coalescing half of §15 step 5, at the queue seam: the event marks, the pass reads.
+        let mut model = AppModel::new(LayoutMode::Single);
+        let inner = AbsPath::from_path("/data/tree/beta/inner").expect("abs");
+        assert!(model.mark_tree_stale(&inner), "the first event queues it");
+        assert!(
+            !model.mark_tree_stale(&inner),
+            "the second does not queue it again"
+        );
+        assert!(!model.mark_tree_stale(&inner));
+        assert_eq!(
+            model.take_tree_stale(),
+            vec![inner],
+            "three events, one directory in the queue"
+        );
+        assert!(
+            model.take_tree_stale().is_empty(),
+            "and the queue drains in one pass, so a re-fetch cannot be its own cause"
+        );
+    }
+
+    /// B2, at the seam the root re-list cannot reach: `beta` and `beta/inner` are opened nodes, the
+    /// tab's folder is re-listed **without** `beta`, and both keys have to go — the node because the
+    /// page no longer names it, and the grandchild because its parent is no longer a row either.
+    ///
+    /// [`SizeTree::forget_gone_children`] cannot answer this at all: it looks `""` up in `kids`, finds
+    /// nothing (the root's children are [`Tab::entries`], §6) and returns. This is the listing that
+    /// method never had a reader for.
+    #[test]
+    fn a_relisted_root_forgets_the_opened_folder_it_no_longer_names() {
+        let mut tree = opened_tree();
+        assert!(tree.kids("beta").is_some(), "seeded open");
+        // The node re-fetch rule, aimed at the root, answers nothing: there is no `""` node, and
+        // that no-op is precisely the hole B2 fell through.
+        let mut untouched = tree.clone();
+        untouched.forget_gone_children("");
+        assert!(
+            untouched.kids("beta").is_some() && untouched.kids("beta/inner").is_some(),
+            "`forget_gone_children(\"\")` drops nothing, because the root has no listing in `kids`"
+        );
+        // The root's own page, freshly listed, with `beta` gone from the folder and `gamma` added.
+        tree.forget_gone_root_children(&[entry("gamma", "", true), entry("top.txt", "", false)]);
+        assert!(
+            tree.kids("beta").is_none(),
+            "the folder the page lost stops being an opened node"
+        );
+        assert!(
+            tree.kids("beta/inner").is_none(),
+            "and its own opened children went with it, not up a level"
+        );
+    }
+
+    /// The same rule's *negative* half, which is the reason it is gated on a complete page: a
+    /// truncated root does not name the folders it left out, so it proves nothing.
+    #[test]
+    fn a_truncated_root_page_forgets_nothing() {
+        let mut tab = Tab::new(
+            TabId(1),
+            FsPath::fs("/data/tree").expect("host dir"),
+            "tree",
+        );
+        tab.flat = FlatMode::SizeTree;
+        tab.tree = opened_tree();
+        let page = zenman_core::entry::DirPage {
+            entries: vec![entry("alpha", "", true)],
+            cursor: zenman_core::cursor::Cursor(1),
+            has_more: true,
+            total_count: 4_000,
+            loaded_so_far: 1,
+            path: FsPath::fs("/data/tree").expect("host dir"),
+        };
+        tab.set_page(Arc::new(page));
+        assert!(
+            tab.tree.kids("beta").is_some(),
+            "page 1 of 4 000 rows does not get to declare `beta` gone"
+        );
+        // …and the same page, complete, does.
+        tab.has_more = false;
+        tab.tree = opened_tree();
+        tab.forget_gone_root_children();
+        assert!(
+            tab.tree.kids("beta").is_none(),
+            "the complete listing is the evidence, and it names only `alpha`"
+        );
+    }
+
+    #[test]
+    fn a_refetched_parent_forgets_the_child_node_it_no_longer_names() {
+        // The other half of a re-fetch: `beta/inner` is open, `beta` is re-read without `inner`, and
+        // `inner`'s children must leave with it — the order builder's orphan rule would otherwise
+        // re-attach rows for files that no longer exist (§2's rule is about rows, not only numbers).
+        let mut tree = opened_tree();
+        assert!(tree.kids("beta/inner").is_some(), "seeded open");
+        tree.note_kids(
+            "beta".into(),
+            TreeKids::new(Arc::new(vec![entry("b1.txt", "", false)]), 1, None),
+        );
+        tree.forget_gone_children("beta");
+        assert!(
+            tree.kids("beta/inner").is_none(),
+            "a completed listing that does not name the node proves it gone"
+        );
+    }
+
+    #[test]
+    fn a_truncated_parent_forgets_nothing() {
+        // Page 1 of a node's children is not an inventory: `beta/inner` may be on page 2, and its
+        // rows are real rows. Only a listing the engine says it finished may drop anything.
+        let mut tree = opened_tree();
+        tree.note_kids(
+            "beta".into(),
+            TreeKids::new(
+                Arc::new(vec![entry("b1.txt", "", false)]),
+                4_000,
+                Some(zenman_core::cursor::Cursor(1)),
+            ),
+        );
+        tree.forget_gone_children("beta");
+        assert!(
+            tree.kids("beta/inner").is_some(),
+            "an unfinished listing names nothing away: absence is not evidence here"
+        );
     }
 }
 

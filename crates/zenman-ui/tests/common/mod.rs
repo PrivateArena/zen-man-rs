@@ -435,6 +435,18 @@ pub fn loaded_by_date_descending(loaded: &[String]) -> Vec<String> {
     loaded_by_date(loaded, true)
 }
 
+/// The path [`nested_tree`] builds, **without** building it.
+///
+/// A test that takes a mode off the fixture has to sweep it *before* the fixture is written — a
+/// `000` left by an earlier failed run dies in the builder's own `create_dir_all` — and that needs
+/// the path first. [`FixtureMode`] is the other half.
+#[must_use]
+pub fn nested_tree_path(tag: &str) -> PathBuf {
+    fixture_base()
+        .join(format!("zenman-ui-fixture-{tag}"))
+        .join("nested")
+}
+
 /// A small two-level tree, for the flat (recursive) listing modes — [`listing_tree`] cannot show a
 /// group of more than one row, and step 9d's grouped view needs exactly that.
 ///
@@ -449,8 +461,7 @@ pub fn loaded_by_date_descending(loaded: &[String]) -> Vec<String> {
 /// Eight rows recursively, three in the plain listing.
 #[must_use]
 pub fn nested_tree(tag: &str) -> PathBuf {
-    let root = fixture_base().join(format!("zenman-ui-fixture-{tag}"));
-    let nested = root.join("nested");
+    let nested = nested_tree_path(tag);
     std::fs::create_dir_all(nested.join("alpha")).expect("fixture directory");
     std::fs::create_dir_all(nested.join("beta").join("inner")).expect("fixture directory");
     write(&nested.join("alpha/a1.txt"), b"a1\n");
@@ -493,6 +504,68 @@ pub fn nested_flat_file_rows() -> Vec<(String, bool)> {
         .into_iter()
         .filter(|(_, is_dir)| !is_dir)
         .collect()
+}
+
+// --------------------------------------------------------------------------- fixture modes
+//
+/// Put a path back to `0755`, and shrug if it is not there (yet).
+///
+/// The scratch tree is **persistent** — `fixture_base` deliberately has no pid in it, because that
+/// is what makes a painted path stable across runs — so a test that chmods something to `000` and
+/// then *fails* leaves it unreadable for every run that follows, whose first `create_dir_all` or
+/// `write` dies with a panic blaming the fixture builder instead of the test that broke. `tests/
+/// size_tree.rs`'s `rearm` case was the first to work around that by hand; this is the same sweep,
+/// in the one place the next chmod test cannot forget to call it.
+#[cfg(unix)]
+pub fn sweep_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // Deliberately unchecked: the path may not exist yet (that is the normal case at the head of a
+    // test), and a sweep that cannot run is not a reason to fail the test that asked for one.
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+}
+
+/// A fixture path whose mode a test has taken, handed back when the test ends — **including a
+/// failing one**, because `Drop` runs on the unwind. The [`sweep_mode`] half of it is the other
+/// test's problem solved: together they are why no `000` directory survives a run of this suite.
+#[cfg(unix)]
+pub struct FixtureMode {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl FixtureMode {
+    /// Take `path`'s mode for the rest of the test. Call it **before** the fixture is built: the
+    /// sweep clears what an earlier failed run left, and the promise covers what this one takes.
+    /// A path that does not exist yet is fine — the sweep is a no-op and the restore still runs.
+    #[must_use = "the guard is what puts the mode back; a discarded guard restores it immediately"]
+    pub fn claim(path: &Path) -> Self {
+        sweep_mode(path);
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Restrict the path — the thing the test came here to do.
+    pub fn restrict(&self, mode: u32) {
+        set_mode(&self.path, mode);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FixtureMode {
+    fn drop(&mut self) {
+        // Never panic *inside* a drop that is already unwinding a failed assertion: the mode is
+        // swept again by the next run's `claim`, and a second panic would bury the real one.
+        sweep_mode(&self.path);
+    }
+}
+
+/// Set a fixture path's unix mode, panicking with the path's name if the host refuses.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
 }
 
 // --------------------------------------------------------------------------- wall-clock settling

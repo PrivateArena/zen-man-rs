@@ -143,6 +143,9 @@ window.
 * **Trash-first deletes** — `Del` goes to the bin; a volume without a native bin (measured per path)
   *refuses* rather than silently destroying. `Shift+Delete` / the preference opts into permanent.
 * **`--` for unknown sizes/counts** — never a fake `0` (Go's `(undefined files)` bug, decision D11).
+* **Size Tree** — a fifth `Recursive listing` mode Go never had: one row per file and directory, indented
+  under its parent, every folder row carrying its recursive total with siblings biggest-first, and the
+  mode starting its own measurement walks (`docs/size-tree-design.md`; contracts ledger row 18).
 * **`Saved` without a `✓`** — the pinned font stack has no U+2713 and this egui fork panics on
   missing glyphs; the chip text is deliberately glyph-free.
 * **`KiB/MiB/GiB`** — binary units labelled honestly (Go divided by 1000³ and called it GB).

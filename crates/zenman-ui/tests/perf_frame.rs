@@ -43,7 +43,7 @@ use zenman_core::entry::{DirPage, FileEntry};
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{LayoutMode, PaneSlot, ViewMode};
 use zenman_ui::app::ZenApp;
-use zenman_ui::state::{Tab, panes_for};
+use zenman_ui::state::{FlatMode, Tab, TreeKids, panes_for};
 
 /// Rows in the synthetic listing. Plan §5.8's Done-when names 100 k; 10 k is the point at which a
 /// non-virtualised list is already 40 000 pixels of paint work per frame, and it keeps the whole
@@ -261,5 +261,137 @@ fn the_grid_view_meets_the_same_budget() {
     assert!(
         painted > 0 && painted < ROWS,
         "the grid painted {painted} tiles of {ROWS}: it must virtualise by tile row"
+    );
+}
+
+// --------------------------------------------------------------------------- Size Tree (§7)
+//
+// The mode's own frame budget: `docs/size-tree-design.md` §7 promises the *paint* of a Size
+// Tree tab is a borrow (the order and its frame index are built on the stamp), and §14 credits
+// this file with guarding that. The case below is the gate the rev-2.1 review found missing —
+// before it, nothing in the suite painted a tree at all, and the frame path had been quietly
+// allocating one `Vec` of a slot per tree row three times a frame (§7's cost line, corrected).
+
+/// The tree this case pumps: the synthetic [`ROWS`]-row page **plus** opened nodes, wide and
+/// deep — most of the page's directories listed with 16 children, and a third of those children
+/// themselves listed with 8 more. That is 33 337 visual rows (measured; the same number
+/// `docs/size-tree-design.md` §7 costs against), the "fully expanded tree of a
+/// real folder" the frame is sized for, and the shape where a per-frame `Vec` per row would show
+/// up in the median.
+fn size_tree_shell(tag: &str) -> Harness<'static, ZenApp> {
+    let mut harness = shell_with_rows(tag, ROWS);
+    {
+        let tab: &mut Tab = harness
+            .state_mut()
+            .model
+            .pane_mut(PaneSlot::Left)
+            .active_tab_mut()
+            .expect("the tab is open");
+        tab.flat = FlatMode::SizeTree;
+        let kid = |name: String, is_dir: bool| FileEntry {
+            name,
+            is_dir,
+            is_symlink: false,
+            size: 10,
+            mod_time: None,
+            mode: String::new(),
+            rel_path: String::new(),
+            depth: 0,
+            files_count: None,
+        };
+        let dirs: Vec<String> = tab
+            .entries
+            .entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.name.clone())
+            .collect();
+        for (ix, dir) in dirs.iter().enumerate() {
+            let kids: Vec<FileEntry> = (0..16)
+                .map(|k| kid(format!("{dir}-kid-{k:02}"), k == 0))
+                .collect();
+            tab.tree
+                .note_kids(dir.clone(), TreeKids::new(Arc::new(kids), 16, None));
+            // A third of the nodes go one level deeper: depth is the other half of "expanded".
+            if ix % 3 == 0 {
+                let deep = format!("{dir}/{dir}-kid-00");
+                let grand: Vec<FileEntry> = (0..8)
+                    .map(|k| kid(format!("{deep}-g{k:02}"), false))
+                    .collect();
+                tab.tree
+                    .note_kids(deep, TreeKids::new(Arc::new(grand), 8, None));
+            }
+        }
+    }
+    // The §8 pass asks for one root walk of the fixture on entry; let it answer before the
+    // timed frames so the samples are steady-state frames and not `run_ok` racing a live job.
+    common::settle_until(&mut harness, "the root walk to answer", |h| {
+        let tab = h
+            .state()
+            .model
+            .panes
+            .get(&PaneSlot::Left)
+            .and_then(|p| p.active_tab())
+            .expect("the tab is open");
+        let root = tab.path.host_abs();
+        (root.is_some_and(|root| tab.sizes.contains_key(&root)) && tab.pending_size.is_empty())
+            || tab.tree.walk_failed
+    });
+    harness
+}
+
+#[test]
+fn the_size_tree_meets_the_same_budget() {
+    let mut harness = size_tree_shell("perf-size-tree");
+    for _ in 0..WARM_UP {
+        let _ = harness.run_ok();
+    }
+    let rows = harness
+        .state()
+        .model
+        .panes
+        .get(&PaneSlot::Left)
+        .and_then(|p| p.active_tab())
+        .map(|tab| tab.tree.shared().rows.len())
+        .expect("the tab is open");
+    assert!(
+        rows >= 20_000,
+        "the fixture was meant to expand to well past the 20 000-row floor (measured 33 337), \
+         got {rows}: the frame cost this \
+         case guards is proportional to the row count, so a fixture that never expanded would \
+         measure nothing"
+    );
+    let mut frames = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        let _ = harness.run_ok();
+        frames.push(start.elapsed());
+    }
+    let painted = harness
+        .state()
+        .model
+        .panes
+        .get(&PaneSlot::Left)
+        .and_then(|p| p.active_tab())
+        .map(|tab| tab.scroll.painted)
+        .expect("the tab is open");
+    let mut sorted = frames.clone();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    let worst = *sorted.last().expect("at least one sample");
+    println!(
+        "perf_frame(size tree): {rows} rows — median {median:?}, worst {worst:?}, budget \
+         {MEDIAN_BUDGET:?}, painted {painted} rows/frame (bound {})",
+        max_painted()
+    );
+    assert!(
+        median <= MEDIAN_BUDGET,
+        "the median Size Tree frame over {rows} rows took {median:?}, over the \
+         {MEDIAN_BUDGET:?} budget — §7's rule is that painting the tree is a borrow"
+    );
+    assert!(
+        painted > 0 && painted <= max_painted(),
+        "a Size Tree frame painted {painted} of {rows} rows; the bound is {}",
+        max_painted()
     );
 }

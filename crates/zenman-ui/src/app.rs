@@ -53,8 +53,8 @@ use crate::panels::{
 use crate::persist::Persisted;
 use crate::sidebars::Sidebar;
 use crate::state::{
-    AppModel, DrawerSection, DropTarget, GroupId, GroupTarget, GroupVerb, RowKey, SidebarMode, Tab,
-    TabId, TabSelKind, base_name_len, panes_for, quad_slots,
+    AppModel, DrawerSection, DropTarget, FlatMode, GroupId, GroupTarget, GroupVerb, RowKey,
+    SidebarMode, Tab, TabId, TabSelKind, TreeKids, base_name_len, panes_for, quad_slots,
 };
 use crate::theme::{self, Tokens};
 use crate::widgets::toast;
@@ -90,6 +90,10 @@ pub struct OpenMenu {
 pub enum MenuSubject {
     /// The pane's listing: one row (`Some(ix)`, Go's `isItem`) or its empty space (`None`).
     Listing(Option<usize>),
+    /// A listing row named by its `Tab::row_key` — the form a Size Tree row the page does not hold
+    /// has to use (design §6). Resolved through `Tab::row_by_key` when the menu is adopted, which
+    /// is also when the listing form resolves its index, so the two cannot disagree about timing.
+    Row(String),
     /// A folder that is not a row — a breadcrumb chip (Go's `showFolderContextMenu` + `data-path`).
     Folder(FsPath),
     /// One tab of the pane: Go's `showTabContextMenu` (`tabs.js:351`), named by its [`TabId`] — the
@@ -353,6 +357,21 @@ struct ClipView {
     cut: Option<Arc<HashSet<AbsPath>>>,
     /// The status bar's `N items in action` indicator; `None` when nothing is queued.
     brief: Option<panels::status_bar::ClipStatus>,
+}
+
+/// What [`ZenApp::fetch_node`] did with the listing it was asked for — the three answers a
+/// **re**-read caller has to tell apart, which a "was a listing written?" bool collapses wrongly.
+enum FetchOutcome {
+    /// The listing was read **cleanly** and written into `kids`: it is the engine's report of what
+    /// the directory contains, so a re-read may forget the children it no longer names.
+    Listed,
+    /// The read failed; §B.4 wrote an EMPTY listing so the node stops asking, but that emptiness
+    /// is the shell's rendering of "could not read" and not a claim about the directory — a
+    /// re-read must keep the grandchildren listings it already has (size-cache §8.2's
+    /// "prune only on a clean row", at the listing layer).
+    ReadFailed,
+    /// Nothing was written at all (no request could be built, or the impossible `Running`).
+    NotWritten,
 }
 
 impl ZenApp {
@@ -671,12 +690,28 @@ impl ZenApp {
                     // Not one directory row left to ask about, and a map full of numbers: they are
                     // rows this page no longer shows, and the refresh is what notices.
                     tab.sizes.clear();
+                    tab.sizes_partial.clear();
                 }
+                tab.note_sizes_changed();
             }
             return;
         }
         let refs: Vec<&AbsPath> = keys.iter().collect();
-        let answers = self.session.dir_sizes(&refs);
+        // The `SizeRecord` batch and not the `FileSizes` one, because §10's `~` is a flag and the
+        // projection loses it (`size-cache` §12/D10). Every other mode reads the same `sizes()` pair
+        // it read before, so nothing about them changes.
+        let answers = self.session.dir_size_records(&refs);
+        // §8.5's re-arm, part 1: what the tab *believed* before this batch replaced it. Only the
+        // recheck pass can hold anything — a landing page cleared the map — so this clone is paid
+        // on refreshes, never on arrivals.
+        let held: Vec<AbsPath> = if recheck {
+            self.model
+                .tab_at((slot, ix))
+                .map(|tab| tab.sizes.keys().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
             return;
         };
@@ -685,12 +720,420 @@ impl ZenApp {
             // The answer covers every row the tab shows, so the map starts from it rather than
             // from what it held: a key the engine has is a number no row may paint.
             tab.sizes.clear();
+            tab.sizes_partial.clear();
         }
-        for (path, size) in keys.into_iter().zip(answers) {
-            if let Some(size) = size {
-                tab.sizes.insert(path, size);
+        for (path, record) in keys.into_iter().zip(answers) {
+            if let Some(record) = record {
+                // §10.7's rule for the flag map is the rule for the number map: it is refilled from
+                // the engine's answer and never kept across a refresh, so `sizes_partial` is a
+                // subset of `sizes` and not a memory of a total the engine deleted.
+                if record.has_flag(zenman_core::store::sizes::F_PARTIAL) {
+                    tab.sizes_partial.insert(path.clone());
+                }
+                tab.sizes.insert(path, record.sizes());
             }
         }
+        // §8.5's re-arm, part 2: **a deletion, never an arrival, is the loop-proof.** A key the tab
+        // held on the last pass that the engine no longer answers is the size cache's own report
+        // that something under the tree was deleted (§9.2's rule takes the subject and every
+        // ancestor row with it) — which is exactly the event §8.5 says must get the numbers back
+        // without the user asking. A *landing* walk only ever ADDS keys (the fan-out writes rows
+        // for everything it read; it cannot un-answer a row that was answered a frame ago), so
+        // this cannot fire on the pass that a re-armed walk itself triggers, and the one-shot latch
+        // (`finish_root_walk`) re-closes behind it: one deletion, one walk. In a tree containing an
+        // unreadable directory `satisfied` can never become true, so without this the *first*
+        // delete latched the tab forever; a non-tree tab just gets two bool writes on its dead
+        // `SizeTree`. `sizes_partial` stays consistent for free: it was refilled from the same
+        // answers as `sizes`, and this touches neither map.
+        if recheck
+            && tab.flat == FlatMode::SizeTree
+            && held.iter().any(|path| !tab.sizes.contains_key(path))
+        {
+            tab.tree.allow_remeasure();
+        }
+        // §7's *sizes* stamp, for every mode: the cached tree rows are built out of the map that just
+        // changed. On a tab that is not a tree this is one bool write, which is the point of making
+        // the stamp unconditional (§7's note on the same rule in `Tab::set_page`).
+        tab.note_sizes_changed();
+    }
+
+    /// §8's pass: rebuild the Size Tree orders, and ask for the one walk that sizes each tree tab.
+    ///
+    /// It runs on the logic pass, right after [`Self::refresh_stale_sizes`], for one reason: that is
+    /// the beat on which "what the tree paints a number from" changes, and §7's rule is that the
+    /// order is built on a stamp and *read* per frame. The paint path's own `size_tree::refresh`
+    /// call is gone, so this is the only caller and `RowOrder` stays a pure reader.
+    ///
+    /// The ask is §8.1's whole design in one line — **one** `dir_size(root)` per tab, because the
+    /// fan-out walk writes a row for every descendant directory and a per-node walk would ask the
+    /// same question 20 000 times — and §8.4's loop-proof is the reason it does not run away:
+    ///
+    /// * a tab that is not a Size Tree, an archive listing, or a tree with no host path asks nothing;
+    /// * a root with a job already in `Tab::pending_size` asks nothing (that is the same map the
+    ///   `Folder size` gesture uses, so the two cannot double-ask);
+    /// * `size_subtree_known(root)` **and** a row for the root in `Tab::sizes` means the picture is
+    ///   complete, and nothing is asked;
+    /// * a walk that came back without making the picture complete latches `walk_failed`, which is
+    ///   what turns "the mode measures the folder" into anything other than "the mode starts a job
+    ///   every frame". A folder that is only *temporarily* unreadable is not wedged by the latch:
+    ///   `Refresh`, re-entering the mode and an explicit `Folder size` on the root all clear it, and
+    ///   the case the latch refuses is one the engine itself says it cannot answer.
+    ///
+    /// The latch is kept here and not in `jobs_ui::route`, which is where the job is dropped from
+    /// `pending_size`: `route` has no `Session` to ask whether the walk left a row behind, and the
+    /// pass that owns the asking is the one that can answer it one frame later — `Tab::tree`'s
+    /// `asked` flag is the "a walk is outstanding" memory `route` would otherwise have to hand over.
+    fn tick_size_trees(&mut self) {
+        let slots: Vec<PaneSlot> = self.model.panes.keys().copied().collect();
+        for slot in slots {
+            let Some(ix) = self.shown_tab_index(slot) else {
+                continue;
+            };
+            // (a) the rebuild, on the stamp (§7). `refresh` returns at once when nothing changed, so
+            // the cost of this line on the 59 frames in which nothing did is a bool read.
+            if let Some(tab) = self.model.tab_at_mut((slot, ix))
+                && tab.flat == FlatMode::SizeTree
+            {
+                crate::panels::size_tree::refresh(tab);
+            }
+            // (b) the gate. Every question is answered into copies first: the ask at the bottom
+            // takes `&mut self`, and a tab borrowed across a `Session` call is a borrow the borrow
+            // checker is right to refuse.
+            let Some(tab) = self.model.tab_at((slot, ix)) else {
+                continue;
+            };
+            if tab.flat != FlatMode::SizeTree {
+                continue;
+            }
+            let Some(root) = tab.path.host_abs() else {
+                continue;
+            };
+            // §1.8 of the size-cache design, twice over: an archive tab is refused the mode at all
+            // (`SetFlat`'s guard), and its `Tab::sizes` is empty by `dir_rows`' rule, so a walk of
+            // the *container* would size the zip and paint it on every member row.
+            let archive = matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. });
+            let measured = tab.sizes.contains_key(&root);
+            let asking = tab.pending_size.values().any(|waiting| waiting == &root);
+            let asked = tab.tree.root_walk_asked();
+            let latched = tab.tree.walk_failed;
+            // A still-opening size cache answers every question "no", and latching on that would
+            // spend the tab's one ask on the cache's startup (`size-cache` §14's same rule as
+            // `resolve_tab_sizes`' `is_ready` gate). Wait for it.
+            if !self.session.size_cache().is_ready() {
+                continue;
+            }
+            // The store question comes *after* the cheap flags, not before them, and on exactly
+            // the frames whose answer is used. `size_subtree_known` is a mirror read when the root
+            // has a row and a **store read transaction** when it does not (`SizeService::lookup`
+            // falls through to `reader.read_many` on a miss, and a miss is never memoised) — and
+            // the root has no row for the whole window a walk is in flight, because the fan-out
+            // records the root at the *end* of the walk. Asking it on every frame was therefore
+            // one `begin_read` per frame per shown tree tab while a walk ran, and forever for a
+            // latched tab whose root never got a row.
+            //
+            // The reordering is semantics-preserving, branch for branch:
+            // * `asking` — the finish arm needs `!asking` and the ask arm needs `!asking`, so on a
+            //   frame with a walk out, `known` could only be computed and dropped. Skip it.
+            // * `latched && !asked` — the finish arm needs `asked` and the ask arm needs
+            //   `!latched`; nothing this frame can happen. Skip it.
+            // * `asked && !asking` — the finish arm below. After it, the ask arm cannot fire in
+            //   the same pass whatever `satisfied` says (satisfied ⇒ `!satisfied` is false;
+            //   unsatisfied ⇒ the fresh latch is), so the `continue` changes nothing but borrows.
+            if asking {
+                continue;
+            }
+            if latched && !asked {
+                continue;
+            }
+            let known = !archive && self.session.size_subtree_known(&root);
+            let satisfied = known && measured;
+            if asked {
+                // The walk this tab started has finished (its job left `pending_size` with the
+                // terminal event, `jobs_ui.rs`). Either it made the picture what the gate wants —
+                // in which case the tab is *not* latched, so §8.5's self-healing can ask again
+                // after a delete takes the root's row away — or it did not, and asking again this
+                // frame is the loop §8.4 exists to stop.
+                if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                    tab.tree.finish_root_walk(satisfied);
+                }
+                continue;
+            }
+            if !archive && !latched && !satisfied {
+                self.measure_size(slot, &root);
+            }
+        }
+    }
+
+    /// Read one Size Tree node's children (§3's decision D1: the rows of the tree come from one
+    /// plain listing per opened node, and a node's first fold-out is the moment its listing is
+    /// asked for).
+    ///
+    /// The request is the one a tab change makes for the same folder: [`Session::page_dir`] with a
+    /// **non-flat** [`ListDir`], which answers `Receipt::Done` synchronously — `page_dir` only turns
+    /// a *flat* miss into a job (`session.rs`, "a flat request that is not cached … becomes a
+    /// `JobKind::List` job"), so this cannot hang the frame any longer than listing a folder in a tab
+    /// can, and it lands in the same directory-cache entry `This folder` uses, TTL and all. That is
+    /// the whole reason D1 is cheap.
+    ///
+    /// A node already in `kids` is not read again: the caller asks before the fold, and the fold
+    /// back costs nothing (§14's test 5).
+    fn open_node(&mut self, slot: PaneSlot, key: &str) {
+        // A fold click is a *shown* tab's gesture, so the index is resolved here and carried down:
+        // every helper below takes the address rather than re-deriving "the active tab", which is
+        // exactly the assumption §15 step 5's re-read pass had to give up (see
+        // [`Self::refresh_stale_tree_nodes`]).
+        if let Some(ix) = self.shown_tab_index(slot) {
+            // The outcome is the *re*-read caller's question (was the directory believed, or did
+            // the read fail?); a first fold has no cached grandchildren to weigh against it.
+            let _outcome = self.fetch_node(slot, ix, key);
+        }
+    }
+
+    /// The listing behind [`Self::open_node`], answered with the fact the caller cannot get any
+    /// other way — and there are now **three** of them, because the caller of a *re*-read has to
+    /// tell "the directory says these are its children" apart from "the read failed": see
+    /// [`FetchOutcome`].
+    fn fetch_node(&mut self, slot: PaneSlot, ix: usize, key: &str) -> FetchOutcome {
+        let Some((path, limit)) = self.node_request(slot, ix, key) else {
+            return FetchOutcome::NotWritten;
+        };
+        let origin = self.session.next_origin();
+        let req = ListDir {
+            path,
+            cursor: None,
+            limit,
+            // §9: the tree sorts its own rows on the stamp, so the *engine* is asked for the
+            // listing's ordinary order and never for a sort that would have to stat a directory.
+            // It is also the order the tab's own page was read in, so the cache key matches.
+            sort: zenman_core::store::config::SortSpec::DEFAULT_SORT,
+            flat: zenman_core::services::dirs::FlatMode::Off,
+        };
+        match self.session.page_dir(&req, origin) {
+            Ok(Receipt::Done(page)) => {
+                let total = page.total_count;
+                // §11: this cursor is what the `… and N more` row fetches with, and it is `None`
+                // exactly when the node is fully loaded — which is when that row goes away.
+                let next = page.has_more.then_some(page.cursor);
+                let entries = Arc::new(page.entries.clone());
+                if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                    // `note_kids` is the one place §5.2's `rel_path` rewrite happens, so a fetch site
+                    // cannot forget it and a deep row keys, resolves and deletes like a page row.
+                    tab.tree
+                        .note_kids(key.to_string(), TreeKids::new(entries, total, next));
+                    // The fold-out just ADDED rows — and `Tab::sizes` was resolved over the rows
+                    // that existed before them. `dir_rows` unions in every opened node's children,
+                    // so one stale stamp and the next `refresh_stale_sizes` asks the engine for the
+                    // fresh directory rows too; `note_sizes_changed` at the end of that pass re-stamps
+                    // the order, and `tick_size_trees` — which runs *after* the refresh in the same
+                    // logic pass (`logic`'s own order) — rebuilds it with the numbers, not a `--`.
+                    // A fold-out made during the draw (the triangle's `run_command`) arrives at the
+                    // next pass's refresh the same way; one made by the arrow chord runs inside
+                    // `handle_keys`, the FIRST arm of the pass, so it too is resolved before the
+                    // rebuild on that same pass. No reorder of `logic` is needed either way.
+                    tab.sizes_stale = true;
+                }
+                FetchOutcome::Listed
+            }
+            // A non-flat request cannot answer `Running` (see the method's own doc). Treating it as
+            // the empty answer rather than, say, a retry is the safe half of a case that does not
+            // exist: the origin was never filed anywhere, so a page that did arrive would have no
+            // tab to land in, and a node that keeps its triangle would invite the click again. And
+            // *nothing was written*, which is what the re-read caller needs to know.
+            Ok(Receipt::Running { .. }) => FetchOutcome::NotWritten,
+            Err(e) => {
+                // §B.4: an unreadable node gets an *empty* listing rather than a missing one, which
+                // answers §5.4's "unknown" with "listed, and empty": the triangle goes away, and the
+                // click that just failed cannot become a retry storm. The reason is not the pane's
+                // `error` field — that belongs to the tab's own listing, and a node that will not
+                // read is not the folder's failure. (No logger in this crate; the action log is for
+                // user actions, and this is not one.)
+                let _ = e;
+                if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                    tab.tree.note_kids(
+                        key.to_string(),
+                        TreeKids::new(Arc::new(Vec::new()), 0, None),
+                    );
+                }
+                FetchOutcome::ReadFailed
+            }
+        }
+    }
+
+    /// Re-read an **opened** node because something inside it changed (§15 step 5). The listing is
+    /// [`Self::open_node`]'s — the same `node_request`, the same non-flat [`Session::page_dir`], the
+    /// same `note_kids` write, which is a *replacement* and not an append: the whole point is that
+    /// the row of the deleted file leaves the screen rather than staying on it.
+    ///
+    /// A re-read has two obligations a first read does not, and they are the reason this is a
+    /// method of its own rather than a call to `open_node`:
+    ///
+    /// * the children of a node the new listing **no longer names** go with it
+    ///   ([`SizeTree::forget_gone_children`]) — the order builder's orphan rule re-attaches a
+    ///   vanished node's children one level up, which is right for a page that truncated and wrong
+    ///   for a folder the disk no longer has; and
+    /// * a selection holding a row that just left the listing has to leave too
+    ///   ([`Tab::prune_selection`], which measures against [`Tab::all_rows`] and so sees the new
+    ///   node listing), or `Delete` would name a file the tree no longer shows.
+    ///
+    /// **A failed read is not a statement about what the directory contains**, so it earns
+    /// neither obligation in full: `forget_gone_children` is skipped, because the empty listing
+    /// §B.4 wrote is the shell's rendering of "could not read", not the engine's report that the
+    /// children are gone — throwing away every opened grandchild's listing (and its sizes) over a
+    /// transient `EACCES` would punish state the disk never disputed. This is the size cache's
+    /// §8.2 rule — *prune only on a clean row* — at the listing layer. The selection prune still
+    /// runs, because the empty listing really did replace the rows on screen: a selection holding
+    /// one of them would name a row the tree no longer paints.
+    fn refetch_node(&mut self, slot: PaneSlot, ix: usize, key: &str) {
+        let prune_only = match self.fetch_node(slot, ix, key) {
+            FetchOutcome::Listed => false,
+            FetchOutcome::ReadFailed => true,
+            // Nothing was written, so nothing changed: neither the forget nor the prune has a
+            // fact to act on.
+            FetchOutcome::NotWritten => return,
+        };
+        if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+            if !prune_only {
+                tab.tree.forget_gone_children(key);
+            }
+            tab.prune_selection();
+        }
+    }
+
+    /// §15 step 5: re-read the opened nodes a `DirChanged` just made wrong.
+    ///
+    /// [`jobs_ui::route`] queues every directory the engine reported changed; this decides which of
+    /// them the **tabs of every pane** have *open*, and re-reads exactly those. The three answers:
+    ///
+    /// * the tab's **own directory** → nothing. [`SizeTree::node_key_for`] answers `None` for it,
+    ///   because the root's children are the page and [`Self::reload_stale`] has re-listed it
+    ///   already, on the frame above this one;
+    /// * a directory that is an **opened node** → [`Self::refetch_node`], the fold's own door;
+    /// * a directory nobody opened → nothing. A node with no rows on screen has no rows to
+    ///   correct, and reading it would be IO whose result nobody can see.
+    ///
+    /// **Every tab, not every shown tab.** The queue is drained once per frame and the drain is
+    /// global, so a pass that only consulted the shown tab of each pane *threw the answer away*:
+    /// a Size Tree tab sitting behind another tab in its pane (or behind a sibling pane's focus)
+    /// never got to claim the directory it shows as a node, and its rows kept naming a file the
+    /// engine had already deleted — §2's forbidden state, and one the user could only clear by
+    /// folding the node and reopening it. Two ways out, and the second is the one taken:
+    ///
+    /// * re-queue what no shown tab claimed. Rejected: a directory nobody has open would then sit
+    ///   in the queue forever (nothing ever claims it), so the "queue is a set, drained each pass"
+    ///   invariant the rest of the file relies on would become a slow leak with no bound;
+    /// * scan every tab of every pane. Taken: the scan is *questions*, not IO — see the cost note
+    ///   below — and it makes the pass's answer independent of what the mouse happens to be on,
+    ///   which is the property the mode's own promise ("a row painted is a row believed") asks for.
+    ///
+    /// Cost, bounded: the per-tab work is one `node_key_for` (a component-wise path compare) and
+    /// one `kids` map lookup per queued directory, so a frame with T tabs and Q queued directories
+    /// costs T × Q map lookups and allocates nothing unless a node actually matches. The IO is
+    /// `page_dir` with `FlatMode::Off` **once per matching OPENED node** — never per tab, and a tab
+    /// that is not a Size Tree answers at its `flat` test before any of that.
+    ///
+    /// One re-fetch per node per frame, from two directions: the queue is a *set* (three events
+    /// naming `beta` are one entry, and an event that arrives while this pass is running is queued
+    /// for the next one), and the keys are collected into a `BTreeSet` before the first read, so
+    /// one node cannot be read twice for two spellings of the same directory. Nothing this pass
+    /// does can be its own cause: the read is `page_dir` with `FlatMode::Off`, which is a listing
+    /// and not a mutation — it never queues a `DirChanged`, and its origin is never filed in
+    /// [`Tab::pending`] (the shell's record of "an origin of ours is still answering"), so an
+    /// event naming the node it just read cannot exist. The ordering is the other half of the
+    /// guard: `logic` runs before the pane's commands, so a fold click in the same frame finds the
+    /// listing this pass wrote already in `kids`, and `needs_children` keeps it shut.
+    fn refresh_stale_tree_nodes(&mut self) {
+        let changed = self.model.take_tree_stale();
+        if changed.is_empty() {
+            return;
+        }
+        // (pane, tab, node) — the address `refetch_node` needs, decided on a borrow and read after
+        // it is gone, which is the same reason `tick_size_trees` asks its questions of copies.
+        let mut work: Vec<(PaneSlot, usize, String)> = Vec::new();
+        let slots: Vec<PaneSlot> = self.model.panes.keys().copied().collect();
+        for slot in slots {
+            let count = self
+                .model
+                .panes
+                .get(&slot)
+                .map_or(0, |pane| pane.tabs.len());
+            for ix in 0..count {
+                let Some(tab) = self.model.tab_at((slot, ix)) else {
+                    continue;
+                };
+                if tab.flat != FlatMode::SizeTree {
+                    continue;
+                }
+                let Some(root) = tab.path.host_abs() else {
+                    continue;
+                };
+                let keys: BTreeSet<String> = changed
+                    .iter()
+                    .filter_map(|abs| tab.tree.node_key_for(abs, &root))
+                    // Only a node the user has opened has rows to correct (§15 step 5), and on a
+                    // background tab that is also the whole question: an order it is not painting
+                    // is rebuilt from `kids` the moment the tab is shown.
+                    .filter(|key| tab.tree.kids(key).is_some())
+                    .collect();
+                work.extend(keys.into_iter().map(|key| (slot, ix, key)));
+            }
+        }
+        for (slot, ix, key) in work {
+            self.refetch_node(slot, ix, &key);
+        }
+    }
+
+    /// Append a node's next page (§11's `… and N more` click). The row that asked is the row that
+    /// disappears when the engine stops handing back a cursor, so a fully loaded node has no way to
+    /// ask again and no button left to press.
+    fn load_more_node(&mut self, slot: PaneSlot, key: &str) {
+        let Some(ix) = self.shown_tab_index(slot) else {
+            return;
+        };
+        let Some((path, limit)) = self.node_request(slot, ix, key) else {
+            return;
+        };
+        let Some(cursor) = self
+            .model
+            .tab_at((slot, ix))
+            .and_then(|tab| tab.tree.kids(key))
+            .and_then(|kids| kids.next)
+        else {
+            return;
+        };
+        let origin = self.session.next_origin();
+        let req = ListDir {
+            path,
+            cursor: Some(cursor),
+            limit,
+            sort: zenman_core::store::config::SortSpec::DEFAULT_SORT,
+            flat: zenman_core::services::dirs::FlatMode::Off,
+        };
+        if let Ok(Receipt::Done(page)) = self.session.page_dir(&req, origin) {
+            let next = page.has_more.then_some(page.cursor);
+            if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                tab.tree
+                    .append_kids(key, &page.entries, next, page.total_count);
+            }
+        }
+        // A failed read leaves the cursor where it was: the row stays on screen, and the user's
+        // next click is the retry. Silently dropping the row would hide rows that are still there.
+    }
+
+    /// The node's own listing request, in the tab's coordinates: the tab's folder joined to the
+    /// node's key (§5.1's grammar *is* a relative path), and the page size the tab itself pages at.
+    /// `None` for a tab that is not a Size Tree, or a key that will not parse as a path.
+    ///
+    /// `limit` is the tab's page size and not `0`: `Limits::page_size` clamps a request into
+    /// `[1, dir_page_max]`, so a literal `0` would mean "one row" and not "the default" — the spec
+    /// §15's "0 ⇒ default" is wrong about that clamp, and the tab's own number is the default the
+    /// root page was read at.
+    fn node_request(&self, slot: PaneSlot, ix: usize, key: &str) -> Option<(FsPath, usize)> {
+        let tab = self.model.tab_at((slot, ix))?;
+        if tab.flat != FlatMode::SizeTree || key.is_empty() {
+            return None;
+        }
+        let path = tab.path.join_rel(key).ok()?;
+        Some((path, tab.page_size))
     }
 
     /// The §10.4 pass: every tab a page landed in, or a walk finished under, reads its sizes back
@@ -746,6 +1189,11 @@ impl ZenApp {
                 if let Some(path) = path {
                     if let Some(tab) = self.tab_mut_of(slot) {
                         tab.path = path;
+                        // §12's reset, on the door `navigate_to` does not guard: a new root is a new
+                        // tree, and every key in `kids` and every fold is spelled for the folder the
+                        // tab is leaving. Without this, Back re-attached the previous folder's opened
+                        // nodes under the new root's rows — same spelling, different directory.
+                        tab.tree.reset();
                     }
                     self.list(slot, false, false);
                 }
@@ -772,63 +1220,19 @@ impl ZenApp {
                     .tab_mut_of(slot)
                     .and_then(|tab| tab.entries.entries.get(ix).cloned());
                 let Some(entry) = entry else { return };
-                // Step 13b: entering a row can change **store**. `FsPath::enter`/`as_store` own the
-                // rule (an archive-named row opens its container), and the cap is structural:
-                // `MAX_NEST_DEPTH` is 2, so at depth 2 an archive-named member is a member and the
-                // row activates as a file — "a third level does not open" (§7 row 13).
-                let depth = self
+                self.open_row(slot, entry);
+            }
+            // Design §6's rule, in its most visible arm: a row the tree shows is a row the shell
+            // can open. Resolved through [`Tab::row_by_key`] — the page first, then the opened
+            // node — and then the *same* body the index form runs, store ladder included: a
+            // directory navigates the tab (which resets the tree and re-measures the new root,
+            // §12), a file does whatever the page's same-named row would do.
+            PaneCommand::OpenKey { key } => {
+                let entry = self
                     .tab_mut_of(slot)
-                    .map(|tab| tab.path.store_depth())
-                    .unwrap_or_default();
-                let opens_store = entry.is_dir
-                    || (zenman_core::path::is_archive_name(&entry.name)
-                        && depth < zenman_core::archive::MAX_NEST_DEPTH);
-                let child = {
-                    let Some(tab) = self.tab_mut_of(slot) else {
-                        return;
-                    };
-                    let joined = if entry.rel_path.is_empty() {
-                        tab.path.enter(&entry.name).ok()
-                    } else {
-                        // The row's own path — which for an archive row means "resolved against the
-                        // store root", because a member's `rel_path` is its whole internal path
-                        // (`Tab::row_fs`). Joining that on the listed directory would double it and
-                        // open a path that does not exist.
-                        tab.row_fs(&entry)
-                    };
-                    let joined = joined.or_else(|| tab.path.enter(&entry.name).ok());
-                    joined.map(|joined| {
-                        // `as_store` is the store switch; anything it refuses (a plain file, a
-                        // depth-2 member) stays the plain joined path.
-                        if opens_store {
-                            joined.as_store().unwrap_or(joined)
-                        } else {
-                            joined
-                        }
-                    })
-                };
-                let Some(child) = child else { return };
-                if opens_store {
-                    self.remember_selection(slot);
-                    if let Some(tab) = self.tab_mut_of(slot) {
-                        tab.navigate_to(child, entry.name.clone());
-                    }
-                    self.list(slot, false, false);
-                } else {
-                    // A file row (or a member past the store cap): hand it to the desktop. This is
-                    // the same behaviour the menu's `Open` row runs — `Command::Open` and this arm
-                    // are two front ends on one action (plan **D7**) — and until now this arm only
-                    // *said* the row was opened. The path is the row's own `row_abs`, because a
-                    // double-click owes nothing to what the first click of the pair selected.
-                    let Some(abs) = self.shown_tab(slot).and_then(|tab| tab.row_abs(&entry)) else {
-                        self.notices.post(
-                            crate::widgets::toast::Level::Warning,
-                            format!("open {}: this tab lists no local path", entry.name),
-                        );
-                        return;
-                    };
-                    self.run_open(slot, vec![abs], Some(child));
-                }
+                    .and_then(|tab| tab.row_by_key(&key).cloned());
+                let Some(entry) = entry else { return };
+                self.open_row(slot, entry);
             }
             PaneCommand::FolderContext { path, at } => {
                 // Go's breadcrumb `contextmenu` handler passed the chip's `data-path` to
@@ -873,6 +1277,20 @@ impl ZenApp {
                         .fold_right_click(ix, |i| tab.entries.entries.get(i).map(Tab::row_key));
                 }
             }
+            // The key-carrying twin: same fold rule (an unselected deep row is selected by its
+            // right-click; a row already inside the selection leaves the set alone), same
+            // record-don't-draw timing; only the resolver differs — the menu names the row by key
+            // and `open_requested_menu` resolves it through `row_by_key`.
+            PaneCommand::ContextKey { key, at } => {
+                self.context_request = Some(MenuRequest {
+                    slot,
+                    subject: MenuSubject::Row(key.clone()),
+                    at,
+                });
+                if let Some(tab) = self.tab_mut_of(slot) {
+                    tab.sel.fold_right_click_key(&key);
+                }
+            }
             // The size hold's arm request (§11.1): the pane owns the row, the timer and the
             // decision; the shell owns the pixels the gesture is made of, and this is the frame's
             // report of where to put them. Cheap by construction — one small struct per frame,
@@ -885,9 +1303,21 @@ impl ZenApp {
             PaneCommand::Sort(column) => {
                 if let Some(tab) = self.tab_mut_of(slot) {
                     // Go's own rule (`api/dir.go:121-124`): a fresh column starts *ascending*, and
-                    // only a second click on the column already in play reverses it.
-                    let descending = tab.sort.column == column && !tab.sort.descending;
-                    tab.resort(zenman_core::store::config::SortSpec { column, descending });
+                    // only a second click on the column already in play reverses it — the same rule
+                    // [`SizeTree::set_sort`] applies to the tree's own sort, so the header behaves
+                    // identically whichever order it is describing.
+                    //
+                    // §9: in a Size Tree the click changes **the tree's** sort and not the tab's.
+                    // `Tab::sort` is what `list_at` sends to the engine and what `resort` re-reads
+                    // the page with; the tree's rows are neither, and §9's whole point is that no
+                    // engine call may be needed to re-order them. Everything else — every other
+                    // mode, every other click — keeps the old path untouched.
+                    if tab.flat == FlatMode::SizeTree {
+                        tab.tree.set_sort(column);
+                    } else {
+                        let descending = tab.sort.column == column && !tab.sort.descending;
+                        tab.resort(zenman_core::store::config::SortSpec { column, descending });
+                    }
                 }
             }
             PaneCommand::ToggleGrid => {
@@ -905,18 +1335,64 @@ impl ZenApp {
                 // walks (`ListDir::flat`) and which cache entry answers (`DirCacheKey::flat`), so the
                 // click re-lists instead of re-painting. Go's toolbar did the same — the dropdown
                 // called `loadDirectory` again (`navigation.js:92-97`).
+                // §15 step 3's archive guard. An archive's members have **no size cache to read**:
+                // `size-cache` §17.2 — nothing ever writes an `ar:` row, so every directory row would
+                // read `--` forever — and `Session::page_dir`, the call a per-node fold-out makes, is
+                // a host-path call (`require_local`), so a fold-out inside an archive could only fail
+                // (§B.4). A mode that cannot show a number and cannot open a folder is not a mode, so
+                // the click is refused and the reason is said out loud.
+                if flat == FlatMode::SizeTree
+                    && self.tab_mut_of(slot).is_some_and(|tab| {
+                        matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
+                    })
+                {
+                    self.notices.post(
+                        toast::Level::Warning,
+                        "size tree: an archive's members have no size cache",
+                    );
+                    return;
+                }
                 if let Some(tab) = self.tab_mut_of(slot) {
                     tab.flat = flat;
                     // The rows the new mode still has keep their selection (keys are listing-relative
                     // paths, and a root row's rel path *is* its name); [`Tab::set_page_keeping_selection`]
                     // prunes the rest when the page lands.
                     tab.collapsed_groups.clear();
+                    // §12: the tree's state belongs to the mode the way the group folds belong to the
+                    // flat modes — leaving it drops it, entering it starts from nothing (and from the
+                    // tree's own biggest-first default, §9). `Tab::sort` is left alone on purpose: it
+                    // is the order the *listing* is in, and the mode the tab comes back to must come
+                    // back the way the user left it.
+                    tab.tree.reset();
                 }
                 self.list(slot, false, false);
             }
             PaneCommand::LoadMore => self.list(slot, true, false),
+            PaneCommand::FoldNode { key, expand } => {
+                // One click, one fold, one listing read: fetch first (a no-op when the node is
+                // already listed, which `apply_events` has just checked) and then put the fold where
+                // the click asked for it, so the children are in `kids` before the order is rebuilt
+                // and the very next frame shows them.
+                if expand {
+                    self.open_node(slot, &key);
+                }
+                if let Some(tab) = self.tab_mut_of(slot) {
+                    tab.tree.set_folded(&key, !expand);
+                }
+            }
+            PaneCommand::LoadMoreNode { key } => self.load_more_node(slot, &key),
             PaneCommand::LoadAll => self.list(slot, true, true),
-            PaneCommand::Refresh => self.list(slot, false, false),
+            PaneCommand::Refresh => {
+                // §12's `Refresh` row, for a Size Tree: re-list the root (below), drop the opened
+                // nodes' listings, keep the folds, and unlatch the walk — the user just said the
+                // picture may be wrong, which is exactly the fact the latch assumed it was not.
+                if let Some(tab) = self.tab_mut_of(slot)
+                    && tab.flat == FlatMode::SizeTree
+                {
+                    tab.tree.forget_listed();
+                }
+                self.list(slot, false, false);
+            }
             PaneCommand::NewTab => {
                 let path = self
                     .tab_mut_of(slot)
@@ -957,10 +1433,82 @@ impl ZenApp {
                     at,
                 });
             }
-            PaneCommand::BeginDrag { ix } => self.begin_drag(slot, ix),
-            PaneCommand::DropInto { ix, copy } => self.drop_into_row(slot, ix, copy),
+            PaneCommand::BeginDrag { ix } => {
+                let entry = self
+                    .tab_mut_of(slot)
+                    .and_then(|tab| tab.entries.entries.get(ix).cloned());
+                let Some(entry) = entry else { return };
+                self.begin_drag_row(slot, &entry);
+            }
+            PaneCommand::BeginDragKey { key } => {
+                let entry = self
+                    .tab_mut_of(slot)
+                    .and_then(|tab| tab.row_by_key(&key).cloned());
+                let Some(entry) = entry else { return };
+                self.begin_drag_row(slot, &entry);
+            }
+            PaneCommand::DropInto { ix, copy } => {
+                let entry = self
+                    .tab_mut_of(slot)
+                    .and_then(|tab| tab.entries.entries.get(ix).cloned());
+                let Some(entry) = entry else { return };
+                self.drop_into_entry(slot, entry, copy);
+            }
+            PaneCommand::DropIntoKey { key, copy } => {
+                let entry = self
+                    .tab_mut_of(slot)
+                    .and_then(|tab| tab.row_by_key(&key).cloned());
+                let Some(entry) = entry else { return };
+                self.drop_into_entry(slot, entry, copy);
+            }
             PaneCommand::DropOnBackground { copy } => self.drop_into_pane(slot, copy),
-            PaneCommand::CommitRename { ix, name } => self.commit_rename(slot, ix, name),
+            PaneCommand::CommitRename { ix, name } => {
+                let tab = self.tab_mut_of(slot);
+                let entry = tab.and_then(|tab| tab.entries.entries.get(ix).cloned());
+                match entry {
+                    Some(entry) => self.commit_rename_row(slot, &entry, name),
+                    // The row the editor was drawn over is gone: disarm, exactly as the old body
+                    // did when its index answered `None`.
+                    None => {
+                        if let Some(tab) = self.tab_mut_of(slot) {
+                            tab.rename_target = None;
+                            tab.rename_editor = None;
+                        }
+                    }
+                }
+            }
+            PaneCommand::CommitRenameKey { key, name } => {
+                let entry = self
+                    .tab_mut_of(slot)
+                    .and_then(|tab| tab.row_by_key(&key).cloned());
+                match entry {
+                    Some(entry) => self.commit_rename_row(slot, &entry, name),
+                    None => {
+                        if let Some(tab) = self.tab_mut_of(slot) {
+                            tab.rename_target = None;
+                            tab.rename_editor = None;
+                        }
+                    }
+                }
+            }
+            // Arm the in-cell rename on a named row — the keyed twin of what <kbd>F2</kbd>'s
+            // `start_rename` does with the selection's one key. `finish_editor` seeds the buffer
+            // through `row_by_key`, so a deep row gets its field like any other.
+            PaneCommand::BeginRenameKey { key } => {
+                let found = self
+                    .tab_mut_of(slot)
+                    .is_some_and(|tab| tab.row_by_key(&key).is_some());
+                if !found {
+                    self.notices.post(
+                        crate::widgets::toast::Level::Warning,
+                        format!("rename: no row {key:?}"),
+                    );
+                    return;
+                }
+                if let Some(tab) = self.tab_mut_of(slot) {
+                    tab.rename_target = Some(key);
+                }
+            }
             PaneCommand::CancelRename => {
                 if let Some(tab) = self.tab_mut_of(slot) {
                     tab.rename_target = None;
@@ -993,17 +1541,82 @@ impl ZenApp {
         }
     }
 
+    /// The body both `PaneCommand::Open{ix}` and its keyed twin run (Step 4's extraction: one
+    /// behaviour, two addressing forms — plan **D7**'s rule read from the command side).
+    fn open_row(&mut self, slot: PaneSlot, entry: zenman_core::entry::FileEntry) {
+        // Step 13b: entering a row can change **store**. `FsPath::enter`/`as_store` own the
+        // rule (an archive-named row opens its container), and the cap is structural:
+        // `MAX_NEST_DEPTH` is 2, so at depth 2 an archive-named member is a member and the
+        // row activates as a file — "a third level does not open" (§7 row 13).
+        let depth = self
+            .tab_mut_of(slot)
+            .map(|tab| tab.path.store_depth())
+            .unwrap_or_default();
+        let opens_store = entry.is_dir
+            || (zenman_core::path::is_archive_name(&entry.name)
+                && depth < zenman_core::archive::MAX_NEST_DEPTH);
+        let child = {
+            let Some(tab) = self.tab_mut_of(slot) else {
+                return;
+            };
+            let joined = if entry.rel_path.is_empty() {
+                tab.path.enter(&entry.name).ok()
+            } else {
+                // The row's own path — which for an archive row means "resolved against the
+                // store root", because a member's `rel_path` is its whole internal path
+                // (`Tab::row_fs`). Joining that on the listed directory would double it and
+                // open a path that does not exist.
+                tab.row_fs(&entry)
+            };
+            let joined = joined.or_else(|| tab.path.enter(&entry.name).ok());
+            joined.map(|joined| {
+                // `as_store` is the store switch; anything it refuses (a plain file, a
+                // depth-2 member) stays the plain joined path.
+                if opens_store {
+                    joined.as_store().unwrap_or(joined)
+                } else {
+                    joined
+                }
+            })
+        };
+        let Some(child) = child else { return };
+        if opens_store {
+            self.remember_selection(slot);
+            if let Some(tab) = self.tab_mut_of(slot) {
+                tab.navigate_to(child, entry.name.clone());
+            }
+            self.list(slot, false, false);
+        } else {
+            // A file row (or a member past the store cap): hand it to the desktop. This is
+            // the same behaviour the menu's `Open` row runs — `Command::Open` and this arm
+            // are two front ends on one action (plan **D7**) — and until now this arm only
+            // *said* the row was opened. The path is the row's own `row_abs`, because a
+            // double-click owes nothing to what the first click of the pair selected.
+            let Some(abs) = self.shown_tab(slot).and_then(|tab| tab.row_abs(&entry)) else {
+                self.notices.post(
+                    crate::widgets::toast::Level::Warning,
+                    format!("open {}: this tab lists no local path", entry.name),
+                );
+                return;
+            };
+            self.run_open(slot, vec![abs], Some(child));
+        }
+    }
+
     // ------------------------------------------------------------------------ drag & drop (10c)
 
     /// Go's `dragstart` (`file-list.js:299-306`): a row outside the selection *replaces* it, and the
-    /// payload is the selection, not the row. The mode is the clipboard's own op, which is what makes a
-    /// Go drag "paste the clipboard into that folder" rather than a copy of what was grabbed.
-    fn begin_drag(&mut self, slot: PaneSlot, ix: usize) {
+    /// payload is the selection, not the row. The mode is the clipboard's own op, which is what makes
+    /// a Go drag "paste the clipboard into that folder" rather than a copy of what was grabbed.
+    ///
+    /// One body for both addressing forms (Step 4): `BeginDrag{ix}` resolves its row out of the
+    /// page, `BeginDragKey{key}` through [`Tab::row_by_key`], and the payload rule — a grabbed row
+    /// inside the selection drags the whole selection, one outside it drags only itself — is
+    /// identical. The selection side is [`Self::selection_fs`], which walks [`Tab::all_rows`], so a
+    /// selection of deep rows drags deep paths.
+    fn begin_drag_row(&mut self, slot: PaneSlot, entry: &zenman_core::entry::FileEntry) {
         let paths = {
             let Some(tab) = self.shown_tab(slot) else {
-                return;
-            };
-            let Some(entry) = tab.entries.entries.get(ix) else {
                 return;
             };
             let key = Tab::row_key(entry);
@@ -1041,7 +1654,17 @@ impl ZenApp {
     }
 
     /// A drop on a directory row: Go's `executeFileOp('paste', sources, path)` (`file-list.js:320-330`).
-    fn drop_into_row(&mut self, slot: PaneSlot, ix: usize, copy: bool) {
+    ///
+    /// Both addressing forms land here (Step 4): the caller resolves the row — by listing index for
+    /// `DropInto{ix}`, by [`Tab::row_by_key`] for `DropIntoKey{key}` — and the paste below is the
+    /// same one, into the row's own `row_abs`, which for a deep folder row is the folder the
+    /// pointer sits on and not the tab's page next door.
+    fn drop_into_entry(
+        &mut self,
+        slot: PaneSlot,
+        entry: zenman_core::entry::FileEntry,
+        copy: bool,
+    ) {
         // An archive pane is not a writable destination: its rows' `row_abs` answers the
         // *container*, so without this gate a drop on a member row would paste next to the zip.
         // Same refusal (and same words) as the keyboard ladder's [`Self::READ_ONLY_REFUSED`].
@@ -1054,12 +1677,6 @@ impl ZenApp {
             return;
         }
         let Some(payload) = self.take_drag(copy) else {
-            return;
-        };
-        let Some(entry) = self
-            .tab_mut_of(slot)
-            .and_then(|tab| tab.entries.entries.get(ix).cloned())
-        else {
             return;
         };
         if !entry.is_dir {
@@ -1250,10 +1867,20 @@ impl ZenApp {
         // reason: after the event drain, so an answer never races the request that superseded it.
         crate::dialogs::search_manager::tick(self, ctx);
         self.reload_stale();
+        // §15 step 5: the Size Tree's *rows*, on the same beat as its re-list. A `DirChanged`
+        // inside an opened node names a directory the tab does not list (it lists the parent), so
+        // `reload_stale` cannot reach it and the node's listing on screen is the one the engine
+        // just changed. Queued by `jobs_ui::route`, drained here, before the size pass and the
+        // order rebuild so the corrected rows are the ones the frame stamps and paints.
+        self.refresh_stale_tree_nodes();
         // The size map, after the reloads: a page that landed this frame (a `DirPageReady`, or a
         // `DirChanged` that queued a re-list) has its directory rows resolved here, once, before
         // any painter asks for a cell (§10.4).
         self.refresh_stale_sizes();
+        // §8's pass, on the same "the engine's answers changed" beat: the Size Tree orders are
+        // rebuilt on their stamps (the paint path is a reader, §7), and the one walk that sizes a
+        // tree tab is asked for, once, behind §8.4's gate.
+        self.tick_size_trees();
         // The user-icon prime (`.scratch/PLAN_file-picker.md` step 2, widened to Quick Launch by
         // `docs/quick-launch-plan.md` §4): the stored icon names of the action list *and* the quick
         // rows reach `icons::prime` from the frame's logic pass, before any painter can ask for a
@@ -2512,34 +3139,32 @@ impl ZenApp {
             return;
         };
         let (target, folder) = match subject {
-            MenuSubject::Listing(ix) => match ix {
-                Some(ix) => {
-                    let tab = self
-                        .model
-                        .panes
-                        .get(&slot)
-                        .and_then(|pane| pane.active_tab());
-                    let entry = tab.and_then(|tab| tab.entries.entries.get(ix));
-                    let on_dir = entry.is_some_and(|entry| entry.is_dir);
-                    // Design §3: the row is what `classify` answers for, and a directory is never
-                    // runnable — so the `stat` + 8-byte read is only paid for a file row, which keeps
-                    // `classify`'s one-`stat` budget honest. An archive listing is skipped for the same
-                    // reason `run_open` names: `Tab::row_abs` answers the **container** for a member, so
-                    // the question would be about the `.zip`, not the row. No path at all (a row that
-                    // vanished between the click and the draw) is "not runnable", the safe answer: the
-                    // row is absent, not greyed.
-                    let on_run = !on_dir
-                        && tab.is_some_and(|tab| {
-                            !matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
-                        })
-                        && entry
-                            .zip(tab)
-                            .and_then(|(entry, tab)| tab.row_abs(entry))
-                            .is_some_and(|path| self.session.run_kind(&path).is_runnable());
-                    (MenuTarget::Row { on_dir, on_run }, None)
+            MenuSubject::Listing(ix) => {
+                let tab = self
+                    .model
+                    .panes
+                    .get(&slot)
+                    .and_then(|pane| pane.active_tab());
+                match ix {
+                    Some(ix) => {
+                        let entry = tab.and_then(|tab| tab.entries.entries.get(ix));
+                        (self.row_menu_target(tab, entry), None)
+                    }
+                    None => (MenuTarget::Background, None),
                 }
-                None => (MenuTarget::Background, None),
-            },
+            }
+            // The keyed twin: same facts, resolved one frame later through `row_by_key` — which
+            // answers the page first and the opened nodes after, so a deep row's menu is about the
+            // deep row and a page row's key finds the same entry the index did.
+            MenuSubject::Row(ref key) => {
+                let tab = self
+                    .model
+                    .panes
+                    .get(&slot)
+                    .and_then(|pane| pane.active_tab());
+                let entry = tab.and_then(|tab| tab.row_by_key(key));
+                (self.row_menu_target(tab, entry), None)
+            }
             MenuSubject::Folder(path) => (MenuTarget::Folder, Some(path)),
             // No field is added to `OpenMenu`: `target` already carries the id (and is `Copy`), so a
             // fourth one would be a second spelling of the same identity.
@@ -2573,6 +3198,34 @@ impl ZenApp {
             at,
             id: egui::Id::unique("zenman-menu"),
         });
+    }
+
+    /// The two facts a **row** menu needs — is it a directory, is it runnable — from the resolved
+    /// entry, whichever addressing form named it (Step 4's extraction: `Listing{ix}` and
+    /// `Row{key}` resolve differently and then share this body, so the two can never disagree
+    /// about what a row's menu offers).
+    fn row_menu_target(
+        &self,
+        tab: Option<&Tab>,
+        entry: Option<&zenman_core::entry::FileEntry>,
+    ) -> MenuTarget {
+        let on_dir = entry.is_some_and(|entry| entry.is_dir);
+        // Design §3: the row is what `classify` answers for, and a directory is never
+        // runnable — so the `stat` + 8-byte read is only paid for a file row, which keeps
+        // `classify`'s one-`stat` budget honest. An archive listing is skipped for the same
+        // reason `run_open` names: `Tab::row_abs` answers the **container** for a member, so
+        // the question would be about the `.zip`, not the row. No path at all (a row that
+        // vanished between the click and the draw) is "not runnable", the safe answer: the
+        // row is absent, not greyed.
+        let on_run = !on_dir
+            && tab.is_some_and(|tab| {
+                !matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
+            })
+            && entry
+                .zip(tab)
+                .and_then(|(entry, tab)| tab.row_abs(entry))
+                .is_some_and(|path| self.session.run_kind(&path).is_runnable());
+        MenuTarget::Row { on_dir, on_run }
     }
 
     /// What the open menu shows, as data — the same call [`Self::draw_menu`] makes, so a test can read
@@ -2633,7 +3286,10 @@ impl ZenApp {
         let all_dirs = tab.is_some_and(|tab| {
             let mut any = false;
             let mut all = true;
-            for entry in &tab.entries.entries {
+            // `all_rows`, not the page: the menu that a deep right-click raises acts on the deep
+            // row, so its `copy inside`/`cut inside` enable state has to read the deep row too
+            // (design §6).
+            for entry in tab.all_rows() {
                 if tab.sel.contains(crate::state::Tab::row_key(entry)) {
                     any = true;
                     all &= entry.is_dir;
@@ -2957,6 +3613,9 @@ impl ZenApp {
             | Command::MoveBottom
             | Command::PageUp
             | Command::PageDown => self.move_cursor(slot, command),
+            // The Size Tree fold pair (design §10/D8). Bound on `ArrowLeft`/`ArrowRight`, which
+            // nothing else answers, and a no-op outside a Size Tree tab — see [`Self::fold_cursor`].
+            Command::FoldNode | Command::UnfoldNode => self.fold_cursor(slot, command),
             Command::Copy => self.clipboard_store(slot, ClipOp::Copy, ClipScope::Selected, ctx),
             Command::Cut => self.clipboard_store(slot, ClipOp::Cut, ClipScope::Selected, ctx),
             Command::CopyInside => self.clipboard_store(slot, ClipOp::Copy, ClipScope::Inside, ctx),
@@ -3119,13 +3778,14 @@ impl ZenApp {
         if self.in_archive(slot) {
             return;
         }
-        let found = self.shown_tab(slot).and_then(|tab| {
-            tab.entries
-                .entries
-                .iter()
-                .find(|entry| Tab::row_key(entry) == key)
-                .and_then(|entry| tab.row_abs(entry))
-        });
+        // Design §6's resolver, not a page scan: the hold's `HoldSight` key is a `Tab::row_key`,
+        // which `hold_sight` reads off *any* row the order answers — a deep tree directory
+        // included. Resolving through [`Tab::row_by_key`] is what makes a 1.5 s hold on
+        // `beta/inner` measure `beta/inner` and not silently nothing (or, one frame after a
+        // re-sort, the wrong row).
+        let found = self
+            .shown_tab(slot)
+            .and_then(|tab| tab.row_by_key(key).and_then(|entry| tab.row_abs(entry)));
         if let Some(path) = found {
             self.measure_size(slot, &path);
         }
@@ -3151,9 +3811,7 @@ impl ZenApp {
             None => Vec::new(),
             Some(tab) => {
                 let mut seen: BTreeSet<AbsPath> = BTreeSet::new();
-                tab.entries
-                    .entries
-                    .iter()
+                tab.all_rows()
                     .filter(|entry| entry.is_dir && tab.sel.contains(Tab::row_key(entry)))
                     .filter_map(|entry| tab.row_abs(entry))
                     .filter(|path| seen.insert(path.clone()))
@@ -3191,6 +3849,18 @@ impl ZenApp {
         {
             return;
         }
+        // §8.4's latch bookkeeping, in the one place that knows an ask happened: when the walk is of
+        // a Size Tree tab's **own root**, the auto-measure pass has an outstanding walk to wait for,
+        // and an explicit `Folder size` on the root doubles as the user unlatching the pass's
+        // refusal ("I know something you don't"). Both halves are why the mark lives here and not at
+        // the pass's own call site.
+        if let Some(tab) = self.model.tab_at_mut((slot, ix))
+            && tab.flat == FlatMode::SizeTree
+            && tab.path.host_abs().as_ref() == Some(path)
+        {
+            tab.tree.allow_remeasure();
+            tab.tree.note_root_walk();
+        }
         let origin = self.session.next_origin();
         match self.session.dir_size(path, origin) {
             Receipt::Done(_) => self.resolve_tab_sizes(slot, ix),
@@ -3198,9 +3868,18 @@ impl ZenApp {
                 let tab_id = self.model.tab_at((slot, ix)).map(|tab| tab.id);
                 if let Some(info) = self.session.job_info(job) {
                     self.jobs.track(info, Some(slot), tab_id);
-                }
-                if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
-                    tab.pending_size.insert(job, path.clone());
+                    // The wait is filed **only for a tracked job**, because only a tracked job can
+                    // end: `jobs_ui`'s terminal event removes the entry by looking the job up in
+                    // `by_origin`, and a job that was never tracked has no entry there — its "wait"
+                    // would outlive the walk and hold the door shut for the tab's life. For a Size
+                    // Tree that is the auto-measure gate (`asking` reads `pending_size`) never
+                    // running again; for `Folder size` it is a dedup that refuses every retry.
+                    // An *untracked* job (no `job_info` — the session does not know it) is now
+                    // simply not filed: nothing else reads `pending_size` for a job the shell
+                    // never tracked, so the old insert bought only the stick.
+                    if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                        tab.pending_size.insert(job, path.clone());
+                    }
                 }
             }
         }
@@ -3242,18 +3921,15 @@ impl ZenApp {
         crate::dialogs::extract::start(self, slot, &tab.path, sources, policy);
     }
 
-    /// The selection's absolute **host** paths, in listing order (plan §5.8's display-order fix).
-    /// In an archive listing [`Tab::row_abs`] answers the *container*, so this is only honest for
-    /// the genuinely-host callers left on it — open / rename / delete / chmod / copy-path text —
-    /// all of which the dispatch ladder refuses inside an archive. Clipboard queueing and dragging
-    /// use [`Self::selection_fs`], which keeps members.
+    /// The selection's absolute **host** paths, in listing order (plan §5.8's display-order fix)
+    /// extended over the whole tree: the page's selected rows first, then every opened node's
+    /// (design §6 — a deep row is a row the shell can delete, rename and copy, so it must answer
+    /// its own path and not be silently dropped from the batch).
     pub(crate) fn selection_abs(&self, slot: PaneSlot) -> Vec<AbsPath> {
         let Some(tab) = self.shown_tab(slot) else {
             return Vec::new();
         };
-        tab.entries
-            .entries
-            .iter()
+        tab.all_rows()
             .filter(|entry| tab.sel.contains(Tab::row_key(entry)))
             .filter_map(|entry| tab.row_abs(entry))
             .collect()
@@ -3262,38 +3938,47 @@ impl ZenApp {
     /// The selection's paths in the pane's own store, in listing order — the clipboard/drag
     /// currency: host rows give host paths, archive rows give the **member** path, never the
     /// container.
+    ///
+    /// The walk is [`Tab::all_rows`], not the page (design §6): "in listing order" therefore
+    /// promises *page rows in listing order, then opened-node children in key order* — parents
+    /// before their own children, which is the order a paste or a recursive copy wants anyway, and
+    /// deterministic because both halves are. This is the one function the `Copy`/`Cut`/drag
+    /// chords pay, and it is why a deep selection copies the deep file and not the root.
     pub(crate) fn selection_fs(&self, slot: PaneSlot) -> Vec<FsPath> {
         let Some(tab) = self.shown_tab(slot) else {
             return Vec::new();
         };
-        tab.entries
-            .entries
-            .iter()
+        tab.all_rows()
             .filter(|entry| tab.sel.contains(Tab::row_key(entry)))
             .filter_map(|entry| tab.row_fs(entry))
             .collect()
     }
 
-    /// The index of the only selected row — `None` when none or several are selected. The one
+    /// The key of the only selected row — `None` when none or several are selected, **or when the
+    /// key names no row the tab can resolve** (a row the listing has already dropped). The one
     /// question the selection answers for single-row activation and for Go's `-inside` chords.
-    fn single_selected_ix(&self, slot: PaneSlot) -> Option<usize> {
+    ///
+    /// It replaced a *listing index*: the index answer could not name a deep tree row at all, and
+    /// the callers that needed an index now go through the key-carrying `PaneCommand` (design §6),
+    /// so the key is the one spelling every caller can use — page row or tree row alike.
+    fn single_selected_key(&self, slot: PaneSlot) -> Option<String> {
         let tab = self.shown_tab(slot)?;
         if tab.sel.len() != 1 {
             return None;
         }
-        tab.entries
-            .entries
-            .iter()
-            .position(|entry| tab.sel.contains(Tab::row_key(entry)))
+        let key = tab.sel.keys().iter().next()?;
+        tab.row_by_key(key).is_some().then(|| key.clone())
     }
 
     /// The one selected row when it is a directory — Go's `getSelectedDir()`
     /// (`keyboard.js:139-150`), which demands *exactly one* selection for the `-inside` chords. The
-    /// row's own path, so a member directory answers the member and not its container.
+    /// row's own path, so a member directory answers the member and not its container, and a deep
+    /// tree directory answers the deep folder (`single_selected_key` resolves through
+    /// [`Tab::row_by_key`]).
     fn single_selected_dir(&self, slot: PaneSlot) -> Option<FsPath> {
-        let ix = self.single_selected_ix(slot)?;
+        let key = self.single_selected_key(slot)?;
         let tab = self.shown_tab(slot)?;
-        let entry = tab.entries.entries.get(ix)?;
+        let entry = tab.row_by_key(&key)?;
         if !entry.is_dir {
             return None;
         }
@@ -3573,9 +4258,10 @@ impl ZenApp {
         let seed = self
             .shown_tab(slot)
             .and_then(|tab| {
-                tab.entries
-                    .entries
-                    .iter()
+                // `all_rows`: the prompt seeds with the selected row's own mode, and a deep
+                // tree row has one just as a page row has — the same §6 rule the paths above
+                // already follow.
+                tab.all_rows()
                     .find(|entry| tab.sel.contains(Tab::row_key(entry)))
             })
             .map(|entry| octal_text_of(&entry.mode))
@@ -4278,18 +4964,20 @@ impl ZenApp {
     /// The rename the in-cell editor committed (plan §5.8: "commits on Enter … and validates the name
     /// through `ops::rename::validate_name` before submitting" — the engine's own guard is that
     /// validation, and its answer comes back *into the cell* as an inline error).
-    fn commit_rename(&mut self, slot: PaneSlot, ix: usize, name: String) {
+    ///
+    /// One body for `CommitRename{ix}` and `CommitRenameKey{key}` (Step 4): the caller resolves the
+    /// row, and a rename of a deep row is the same `row_abs`-based request as a rename of a page
+    /// row — §5.2's `rel_path` rewrite is what makes the deep row's absolute path the right one.
+    fn commit_rename_row(
+        &mut self,
+        slot: PaneSlot,
+        entry: &zenman_core::entry::FileEntry,
+        name: String,
+    ) {
         let Some(tab) = self.tab_mut_of(slot) else {
             return;
         };
-        let Some(entry) = tab.entries.entries.get(ix).cloned() else {
-            if let Some(tab) = self.tab_mut_of(slot) {
-                tab.rename_target = None;
-                tab.rename_editor = None;
-            }
-            return;
-        };
-        let Some(source) = tab.row_abs(&entry) else {
+        let Some(source) = tab.row_abs(entry) else {
             return;
         };
         let old = entry.name.clone();
@@ -4973,6 +5661,9 @@ impl ZenApp {
         else {
             return;
         };
+        // F2: the order must describe the page the tab is on *now*, not the one the logic pass
+        // will rebuild after this key — `handle_keys` runs before `tick_size_trees`.
+        tab.tree_rows_ready();
         let order = RowOrder::build(tab);
         let len = order.len();
         if len == 0 {
@@ -5003,19 +5694,192 @@ impl ZenApp {
         }) else {
             return;
         };
+        Self::cursor_to_row(tab, target, len, |ix| rows.get(ix).map(String::as_str));
+    }
+
+    /// Put the cursor on one row of the visual order and keep it on screen — the tail of
+    /// [`Self::move_cursor`], split out so [`Self::fold_cursor`]’s "step to the parent's row" and
+    /// "step onto the first child" get the same scroll bookkeeping without duplicating it.
+    ///
+    /// `key_at` is the order's own key answer; the selection moves as a `Single`, which re-folds
+    /// nothing else — the same contract the arrow chords already have.
+    fn cursor_to_row<'a>(
+        tab: &mut Tab,
+        target: usize,
+        len: usize,
+        key_at: impl Fn(usize) -> Option<&'a str>,
+    ) {
         tab.sel.apply(
             crate::widgets::virtual_list::SelKind::Single,
             target,
             len,
-            |ix| rows.get(ix).map(String::as_str),
+            key_at,
         );
-        // Keep the cursor on screen. `ScrollState::y` is an *output* — the scroller re-derives it from
-        // egui's own scroll state every frame — so the old `tab.scroll.y = target` write could not
-        // move the view, and a keyboard move down off the page selected a row nobody could see. The
-        // request field is the input the scroller answers.
+        // Keep the cursor on screen. `ScrollState::y` is an *output* — the scroller re-derives it
+        // from egui's own scroll state every frame — so the old `tab.scroll.y = target` write
+        // could not move the view, and a keyboard move down off the page selected a row nobody
+        // could see. The request field is the input the scroller answers.
+        let page = (tab.scroll.last.saturating_sub(tab.scroll.first)).max(1) as i64;
         let from = tab.scroll.y;
         if (target as f32) >= from + page as f32 || (target as f32) < from {
             tab.scroll.jump_to_row = Some(target);
+        }
+    }
+
+    /// Move the cursor onto the row a key names (design §12's `ArrowLeft`/`ArrowRight` row).
+    /// Resolves through the cached order **after** [`Tab::tree_rows_ready`] has brought it up to
+    /// date (F2: a key can arrive in the pass before `tick_size_trees` rebuilds, and aiming at a
+    /// page that is gone is aiming at nothing); a key with no row (just folded away, just pruned)
+    /// is a no-op.
+    fn move_cursor_to_key(&mut self, slot: PaneSlot, key: &str) {
+        let Some(tab) = self
+            .model
+            .panes
+            .get_mut(&slot)
+            .and_then(|p| p.active_tab_mut())
+        else {
+            return;
+        };
+        tab.tree_rows_ready();
+        let order = RowOrder::build(tab);
+        let len = order.len();
+        let Some(target) = (0..len).find(|ix| order.key_at(*ix) == Some(key)) else {
+            return;
+        };
+        Self::cursor_to_row(tab, target, len, |ix| order.key_at(ix));
+    }
+
+    /// <kbd>ArrowLeft</kbd>/<kbd>ArrowRight</kbd> in a Size Tree tab (design §10/D8, §12's table):
+    /// fold / unfold / step to parent / step onto first child — the Dolphin pair, because the
+    /// mouse target is 16 px and the point of the mode is *many* folds.
+    ///
+    /// * `Right` on a **folded** directory → unfold it; on a directory whose children were never
+    ///   listed → the triangle click's own path (`PaneCommand::FoldNode { expand: true }`, which
+    ///   fetches and opens, so the fold rule lives in exactly one place); on an **open**
+    ///   directory → move the cursor onto its first child; on a file or the `… and N more` row →
+    ///   nothing.
+    /// * `Left` on an **open** directory → fold it; on a folded one or a file → move the cursor to
+    ///   its parent node's row; a root child (whose parent is the synthetic root row, which the
+    ///   cursor can never stand on — [`RowOrder::key_at`] answers `None` for it, §6) and the root
+    ///   row itself answer nothing.
+    ///
+    /// One press, one move: `Right` on a folded node *only* unfolds and the next press descends —
+    /// the spec's table, and the reason the chord never fights the rebuild lag (§7: the order is
+    /// rebuilt by `tick_size_trees` on the *next* logic pass, so a fold-then-descend in one press
+    /// would be resolving against an order that is about to change under it).
+    ///
+    /// Outside a Size Tree tab the chords do exactly what they did before they existed — nothing,
+    /// which is why they were free to take.
+    fn fold_cursor(&mut self, slot: PaneSlot, command: Command) {
+        // The cursor is the selection's origin key — the same anchor `move_cursor` walks. No
+        // origin, no cursor, nothing to fold.
+        let Some(origin) = self
+            .shown_tab(slot)
+            .and_then(|tab| tab.sel.origin().map(str::to_string))
+        else {
+            return;
+        };
+        if self
+            .shown_tab(slot)
+            .is_none_or(|tab| tab.flat != FlatMode::SizeTree)
+        {
+            return;
+        }
+        // F2: same rule as [`Self::move_cursor`] — the fold decision reads the cached rows, so
+        // they have to describe the current page before the first borrow of them.
+        if let Some(tab) = self.tab_mut_of(slot) {
+            tab.tree_rows_ready();
+        }
+        // The row out of the *current* cached order: it says whether the node is folded (the
+        // `folded` flag the builder stamped), whether it is a directory, and where it sits.
+        let Some(row) = self.shown_tab(slot).and_then(|tab| {
+            tab.tree
+                .shared()
+                .rows
+                .iter()
+                .find(|row| row.key == origin)
+                .cloned()
+        }) else {
+            return;
+        };
+        match command {
+            Command::UnfoldNode => {
+                if !row.is_dir || row.is_more {
+                    return;
+                }
+                let listed = self
+                    .shown_tab(slot)
+                    .is_some_and(|tab| tab.tree.kids(&row.key).is_some());
+                if !listed {
+                    // Never listed (folded or not): the click's own door. `needs_children` is
+                    // false the next time around, so every later fold-out is a `set_folded`.
+                    self.run_command(
+                        slot,
+                        PaneCommand::FoldNode {
+                            key: row.key.clone(),
+                            expand: true,
+                        },
+                    );
+                    return;
+                }
+                if row.folded {
+                    if let Some(tab) = self.tab_mut_of(slot) {
+                        tab.tree.set_folded(&row.key, false);
+                    }
+                    return;
+                }
+                // Open and listed → the first child, which is the row directly after it *if*
+                // that row hangs one level deeper: a listed-and-empty directory has a sibling
+                // (or an uncle) next in the order, and stepping there would call "next row" a
+                // child. A folded directory cannot reach this arm — the arm above caught it.
+                let child = self.shown_tab(slot).and_then(|tab| {
+                    // "Directly after" is a statement about the **painted** sequence, so it is
+                    // read through [`crate::state::TreeShared::order`] and not through the row
+                    // vector: `order[i]` is the row visual row `i` shows, and the two only
+                    // coincide today because `set_rows` writes the identity. A future filter or
+                    // scrollback living on the stamp (the field's own doc advertises it) would
+                    // make a positional `rows[ix + 1]` name the row *behind* the screen —
+                    // ArrowRight stepping to an unpainted sibling instead of the child.
+                    let shared = tab.tree.shared();
+                    let at = |visual: usize| -> Option<&crate::state::TreeRow> {
+                        shared
+                            .order
+                            .get(visual)
+                            .and_then(|&row_ix| shared.rows.get(usize::try_from(row_ix).ok()?))
+                    };
+                    let ix = (0..shared.order.len())
+                        .find(|&i| at(i).is_some_and(|r| r.key == row.key))?;
+                    at(ix + 1)
+                        .filter(|next| next.depth == row.depth + 1 && !next.is_more)
+                        .map(|next| next.key.clone())
+                });
+                if let Some(child) = child {
+                    self.move_cursor_to_key(slot, &child);
+                }
+            }
+            Command::FoldNode => {
+                if row.is_root {
+                    return;
+                }
+                if row.is_dir && !row.folded {
+                    // Fold. A never-listed directory has nothing on screen to hide, but it
+                    // paints expanded (§5.4's "unknown"), so folding it is the honest first
+                    // press and the next one steps to the parent — no fetch, no command.
+                    if let Some(tab) = self.tab_mut_of(slot) {
+                        tab.tree.set_folded(&row.key, true);
+                    }
+                    return;
+                }
+                // A file, or a directory already folded: step to the parent node's row. The
+                // parent of a root child is the synthetic root row, which answers no key — the
+                // cursor stays, per the doc above.
+                let parent = crate::panels::size_tree::parent_of(&row.key).to_string();
+                if parent.is_empty() {
+                    return;
+                }
+                self.move_cursor_to_key(slot, &parent);
+            }
+            _ => {}
         }
     }
 
@@ -5047,12 +5911,14 @@ impl ZenApp {
     /// *reported* in `navigated` and the pane goes there, a file goes to the desktop, and each
     /// failure is toasted on its own (Go's single `lastErr`, made per-path).
     fn open_selection(&mut self, slot: PaneSlot) {
-        // One row goes through the pane's own activation rule (`PaneCommand::Open`), which owns the
-        // store ladder — so Enter, the menu row and a double-click cannot disagree (plan **D7**: one
-        // behaviour, several front ends). A multi-selection has no single row to enter, so it stays
-        // the batch of desktop launches Go's `handleOpen` ran.
-        if let Some(ix) = self.single_selected_ix(slot) {
-            self.run_command(slot, PaneCommand::Open { ix });
+        // One row goes through the pane's own activation rule (`PaneCommand::OpenKey`), which owns
+        // the store ladder — so Enter, the menu row and a double-click cannot disagree (plan
+        // **D7**: one behaviour, several front ends). Keyed, not indexed, since Step 4: the one
+        // selected row may be a deep tree row, and `OpenKey` resolves through `row_by_key` to the
+        // very entry the old index arithmetic found for a page row. A multi-selection has no single
+        // row to enter, so it stays the batch of desktop launches Go's `handleOpen` ran.
+        if let Some(key) = self.single_selected_key(slot) {
+            self.run_command(slot, PaneCommand::OpenKey { key });
             return;
         }
         let paths = self.selection_abs(slot);

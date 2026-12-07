@@ -278,7 +278,7 @@ Checked against the pinned fork (`egui` rev `6d518fc`, `crates/egui/src/response
 
 The shipped Properties (`properties.rs`) does three things rev 1 only sketched: a clean cached row answers `Receipt::Done` **in the frame the card opens**, with no walk at all (including from a previous run); `Size` reads `calculating…` (`CALCULATING`) while a walk runs and the number is **delivered by the event**, not polled — `warm_size` asks once and returns (`origin.is_some()` is the whole guard), so an open card costs the store nothing per frame; and `Recalculate` routes through the dialogs' existing `Answer` to `Session::dir_size_fresh` (`§8.7`'s `prune: false` walk after `note_ops`'s §9.2 delete), which re-opens the card at `calculating…` because `Dialogs::show` closes the slot for every answer. A failed or cancelled walk gives up back to `--` rather than parking on `calculating…`:
 
-## 12. Decision D10 — what the Size Tree will call (built and tested now, rendered later)
+## 12. Decision D10 — what the Size Tree will call (built and tested now; rendered by the Size Tree)
 
 | Size Tree question | Call | Why it is cheap |
 |---|---|---|
@@ -287,7 +287,7 @@ The shipped Properties (`properties.rs`) does three things rev 1 only sketched: 
 | Fill the gaps without re-reading what is known | `dir_size_cached`'s prune rule | §8.2 |
 | "Biggest 200 cached folders" to start a cleanup | `SizeService::largest(n)`, `Session::size_largest` |
 
-`Session::size_subtree(root, limit)` and `Session::size_largest(n)` facades land in this step with contract tests, because an API nobody has called is how you get a bad API. The tree widget, its interaction, and `Grouped`'s interaction stay future work (§17.1).
+`Session::size_subtree(root, limit)` and `Session::size_largest(n)` facades land in this step with contract tests, because an API nobody has called is how you get a bad API. These calls are now actually made: the Size Tree (`docs/size-tree-design.md`) asks `size_subtree_known` as its "is the picture complete?" gate, sizes a tree tab with the one `dir_size` fan-out walk behind that gate, and resolves its rows through `dir_size_records` — the flag-carrying batch the tree's `~` lower bound needs (`docs/size-tree-design.md` §10), since `dir_sizes` projects the flags away. The tree widget and its interaction are built there; `Grouped`'s interaction stayed future work.
 
 ## 13. Decision D11 — analytics without SQL, and when to stop
 
@@ -333,7 +333,7 @@ Two deliberate deviations get ledger rows: **the walk prunes on cached children*
 
 ## 17. Not built here
 
-1. The Size Tree view (needs §12's API, a virtualised tree widget, and a `Grouped` interaction decision).
+1. The Size Tree view — **built** (`docs/size-tree-design.md`): the fifth `Recursive listing` entry, its rows from one plain listing per opened node, its numbers from §12's gate and the §8 fan-out walk. Archive members stay outside it — the mode is refused on an archive tab (`docs/size-tree-design.md` §17.4), for this section's §17.2 reason and because a per-node fold-out is a host-path call.
 2. Archive-member sizes. `SizeKey` nests `ar:` and §9.2's rule exists, but archive listings bypass `DirService` (`app.rs:530`) and an archive's manifest may make a walk unnecessary at all. Rows for `ar:` are simply never written, so archive rows keep showing `--` (§1.8).
 3. Windows path-case normalisation (§4.6).
 4. A `Settings ▸ Sizes` panel (mirror bytes, max age, clear) — `persist.rs`-style shell settings, never `config.json`.
@@ -423,4 +423,4 @@ Deviations from §16, all reviewed:
 6. Three of the review's probes found real defects that are now pinned by tests rather than prose: an insert-only `Tab.sizes` (§10.7), a `largest` that merged without key identity, and a `Folder size` row the dispatcher refused with a toast. The last one is why the chip-menu case in `tests/menus.rs` clicks the row instead of listing labels.
 7. `docs/contracts.md` gained ledger rows 16-17 (the prune, the invalidation) and a paragraph under §*`/api/dir/size`*; §*SQLite storage* now says plainly that `folder_sizes` is created for schema parity and never written.
 
-Still open, in order of likely need: the Size Tree itself (§17.1, and §12 exists for it), archive-member sizes (§17.2, which needs an `ar:` write path, since only `DirService` records rows today), `DirChanged::Modified` from the watcher (§17.5, the one step that would shrink §2's external-write hole), and a Settings panel for the cache (§17.4).
+Still open, in order of likely need: archive-member sizes (§17.2, which needs an `ar:` write path, since only `DirService` records rows today), `DirChanged::Modified` from the watcher (§17.5, the one step that would shrink §2's external-write hole), and a Settings panel for the cache (§17.4). The Size Tree that opened this queue is built — `docs/size-tree-design.md`.
