@@ -44,6 +44,17 @@
 //! [`crate::app::ZenApp::handle_keys`] drops the whole pass whenever a text field owns the keyboard
 //! (plan F15), which is what makes a bare letter safe.
 //!
+//! # Bare letters belong to type-ahead
+//!
+//! Every other printable character is free, and the free alphabet is spent on **type-ahead**
+//! (`ZenApp::type_ahead_pass`): a letter typed over a pane whose list has the keys jumps the cursor,
+//! Windows-Explorer style, without hiding a row. That makes bare <kbd>H</kbd> the one collision in
+//! the table, and it is resolved per keystroke rather than by taking the key away from the action
+//! log: <kbd>H</kbd> opens the log only when no shown name answers `h` at all, in which case the
+//! letter is the last thing the buffer cannot use; the moment one does, it jumps and the log shuts. Every other bare letter is
+//! swallowed by type-ahead unconditionally, and no chord in this table may take one without
+//! re-reading that rule.
+//!
 //! # The clipboard chords arrive as *events*, not as keys
 //!
 //! <kbd>Ctrl</kbd>+<kbd>X</kbd>/<kbd>C</kbd>/<kbd>V</kbd> are **not** deliverable as
@@ -136,6 +147,10 @@ pub enum Command {
     QuickFind,
     /// `Ctrl+Shift+F` — the indexed search manager (Go's `search-manager`; step 12).
     SearchManager,
+    /// `Ctrl+I` — the in-pane filter bar: hide the rows of the loaded listing whose name does not
+    /// contain the text, without asking the engine for anything and without recursing.
+    /// **No Go binding** — Go has `Ctrl+F` (the dialog) and nothing in between.
+    FilterCurrent,
     /// `F3` — the grid's split shape (Go's `split-view`, which *toggles*).
     SplitLayout,
     /// `F4` — the quad grid (Go's `quad-view`, which *toggles*).
@@ -254,6 +269,7 @@ impl Command {
         Self::NewFolder,
         Self::QuickFind,
         Self::SearchManager,
+        Self::FilterCurrent,
         Self::SplitLayout,
         Self::QuadLayout,
         Self::SingleLayout,
@@ -319,6 +335,7 @@ impl Command {
             Self::NewFolder => "New folder",
             Self::QuickFind => "Quick find",
             Self::SearchManager => "Search manager",
+            Self::FilterCurrent => "Filter current folder",
             Self::SplitLayout => "Split view",
             Self::QuadLayout => "Quad view",
             Self::SingleLayout => "Single view",
@@ -834,6 +851,10 @@ const TABLE: &[(Command, &[Chord])] = &[
     (Command::NewFolder, &[Chord::ctrl_shift(Key::N)]),
     (Command::SearchManager, &[Chord::ctrl_shift(Key::F)]),
     (Command::QuickFind, &[Chord::ctrl(Key::F)]),
+    // The middle tier between the two: type-ahead jumps, this one hides. `Ctrl+I` is the chord Go
+    // leaves unused (`shortcuts.js:7-31` has no `I` row) and `Ctrl+S` is deliberately *not* taken:
+    // a save chord is the conventional claim on it, and this shell will want one for the session.
+    (Command::FilterCurrent, &[Chord::ctrl(Key::I)]),
     (Command::SplitLayout, &[Chord::key(Key::F3)]),
     (Command::QuadLayout, &[Chord::key(Key::F4)]),
     (Command::ToggleLeftDrawer, &[Chord::ctrl(Key::B)]),

@@ -1134,6 +1134,19 @@ pub struct Tab {
     /// The live in-cell rename editor for `rename_target` (step 10c). `None` until the row it names
     /// has been painted, because the editor is *the row's* — it has no rect before the row does.
     pub rename_editor: Option<RenameEditor>,
+    /// The in-pane **filter bar** (<kbd>Ctrl+I</kbd>, [`crate::typing::Filter`]): when its text is
+    /// non-empty the visual order drops every loaded row whose name does not contain it.
+    ///
+    /// A view-level reduction of what is already listed and nothing else — it never asks the engine
+    /// for a walk, so it cannot recurse, and it is why the field lives on the tab rather than in a
+    /// dialog: the rows it hides are the tab's own ([`RowOrder::build`] reads it).
+    ///
+    /// [`RowOrder::build`]: crate::panels::file_pane::RowOrder::build
+    pub filter: crate::typing::Filter,
+    /// The live **type-ahead** buffer of this tab ([`crate::typing::TypeAhead`]): bare letters,
+    /// no chord, no dialog. It moves the cursor and hides nothing, and it belongs to the tab because
+    /// the folder it was typed in is the folder whose rows it matched.
+    pub type_ahead: crate::typing::TypeAhead,
 }
 
 impl Tab {
@@ -1171,6 +1184,8 @@ impl Tab {
             drag_row: None,
             rename_target: None,
             rename_editor: None,
+            filter: crate::typing::Filter::new(),
+            type_ahead: crate::typing::TypeAhead::new(),
             error: None,
             pending: BTreeSet::new(),
         }
@@ -1290,6 +1305,11 @@ impl Tab {
         self.sel.reset();
         self.scroll = ScrollState::default();
         self.collapsed_groups.clear();
+        // Both typed overlays spell a name of the folder being left: a filter that hides the old
+        // folder's rows would hide the new folder's too ("no matches" on a folder nobody has typed
+        // for), and a type-ahead buffer would jump the cursor of a listing it never matched.
+        self.filter.close();
+        self.type_ahead.clear();
         // A new root is a new tree: every key in `kids` and every fold was spelled for the folder
         // the tab is leaving, and the same spelling in the new one names something else (§12).
         self.tree.reset();

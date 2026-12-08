@@ -41,6 +41,7 @@ use crate::state::{
     TabId, TabSelKind, TreeRow, TreeShared, TreeSrc,
 };
 use crate::theme::Tokens;
+use crate::typing::ci_contains;
 use crate::widgets::entry_row::{self, SelectionState, SizeLookup};
 use crate::widgets::virtual_list::{
     self, GridSpec, ListSpec, RowColumns, RowEvent, RowHit, RowMetrics, ScrollState, SelKind,
@@ -593,6 +594,11 @@ enum OrderKind {
     Grouped,
     /// The tab's cached tree order (`FlatMode::SizeTree`, `docs/size-tree-design.md` §7).
     Tree,
+    /// The rows that survived the tab's [`Filter`](crate::typing::Filter) — addressed through `rows`
+    /// exactly like [`Self::Grouped`], and named apart because the Vec is there for a different
+    /// reason (hidden rows, not headers). A Size Tree tab never gets one: §7's cached order is a
+    /// reader's, and rebuilding it per frame to hide rows is the thing §9 forbids.
+    Filtered,
 }
 
 /// One frame's visual order: the rows the pane shows, in the sequence the user sees.
@@ -642,18 +648,50 @@ impl RowOrder {
             };
         }
         if tab.flat == FlatMode::Grouped {
-            return Self {
-                page,
-                rows: group_index(&tab.entries.entries, &tab.collapsed_groups),
-                kind: OrderKind::Grouped,
-                tree: SizeTree::empty_shared(),
+            let rows = group_index(&tab.entries.entries, &tab.collapsed_groups);
+            return match tab.filter.needle() {
+                None => Self {
+                    page,
+                    rows,
+                    kind: OrderKind::Grouped,
+                    tree: SizeTree::empty_shared(),
+                },
+                Some(needle) => {
+                    let rows = drop_hidden(&rows, &page, &needle);
+                    Self {
+                        page,
+                        rows,
+                        kind: OrderKind::Filtered,
+                        tree: SizeTree::empty_shared(),
+                    }
+                }
             };
         }
-        Self {
-            page,
-            rows: Vec::new(),
-            kind: OrderKind::Plain,
-            tree: SizeTree::empty_shared(),
+        match tab.filter.needle() {
+            // The common path, unchanged: no needle, no `Vec`, visual index == listing index.
+            None => Self {
+                page,
+                rows: Vec::new(),
+                kind: OrderKind::Plain,
+                tree: SizeTree::empty_shared(),
+            },
+            Some(needle) => {
+                // The survivors, in the engine's order, addressed by their **listing** index — which
+                // is why hiding a row cannot move an `Open` onto the wrong file.
+                let rows = page
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| ci_contains(&entry.name, &needle))
+                    .map(|(ix, _)| VisualRow::Entry(ix))
+                    .collect();
+                Self {
+                    page,
+                    rows,
+                    kind: OrderKind::Filtered,
+                    tree: SizeTree::empty_shared(),
+                }
+            }
         }
     }
 
@@ -664,7 +702,7 @@ impl RowOrder {
             OrderKind::Plain => self.page.entries.len(),
             // The cached frame order's own length — no Vec was built to count.
             OrderKind::Tree => self.tree.order.len(),
-            OrderKind::Grouped => self.rows.len(),
+            OrderKind::Grouped | OrderKind::Filtered => self.rows.len(),
         }
     }
 
@@ -695,7 +733,7 @@ impl RowOrder {
     pub fn get(&self, ix: usize) -> Option<VisualRowRef<'_>> {
         match self.kind {
             OrderKind::Plain => (ix < self.page.entries.len()).then_some(VisualRowRef::Entry(ix)),
-            OrderKind::Grouped => match *self.rows.get(ix)? {
+            OrderKind::Grouped | OrderKind::Filtered => match *self.rows.get(ix)? {
                 VisualRow::Entry(entry_ix) => Some(VisualRowRef::Entry(entry_ix)),
                 VisualRow::Group { ref key, count } => Some(VisualRowRef::Group { key, count }),
             },
@@ -715,7 +753,7 @@ impl RowOrder {
     pub fn entry_ix(&self, ix: usize) -> Option<usize> {
         match self.kind {
             OrderKind::Plain => (ix < self.page.entries.len()).then_some(ix),
-            OrderKind::Grouped => match *self.rows.get(ix)? {
+            OrderKind::Grouped | OrderKind::Filtered => match *self.rows.get(ix)? {
                 VisualRow::Entry(entry_ix) => Some(entry_ix),
                 VisualRow::Group { .. } => None,
             },
@@ -783,6 +821,17 @@ impl RowOrder {
             VisualRowRef::Node(row) => Some(row.key.as_str()),
             VisualRowRef::Entry(_) => Some(Tab::row_key(self.entry_at(ix)?)),
             VisualRowRef::Group { .. } => None,
+        }
+    }
+
+    /// The row's **display name** — what type-ahead matches and what the filter hides on. `None` for
+    /// the rows [`Self::key_at`] says are unnamed: a group header, the size tree's root row, and its
+    /// `… and N more` label (a page's own row, not a file's, and no keystroke should stop on it).
+    #[must_use]
+    pub fn name_at(&self, ix: usize) -> Option<&str> {
+        match self.get(ix)? {
+            VisualRowRef::Node(row) if row.is_more => None,
+            _ => self.row_label(ix).map(|(_, name, _)| name),
         }
     }
 
@@ -976,6 +1025,38 @@ fn group_index(entries: &[FileEntry], collapsed: &BTreeSet<String>) -> Vec<Visua
     rows
 }
 
+/// The rows of a **grouped** order that survive the filter, headers kept only where the group has a
+/// visible match under it.
+///
+/// A collapsed group contributes its header and no entries, so it drops out: there is nothing on
+/// screen under that fold for the needle to have matched, and a lone header is the one thing a
+/// narrowed listing must not leave behind. The header's `count` stays the *group's* count (Go's
+/// number, `file-list.js:79-86`) — the rows the filter hid are still rows of that folder.
+fn drop_hidden(rows: &[VisualRow], page: &DirPage, needle: &str) -> Vec<VisualRow> {
+    let mut out = Vec::new();
+    // The header whose match has not arrived yet, as its index in `rows` — cloned only when a match
+    // is emitted under it, so a dropped group costs no `String`.
+    let mut held: Option<usize> = None;
+    for (ix, row) in rows.iter().enumerate() {
+        match row {
+            VisualRow::Group { .. } => held = Some(ix),
+            VisualRow::Entry(entry_ix) => {
+                let keeps = page
+                    .entries
+                    .get(*entry_ix)
+                    .is_some_and(|entry| ci_contains(&entry.name, needle));
+                if keeps {
+                    if let Some(header) = held.take() {
+                        out.push(rows[header].clone());
+                    }
+                    out.push(row.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The group a flat row belongs to: the directory half of its listing-relative path, `""` for the
 /// listing root (Go's `.`, whose header is labelled `Root` — `file-list.js:74-79`).
 #[must_use]
@@ -1045,6 +1126,10 @@ pub fn show(
     let drag = model.drag.clone();
     let _ = panel;
     header_row(ui, model, tokens, &mut out);
+    // The filter bar sits **above** the column header's rows and below the header itself, so the
+    // header the user is filtering stays legible, and so the list simply gets a shorter rect: the
+    // bar is allocated, the scroller never learns about it.
+    filter_row(ui, model.tab, tokens);
     if let Some(error) = &model.tab.error {
         error_row(ui, tokens, &error.user_message());
     }
@@ -1170,6 +1255,15 @@ pub fn show(
     // An armed hold is an animation and a deadline, and nothing else on screen will ask egui for
     // the frames either of them needs (`jobs_ui::keep_polling` is the same trick for a job).
     if let Some(left) = model.hold.remaining(now) {
+        ui.ctx()
+            .request_repaint_after(left.max(crate::jobs_ui::REPAINT_CADENCE));
+    }
+    // The two typed overlays, painted over the rows, and the deadline that un-paints the buffer:
+    // an expiring type-ahead string is a deadline like an armed hold is, and nothing else on screen
+    // will ask egui for the frame that removes it.
+    typed_overlays(ui, model.tab, &order, list.response.rect, tokens, now);
+    if let Some(left) = model.tab.type_ahead.remaining(now) {
+        let left = Duration::from_secs_f64(left);
         ui.ctx()
             .request_repaint_after(left.max(crate::jobs_ui::REPAINT_CADENCE));
     }
@@ -1334,6 +1428,104 @@ pub fn band_at(whole: Rect, share: f32) -> (Rect, Rect) {
         Rect::from_min_max(whole.min, Pos2::new(mid, whole.max.y)),
         Rect::from_min_max(Pos2::new(mid, whole.min.y), whole.max),
     )
+}
+
+/// The filter field's width: room to read a name fragment in, and narrow enough that the bar never
+/// pushes the column header it belongs to out of a half-width pane.
+const FILTER_FIELD_WIDTH: f32 = 200.0;
+/// How far the typed overlays sit in from the listing's own edges — the buffer is right-aligned
+/// because the size column is the quiet one — and how far below the listing's top the "nothing
+/// matches" note starts.
+const OVERLAY_INSET: f32 = 8.0;
+const OVERLAY_DROP: f32 = 4.0;
+
+/// The pane's **filter bar** (<kbd>Ctrl+I</kbd>, [`crate::typing::Filter`]): the tier between
+/// type-ahead and the quick-find dialog. Whatever is in the field hides the loaded rows whose name
+/// does not contain it, and nothing is asked of the engine — no walk, so no recursion, so the bar can
+/// only ever narrow the folder that is already on screen.
+///
+/// Drawn only while the bar is open, which is why every pane that never saw the chord lays out as it
+/// did before. Of the keys the bar is associated with, this draw owns only <kbd>Enter</kbd> — hand
+/// the keyboard to the list, keep the needle. <kbd>Escape</kbd> and <kbd>Ctrl+I</kbd> are answered
+/// by [`ZenApp::handle_keys`](crate::app::ZenApp::handle_keys), which now makes its one exception to
+/// plan F15's text-field stand-down for them. <kbd>Escape</kbd> *cannot* be answered here: egui
+/// surrenders a focused field in its own event pass, so `field.has_focus()` is already `false` in the
+/// frame the key lands in, and a rung written against that reading is dead code whose key goes to
+/// `Command::SelectNone`. What this draw owns instead is the **claim**
+/// ([`Filter::set_had_focus`](crate::typing::Filter::set_had_focus)) — last frame's answer to "who
+/// owned the keyboard" — which is the evidence the logic pass reads.
+fn filter_row(ui: &mut Ui, tab: &mut Tab, tokens: &Tokens) {
+    if !tab.filter.is_open() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Filter")
+                .size(tokens.font_size - 1.0)
+                .color(tokens.text_muted),
+        );
+        let mut text = tab.filter.text().to_owned();
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("show only names containing…")
+                .desired_width(FILTER_FIELD_WIDTH)
+                .font(tokens.font()),
+        );
+        if tab.filter.wants_focus() {
+            // Once, not every frame: re-asking for focus each frame is a repaint that never settles.
+            field.request_focus();
+            tab.filter.took_focus();
+        }
+        if text != tab.filter.text() {
+            tab.filter.set_text(text);
+        }
+        // The claim for the logic pass, recorded **before** any key of this frame is answered: it is
+        // last frame's answer to "who owns the keyboard", and it is what tells an <kbd>Escape</kbd>
+        // typed into the bar from one pressed over the list.
+        tab.filter.set_had_focus(field.has_focus());
+        if field.has_focus() && consume_key(ui, egui::Key::Enter) {
+            // <kbd>Enter</kbd> hands the keyboard to the list and *keeps* the bar: the point of the
+            // tier is a narrowed listing to walk with the arrows.
+            field.surrender_focus();
+        }
+        if ui
+            .small_button("×")
+            .on_hover_text("Close the filter (Ctrl+I)")
+            .clicked()
+        {
+            tab.filter.close();
+        }
+    });
+}
+
+/// The typed overlays, both **painted** over the listing's own rect and never allocated beside it:
+/// the type-ahead buffer, which must not change the geometry of the rows it is jumping through, and
+/// the "nothing matches" answer, which belongs where the rows would have been.
+fn typed_overlays(ui: &mut Ui, tab: &Tab, order: &RowOrder, rect: Rect, tokens: &Tokens, now: f64) {
+    if tab.type_ahead.is_live(now) {
+        ui.painter().text(
+            Pos2::new(
+                rect.max.x - OVERLAY_INSET,
+                rect.min.y + tokens.row_height / 2.0,
+            ),
+            egui::Align2::RIGHT_CENTER,
+            tab.type_ahead.text(),
+            tokens.font(),
+            tokens.accent,
+        );
+    }
+    if tab.filter.is_active() && order.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.min.x + OVERLAY_INSET, rect.min.y + OVERLAY_DROP),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "Nothing in this folder matches \u{201c}{}\u{201d}",
+                tab.filter.text()
+            ),
+            tokens.font(),
+            tokens.text_muted,
+        );
+    }
 }
 
 /// The column header: four sortable cells, the active one carrying the arrow.

@@ -3450,14 +3450,33 @@ impl ZenApp {
     /// about to paint — the same order the pane commands run in, and for the same reason.
     ///
     /// Plan **F15**: the whole pass is skipped while a text field owns the keyboard (the address bar,
-    /// and from 10c the in-cell rename), which is what makes Go's bare <kbd>H</kbd>
-    /// (`action-log-init.js:16`) safe to bind. A dock float that owns typing is skipped too — its
-    /// keys belong to it ([`crate::dock_content::forward_window_keys`], plan F16).
+    /// the in-cell rename), with the one exception of the pane's own filter bar — see the `bar` gate
+    /// below. A dock float that owns typing is skipped too — its keys belong to it
+    /// ([`crate::dock_content::forward_window_keys`], plan F16).
+    ///
+    /// Bare letters that are not a chord go to [`Self::type_ahead_pass`] before anything is
+    /// dispatched, which is the other half of why Go's bare <kbd>H</kbd>
+    /// (`action-log-init.js:16`) is still in the table: the log opens only when no shown name
+    /// answers the letter (`crate::keymap`'s module doc, "Bare letters belong to type-ahead").
     pub fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.text_edit_focused()
-            || craft_ui::docking::typing_window(ctx).is_some()
-            || self.dialogs.is_open()
-            || self.file_picker.is_some()
+        let slot = self.model.active_pane;
+        // The pane's own filter bar is the one text field whose keyboard this pass still shares, for
+        // two reasons: egui surrenders a focused field in its own event pass on a bare
+        // <kbd>Escape</kbd> (`Memory`'s focus handling), so the frame the key lands in is a frame in
+        // which `text_edit_focused()` already answers `false` — and <kbd>Ctrl+I</kbd> is the bar's own
+        // off switch, which the field has no use for. [`Filter::had_focus`] is the evidence that the
+        // keystroke belongs to the bar rather than to the listing; everything else about a focused
+        // field is still its own business.
+        //
+        // [`Filter::had_focus`]: crate::typing::Filter::had_focus
+        let bar = self
+            .shown_tab(slot)
+            .is_some_and(|tab| tab.filter.had_focus());
+        if !bar
+            && (ctx.text_edit_focused()
+                || craft_ui::docking::typing_window(ctx).is_some()
+                || self.dialogs.is_open()
+                || self.file_picker.is_some())
         {
             // Plan **F15**, in all three of its shapes: a text field (the address bar, the in-cell
             // rename) owns the keys, a dock float owns its own, and a modal owns everything. The
@@ -3477,18 +3496,52 @@ impl ZenApp {
         // keymap's *match* is made against each event's own modifiers field instead, and a stream that
         // reports no strip at all is `Hold::bare` on both sides: held by its key, committed by its key
         // (§4).
-        let (commands, modifiers) = ctx.input(|input| {
+        let (commands, modifiers, typed) = ctx.input(|input| {
             (
                 self.keys.lookup_events_flagged(&input.events),
                 input.modifiers,
+                crate::typing::typed_chars(&input.events),
             )
         });
-        let slot = self.model.active_pane;
+        if bar {
+            // Only the bar's own two keys pass the gate above. <kbd>Backspace</kbd> is editing the
+            // text, not going up a folder; <kbd>H</kbd> is a letter in a needle, not the action log;
+            // <kbd>Delete</kbd> is the field's own character, not a deleted file.
+            if commands
+                .iter()
+                .any(|(command, _)| *command == Command::FilterCurrent)
+            {
+                // <kbd>Ctrl+I</kbd> is the bar's off switch, from inside the field as much as from
+                // the list. It runs first, so an <kbd>Escape</kbd> in the same frame has nothing left
+                // to empty.
+                if let Some(tab) = self.shown_tab_mut(slot) {
+                    tab.filter.close();
+                }
+            }
+            self.filter_escape(slot, ctx);
+            return;
+        }
+        // Type-ahead first, before any of this frame's keys are acted on: a letter that jumps the
+        // cursor is also a letter the keymap must not see, and the one command in the table that
+        // could answer it — Go's bare <kbd>H</kbd> — has to be told, per keystroke, that the listing
+        // won. The answer is the list of commands to drop, because the commands were read out of the
+        // same events in the closure above.
+        //
+        // Skipped while the switcher panel is up: that panel owns every key this frame (`§5`'s
+        // swallow), and a letter that opened a tab would be a surprise twice over.
+        let swallow = if self.switcher.is_some() {
+            Vec::new()
+        } else {
+            self.type_ahead_pass(slot, &typed, ctx)
+        };
         // Once the panel exists **only the panel answers** — a <kbd>D</kbd> held over an open panel
         // must not delete a file (§5's swallow). Asked per command, not once for the frame: a frame
         // carrying <kbd>Ctrl+Tab</kbd> *and* a second keypress opens the panel and then, a moment
         // later in the same batch, used to hand that second key to the file list.
         for (command, repeat) in commands {
+            if swallow.contains(&command) {
+                continue;
+            }
             // The four switcher chords, in both branches: a repeat never steps the highlight, and
             // `switch_chord` opens-or-steps by the rules of §5.
             let switch = match command {
@@ -3521,6 +3574,180 @@ impl ZenApp {
             }
             self.dispatch(slot, command, ctx);
         }
+    }
+
+    // -------------------------------------------------------------------------- type-ahead (typed keys)
+
+    /// The frame's **type-ahead** pass ([`crate::typing::TypeAhead`]): bare letters, no chord, no
+    /// dialog — Windows Explorer's type-to-search, and the reason
+    /// [`crate::keymap`] binds no bare letter but <kbd>H</kbd>.
+    ///
+    /// Every character extends the shown tab's buffer and moves the **cursor** onto the row the
+    /// buffer names, cyclically from where it stands: the same letter twice means "the next one that
+    /// answers what I already typed", <kbd>Backspace</kbd> takes a character back, <kbd>Escape</kbd>
+    /// forgets the buffer. Nothing is hidden and no row leaves the listing — the tier that narrows is
+    /// the filter bar, and the tier that searches the tree is <kbd>Ctrl+F</kbd>.
+    ///
+    /// Answers the commands whose keystroke went into the buffer, so the keymap cannot also run them:
+    /// <kbd>H</kbd> and the action log (`action-log-init.js:16`, the one printable chord in the
+    /// table), <kbd>Backspace</kbd> and `Command::GoUp`, <kbd>Escape</kbd> and
+    /// `Command::SelectNone`.
+    fn type_ahead_pass(
+        &mut self,
+        slot: PaneSlot,
+        chars: &[char],
+        ctx: &egui::Context,
+    ) -> Vec<Command> {
+        let now = ctx.input(|i| i.time);
+        let mut swallow = Vec::new();
+        if let Some(tab) = self.shown_tab_mut(slot) {
+            // A buffer nobody has typed in for a moment is not a buffer, it is a memory, and it would
+            // aim the next letter at a name the user stopped meaning.
+            tab.type_ahead.expire(now);
+        }
+        let live = self
+            .shown_tab(slot)
+            .is_some_and(|tab| !tab.type_ahead.text().is_empty());
+        if live {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if let Some(tab) = self.shown_tab_mut(slot) {
+                    tab.type_ahead.clear();
+                }
+                swallow.push(Command::SelectNone);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+                let needle = if let Some(tab) = self.shown_tab_mut(slot) {
+                    tab.type_ahead.truncate(now);
+                    tab.type_ahead.text().to_owned()
+                } else {
+                    String::new()
+                };
+                // Shorter needle, same rule: the row it now names may be the one already under the
+                // cursor (`aa` on `aardvark`, then one <kbd>Backspace</kbd> → `a` → still `aardvark`).
+                self.type_ahead_jump(slot, &needle, false);
+                swallow.push(Command::GoUp);
+            }
+        }
+        for &c in chars {
+            let folded = c.to_lowercase().next().unwrap_or(c);
+            let before = self.type_ahead_text(slot);
+            let extended = format!("{before}{folded}");
+            if self.type_ahead_jump(slot, &extended, false) {
+                self.set_type_ahead(slot, &extended, now);
+            } else if before.is_empty() && folded == 'h' {
+                // The tie between this shell's one printable chord and the alphabet, broken per
+                // keystroke: the buffer was empty and no shown name answers <kbd>h</kbd> at any
+                // tier, so no jump was possible and the letter is Go's (`action-log-init.js:16`)
+                // again. The moment one *does* answer it, the listing wins and the log stays shut.
+                continue;
+            } else if before.ends_with(folded) {
+                // The doubled letter answers nothing longer, so it means the *next* row that answers
+                // the needle as it stands — Explorer's second keystroke on `do` walking `dog`, `dog`
+                // to `dove`, and Qt's `QListView` type-ahead behaves the same way.
+                self.type_ahead_jump(slot, &before, true);
+                self.set_type_ahead(slot, &before, now);
+            } else {
+                // Nothing answers it yet, and nothing moves: the buffer keeps growing, because the
+                // next character may be the one that does (typing through `zz` to reach `zzyzzy`').
+                self.set_type_ahead(slot, &extended, now);
+            }
+            // <kbd>H</kbd> is the one letter a chord also claims, and it is the only one this push
+            // can ever affect: on any other letter the command is not in this frame's list at all.
+            swallow.push(Command::ActionLog);
+        }
+        swallow
+    }
+
+    /// Move the type-ahead cursor onto the row `needle` names, if any — the jump the buffer asks for
+    /// and the whole reason it exists.
+    ///
+    /// `after` picks the two readings of a repeated keystroke: `false` starts the scan *at* the cursor
+    /// (a longer needle may still name the row already standing there), `true` starts one past it
+    /// ("the next one"). Scanning happens over the frame's [`RowOrder`], so it is the **visual** order
+    /// the arrow keys walk, group headers skipped and the filter's hiding already applied — a
+    /// type-ahead over a narrowed listing is a search of what the user can see.
+    ///
+    /// Answers `false` when nothing matches, having moved nothing.
+    fn type_ahead_jump(&mut self, slot: PaneSlot, needle: &str, after: bool) -> bool {
+        if needle.trim().is_empty() {
+            return false;
+        }
+        let Some(tab) = self
+            .model
+            .panes
+            .get_mut(&slot)
+            .and_then(|pane| pane.active_tab_mut())
+        else {
+            return false;
+        };
+        // F2, the same as `move_cursor`'s: the order has to describe the page the tab is on *now*.
+        tab.tree_rows_ready();
+        let order = RowOrder::build(tab);
+        let len = order.len();
+        if len == 0 {
+            return false;
+        }
+        let cursor = tab
+            .sel
+            .origin()
+            .and_then(|key| (0..len).find(|ix| order.key_at(*ix) == Some(key)));
+        let from = match cursor {
+            Some(ix) if after => (ix + 1) % len,
+            Some(ix) => ix,
+            None => 0,
+        };
+        let Some(target) = crate::typing::jump_target(len, |ix| order.name_at(ix), from, needle)
+        else {
+            return false;
+        };
+        Self::cursor_to_row(tab, target, len, |ix| order.key_at(ix));
+        true
+    }
+
+    /// The shown tab's type-ahead buffer, empty when there is no pane to own one.
+    fn type_ahead_text(&self, slot: PaneSlot) -> String {
+        self.shown_tab(slot)
+            .map(|tab| tab.type_ahead.text().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Replace the shown tab's buffer, restarting its timeout.
+    fn set_type_ahead(&mut self, slot: PaneSlot, text: &str, now: f64) {
+        if let Some(tab) = self.shown_tab_mut(slot) {
+            tab.type_ahead.set(text, now);
+        }
+    }
+
+    /// <kbd>Escape</kbd> while the pane's filter field owns the keyboard: the first press empties the
+    /// text, the second closes the bar, and the field keeps the keyboard between them — the two-rung
+    /// ladder every search box in the shell uses.
+    ///
+    /// Answered in the logic pass and not in the draw that owns the field because egui surrenders a
+    /// focused widget in its own event pass on a bare <kbd>Escape</kbd>, so the frame the key arrives
+    /// in is a frame in which `field.has_focus()` is already `false` — and a rung written against that
+    /// reading never runs. `Filter::had_focus` is the previous frame's claim, which is the question
+    /// actually being asked: was this <kbd>Escape</kbd> typed into the bar, or over the list?
+    ///
+    /// Answers `true` when the key belonged to the bar, which is what keeps it out of
+    /// `Command::SelectNone`.
+    fn filter_escape(&mut self, slot: PaneSlot, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return false;
+        }
+        let Some(tab) = self.shown_tab_mut(slot) else {
+            return false;
+        };
+        if !tab.filter.is_open() {
+            return false;
+        }
+        if tab.filter.text().is_empty() {
+            tab.filter.close();
+        } else {
+            tab.filter.clear_text();
+            // Empty is not the same as unfocused: egui dropped the focus, and the second rung needs it.
+            tab.filter.ask_focus();
+        }
+        true
     }
 
     /// Run one keymap command against one pane — the seam plan §5.8's menu row shares with the
@@ -3686,6 +3913,7 @@ impl ZenApp {
                 None => self.no_directory(command),
             },
             Command::SearchManager => crate::dialogs::search_manager::open(self, slot),
+            Command::FilterCurrent => self.toggle_filter(slot),
             Command::Properties => crate::dialogs::properties::open(self, slot),
             // The same verb the hold fires into, aimed at the selection instead of one row (§11.2).
             Command::FolderSize => self.measure_selected_sizes(slot),
@@ -3734,6 +3962,12 @@ impl ZenApp {
         self.model.panes.get(&slot)?.active_tab()
     }
 
+    /// The shown tab of `slot`, mutable — the writer's twin of [`Self::shown_tab`], for the state a
+    /// keystroke owns (the type-ahead buffer, the filter bar).
+    fn shown_tab_mut(&mut self, slot: PaneSlot) -> Option<&mut Tab> {
+        self.model.panes.get_mut(&slot)?.active_tab_mut()
+    }
+
     /// The id of `slot`'s shown tab (job correlation, plan §4.3).
     fn shown_tab_id(&self, slot: PaneSlot) -> Option<TabId> {
         self.shown_tab(slot).map(|tab| tab.id)
@@ -3763,6 +3997,37 @@ impl ZenApp {
             return None;
         }
         Some(pane.active.min(pane.tabs.len() - 1))
+    }
+
+    /// <kbd>Ctrl+I</kbd>: open or close the shown tab's filter bar
+    /// ([`crate::typing::Filter`], drawn by [`file_pane::filter_row`]).
+    ///
+    /// Opening it lists the **whole** folder. A filter over a page would hide matches the user has not
+    /// scrolled to and show them nothing, which is a worse answer than the one fetch costs — this is
+    /// [`Self::apply_reveal`]\'s rule (a row the page has not loaded is loaded before it is revealed)
+    /// applied to the rows the needle will match instead. Closing it asks for nothing back: the page
+    /// stays whole, and `has_more` being `false` for a folder that is fully listed is the truth.
+    ///
+    /// [`file_pane::filter_row`]: crate::panels::file_pane::filter_row
+    fn toggle_filter(&mut self, slot: PaneSlot) {
+        let Some(ix) = self.shown_tab_index(slot) else {
+            self.no_directory(Command::FilterCurrent);
+            return;
+        };
+        let opened = {
+            let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
+                return;
+            };
+            tab.filter.toggle();
+            tab.filter.is_open()
+        };
+        if opened {
+            if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                // The buffer was typing against the unfiltered listing; the bar is the new spelling.
+                tab.type_ahead.clear();
+            }
+            self.list_at(slot, ix, false, true);
+        }
     }
 
     /// Resolve a row **key** and measure the directory it names (§11.2).

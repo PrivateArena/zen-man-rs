@@ -61,6 +61,7 @@ pub(crate) mod scratch;
 pub mod sidebars;
 pub mod state;
 pub mod theme;
+pub mod typing;
 pub mod widgets;
 pub mod zoom;
 

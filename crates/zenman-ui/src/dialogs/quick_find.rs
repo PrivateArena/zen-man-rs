@@ -308,7 +308,7 @@ pub struct QuickFind {
 }
 
 impl QuickFind {
-    /// A fresh dialog searching `root` for `slot`'s tab, every toggle at Go's default.
+    /// A fresh dialog searching `root` for `slot`'s tab, every toggle at the shell's default.
     #[must_use]
     pub fn new(slot: PaneSlot, root: AbsPath) -> Self {
         Self {
@@ -317,7 +317,11 @@ impl QuickFind {
             query: String::new(),
             regex: false,
             scope: ScopeFilter::Both,
-            recursive: false,
+            // Recursive by default: <kbd>Ctrl+F</kbd> is "find the thing in this tree", and the name
+            // of the file is usually known before its folder is. Go's default was the current
+            // folder only (`quick-find.js`), which made the chord useless in a nested tree; the
+            // `Recursive` checkbox is the way back to that scope.
+            recursive: true,
             results: Vec::new(),
             total: None,
             status: SearchStatus::default(),
