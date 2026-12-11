@@ -1226,6 +1226,26 @@ impl Session {
         let _ = self.symlink_support();
     }
 
+    /// The absolute target of a symlink, **without following it** — the text a link row shows and the destination its reveal walks to.
+    ///
+    /// [`std::fs::read_link`] answers the raw link body, so a *dangling* link still has a target: the answer is what the link says, not what it reaches.
+    ///
+    /// A relative body is joined with the link's own parent and then cleaned lexically through [`AbsPath::from_path`] — the same `filepath.Clean` rule every other path in the port goes through — so no component is resolved against the filesystem and no symlink along the way is followed.
+    ///
+    /// `None` is the read failure *and* the not-a-symlink answer: a caller that must tell them apart has already decided which rows are links (`FileEntry::is_symlink`) before asking.
+    ///
+    /// The direct [`std::fs`] call is the precedent `ops/copy.rs`'s `copy_link` set: a one-syscall read of the row the caller already holds needs no service in front of it.
+    #[must_use]
+    pub fn symlink_target(&self, link: &AbsPath) -> Option<AbsPath> {
+        let raw = std::fs::read_link(link.as_path()).ok()?;
+        let joined = if raw.is_absolute() {
+            raw
+        } else {
+            link.parent()?.as_path().join(raw)
+        };
+        AbsPath::from_path(joined).ok()
+    }
+
     fn read_probe_cache(&self) -> Option<bool> {
         *self
             .inner
@@ -4973,6 +4993,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["platform", "symlink_supported"]
         );
+        session.close();
+        cleanup(&dir);
+    }
+
+    /// `Session::symlink_target`: the link body, absolutized and cleaned, never followed.
+    #[test]
+    #[cfg(unix)]
+    fn symlink_target_answers_the_link_body_absolute_and_clean() {
+        let dir = temp_dir("symlink-target");
+        fs::create_dir_all(dir.join("probe")).expect("probe dir");
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("inner")).expect("tree dirs");
+        fs::write(tree.join("inner/file.txt"), b"x").expect("a file");
+        let (session, _notes) = Session::open(
+            paths(&dir),
+            ZenConfig::default(),
+            Arc::new(Unsupported::new()),
+            Limits::default(),
+        )
+        .expect("open");
+
+        // An absolute link: the body is the answer, cleaned through `AbsPath`.
+        std::os::unix::fs::symlink(tree.join("inner/file.txt"), tree.join("abs-link"))
+            .expect("absolute symlink");
+        let link = AbsPath::try_from(tree.join("abs-link").as_path()).expect("absolute");
+        let want = AbsPath::try_from(tree.join("inner/file.txt").as_path()).expect("absolute");
+        assert_eq!(session.symlink_target(&link), Some(want.clone()));
+
+        // A relative link: joined with the link's own parent, and `..`/`.` cleaned lexically.
+        std::os::unix::fs::symlink("inner/../inner/./file.txt", tree.join("rel-link"))
+            .expect("relative symlink");
+        let link = AbsPath::try_from(tree.join("rel-link").as_path()).expect("absolute");
+        assert_eq!(session.symlink_target(&link), Some(want));
+
+        // A dangling link still has a target: the body is what the link says, not what it reaches.
+        std::os::unix::fs::symlink(tree.join("nowhere"), tree.join("dangling"))
+            .expect("dangling symlink");
+        let link = AbsPath::try_from(tree.join("dangling").as_path()).expect("absolute");
+        let want = AbsPath::try_from(tree.join("nowhere").as_path()).expect("absolute");
+        assert_eq!(session.symlink_target(&link), Some(want));
+
+        // A plain file is not a link: `read_link` fails, and the answer is `None`.
+        let plain = AbsPath::try_from(tree.join("inner/file.txt").as_path()).expect("absolute");
+        assert_eq!(session.symlink_target(&plain), None);
+
+        // A path that does not exist at all reads the same way.
+        let gone = AbsPath::try_from(tree.join("gone").as_path()).expect("absolute");
+        assert_eq!(session.symlink_target(&gone), None);
+
         session.close();
         cleanup(&dir);
     }

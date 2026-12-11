@@ -1091,6 +1091,12 @@ pub struct Tab {
     /// (§10.4): set when a page lands and when a walk finishes, cleared by the resolve pass in
     /// `ZenApp::resolve_tab_sizes`. A frame never asks the engine on behalf of one row.
     pub sizes_stale: bool,
+    /// The resolved targets of this tab's **symlink** rows, keyed by the row's absolute path (`ZenApp::resolve_link_targets` writes it on the logic pass, and the list row paints the `> target` text out of it).
+    ///
+    /// The same absent/present rule [`Tab::sizes`] lives by, one level deeper: **absent means unknown** (the resolve pass has not reached the row yet), and a *present* key is the answer — `Some(target)` for a link whose body read, `None` for a read that failed (a dangling link still answers `Some`, because the target is what the link says).
+    ///
+    /// Cleared exactly where `sizes` is cleared ([`Tab::set_page`]), because a page swap replaces every row and an old target is a target for a row that may not exist.
+    pub link_targets: BTreeMap<AbsPath, Option<AbsPath>>,
     /// The size walks this tab asked for and has not heard back about, by job (§11.2).
     ///
     /// Two jobs, not one: `Folder size` on a multi-selection starts one walk per directory, and a
@@ -1175,6 +1181,7 @@ impl Tab {
             sizes: BTreeMap::new(),
             sizes_partial: BTreeSet::new(),
             sizes_stale: false,
+            link_targets: BTreeMap::new(),
             pending_size: BTreeMap::new(),
             total: 0,
             has_more: false,
@@ -1578,6 +1585,8 @@ impl Tab {
         self.sizes.clear();
         self.sizes_partial.clear();
         self.sizes_stale = true;
+        // …and the same goes for the symlink targets: a row the new page does not have must not keep painting a target the old page resolved.
+        self.link_targets.clear();
         // §7's *page-swap* stamp: the swap replaced the root's children, so the cached order's `Page(i)`
         // handles and root-level rows are both wrong now. Unconditional: it is a bool write, and a
         // `flat == SizeTree` test here is one more thing that can drift out of date.

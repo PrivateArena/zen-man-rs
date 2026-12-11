@@ -883,7 +883,8 @@ impl FileBrowser {
                 | RowEvent::GroupToggle { .. }
                 | RowEvent::NodeToggle { .. }
                 | RowEvent::LoadMoreNode { .. }
-                | RowEvent::DndGrab { .. } => {}
+                | RowEvent::DndGrab { .. }
+                | RowEvent::CopyTarget { .. } => {}
             }
         }
         out

@@ -391,6 +391,10 @@ pub struct RowSpec<'a> {
     /// ([`rename_rects`]) and a second copy behind it would read as the old name bleeding through
     /// every keystroke.
     pub renaming: bool,
+    /// The **target text** of a symlink row: the absolute target's display string, painted muted after the name as `name > target` and ellipsised to the rest of the name cell.
+    ///
+    /// `None` for every row that is not a list row of a link whose target resolved — the pane fills it from [`Tab::link_targets`](crate::state::Tab::link_targets), and the grid and the archive members never do.
+    pub link_target: Option<&'a str>,
 }
 
 /// Paint one list row into `hit.rect`.
@@ -416,6 +420,7 @@ pub fn paint_list_row(
         path,
         sel,
         renaming,
+        link_target,
     } = row;
     let rect = hit.rect;
     let [name, rel, size, date] = column_rects(rect, columns, tokens);
@@ -442,6 +447,7 @@ pub fn paint_list_row(
             date: date_text,
             sel,
             renaming,
+            link_target,
             share: 0.0,
         },
         tokens,
@@ -481,6 +487,8 @@ struct RowText<'a> {
     date: String,
     sel: SelectionState,
     renaming: bool,
+    /// The symlink target text (`RowSpec::link_target`), `None` for every row that does not paint one — which is every tree row: the target is a list-row affordance.
+    link_target: Option<&'a str>,
     /// The share bar behind the size text, as a fraction of the cell: `0.0` paints none — every
     /// list row, and every tree row with no number (§2's rule that an unmeasured row shows no bar).
     share: f32,
@@ -505,6 +513,16 @@ fn paint_cells(ui: &mut Ui, hit: &RowHit<'_>, cells: &Cells, row: &RowText<'_>, 
             Align::LEFT,
             tokens,
         );
+        if let Some(target) = row.link_target {
+            paint_link_target(
+                ui,
+                cells.name,
+                row.name,
+                target,
+                row.sel.muted(tokens),
+                tokens,
+            );
+        }
     }
     if cells.rel.width() > 0.0 {
         cell(
@@ -698,6 +716,8 @@ pub fn paint_tree_row(
             // Step 4's keyed rename: the editor is drawn over this row's own name rect, indent and
             // all (`rename_rects(_, _, tree_name_offset(..), _)`), so the static name stands down.
             renaming,
+            // The target text is a list-row affordance: a tree row never paints one.
+            link_target: None,
             share,
         },
         tokens,
@@ -930,6 +950,29 @@ fn paint_text(
     if rect.width() <= 0.0 || text.is_empty() {
         return;
     }
+    let galley = text_galley(ui.painter(), rect, text, font_size, colour);
+    let width = galley.size().x;
+    let x = match align {
+        Align::RIGHT => rect.max.x - width,
+        Align::Center => rect.center().x - width / 2.0,
+        _ => rect.min.x,
+    };
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(egui::pos2(x, y), galley, colour);
+}
+
+/// The galley [`paint_text`] lays out for `text` in `rect`: one row, break-anywhere, `…` overflow.
+///
+/// The single place the wrapping config lives, which is what lets the hit-test's measurement ([`link_target_span`]) and the painted pixels agree by construction: the same text in the same rect at the same font size lays out to the same galley on either side of the call.
+///
+/// It takes a [`Painter`](egui::Painter) and not a [`Ui`] so a test holding only a [`Context`](egui::Context) can measure through it too — layout reads the context's fonts and nothing else.
+fn text_galley(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font_size: f32,
+    colour: Color32,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(
         text.to_owned(),
         egui::FontId::proportional(font_size),
@@ -942,15 +985,87 @@ fn paint_text(
         break_anywhere: true,
         overflow_character: Some('…'),
     };
-    let galley = ui.painter().layout_job(job);
-    let width = galley.size().x;
-    let x = match align {
-        Align::RIGHT => rect.max.x - width,
-        Align::Center => rect.center().x - width / 2.0,
-        _ => rect.min.x,
+    painter.layout_job(job)
+}
+
+/// How far right of the name's last glyph the target text starts.
+const LINK_TARGET_GAP: f32 = 6.0;
+
+/// The least room the target text may have and still be drawn: below it the **name** wins and nothing is painted — a two-pixel sliver of an ellipsis reads as a rendering bug, not a target.
+const LINK_TARGET_MIN_ROOM: f32 = 24.0;
+
+/// The name cell's **text** box of a list row: [`column_rects`]' first column minus the icon box.
+///
+/// The pane needs it to hit-test the target text against the rect the painter drew it into, and it comes from the same [`name_cells`] walk [`paint_list_row`] uses, so the two cannot drift.
+#[must_use]
+pub fn list_name_rect(row: Rect, columns: &RowColumns, tokens: &Tokens) -> Rect {
+    let [name, ..] = column_rects(row, columns, tokens);
+    name_cells(name, 0.0, tokens).1
+}
+
+/// Where the `> {target}` text of a symlink row lands, or `None` when it would **not** be drawn.
+///
+/// The hit-test twin of the pixels [`paint_cells`] paints: the same name galley ([`text_galley`]), the same gap ([`LINK_TARGET_GAP`]) and the same minimum room ([`LINK_TARGET_MIN_ROOM`]), so a press inside the returned rect is a press on the target text and the painter is the only other reader of this geometry.
+///
+/// `name_rect` is the name cell's text box ([`list_name_rect`] answers it for a list row) and `font_size` the size the name is painted at — [`Tokens::font_size`].
+#[must_use]
+pub fn link_target_span(
+    ctx: &egui::Context,
+    name_rect: Rect,
+    name: &str,
+    target: &str,
+    font_size: f32,
+) -> Option<Rect> {
+    if target.is_empty() || name_rect.width() <= 0.0 {
+        return None;
+    }
+    let painter = egui::Painter::new(
+        ctx.clone(),
+        egui::LayerId::new(egui::Order::Middle, egui::Id::unique("link-target-span")),
+        Rect::EVERYTHING,
+    );
+    let name_width = text_galley(&painter, name_rect, name, font_size, Color32::WHITE)
+        .size()
+        .x;
+    let x = name_rect.min.x + name_width + LINK_TARGET_GAP;
+    let room = name_rect.max.x - x;
+    if room < LINK_TARGET_MIN_ROOM {
+        return None;
+    }
+    Some(Rect::from_min_max(
+        Pos2::new(x, name_rect.min.y),
+        Pos2::new(name_rect.max.x, name_rect.max.y),
+    ))
+}
+
+/// The `> {target}` text a symlink row paints after its name: muted, ellipsised to the rest of the name cell, and **never** painted where [`link_target_span`] answers `None` — the span is the one geometry both this function and the pane's hit-test read, so the pixels and the click cannot disagree.
+fn paint_link_target(
+    ui: &mut Ui,
+    name_rect: Rect,
+    name: &str,
+    target: &str,
+    colour: Color32,
+    tokens: &Tokens,
+) {
+    let Some(span) = link_target_span(ui.ctx(), name_rect, name, target, tokens.font_size) else {
+        return;
     };
-    let y = rect.center().y - galley.size().y / 2.0;
-    ui.painter().galley(egui::pos2(x, y), galley, colour);
+    let mut job = egui::text::LayoutJob::simple(
+        format!("> {target}"),
+        egui::FontId::proportional(tokens.font_size),
+        colour,
+        span.width(),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: span.width(),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let y = span.center().y - galley.size().y / 2.0;
+    ui.painter()
+        .galley(egui::pos2(span.min.x, y), galley, colour);
 }
 
 /// Leave `pad` points at the right edge of a right-aligned cell.

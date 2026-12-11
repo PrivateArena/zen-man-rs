@@ -238,6 +238,8 @@ pub struct ZenApp {
     /// painting in the same frame — the one-frame mailbox `tab_group_reports` uses, in the other
     /// direction.
     pub size_ring: Option<SizeRing>,
+    /// The clipboard text a `CopyLinkTarget` command left for the frame to write: `run_command` has no [`egui::Context`], so the copy is a mailbox like [`Self::size_ring`] and [`Self::context_request`], flushed right after the dock draw (`ZenApp::ui`) — the same frame the command ran in, which is what keeps `Harness::output`'s `CopyText` on the click's own frame.
+    pub pending_copy: Option<String>,
     /// The collapsed chip whose tab list is flown out (`docs/tab-groups-design.md` §7). One at a time,
     /// like `menu`, and for the same reason: it is a layer of its own with a keep-alive of its own.
     pub tab_group_hover: Option<TabGroupHover>,
@@ -421,6 +423,7 @@ impl ZenApp {
             file_picker: None,
             pending_pick: None,
             pick_owner: None,
+            pending_copy: None,
         }
     }
 
@@ -468,6 +471,7 @@ impl ZenApp {
             file_picker: None,
             pending_pick: None,
             pick_owner: None,
+            pending_copy: None,
         };
         // `restore` needs the store and the app apart (the store lives *in* the app), so lift it
         // out, restore, and put it back.
@@ -1152,6 +1156,52 @@ impl ZenApp {
         }
     }
 
+    /// The budget of [`Self::resolve_link_targets`]: at most this many `read_link` syscalls per pass per tab, so a page of thousands of links resolves over a few logic passes instead of freezing one — the same "bounded work on the logic pass" rule the size batch follows.
+    const LINK_TARGET_BUDGET: usize = 256;
+
+    /// The link-target pass, on the same "the rows are here" beat as the sizes: every tab's loaded page rows that are symlinks and whose target [`crate::state::Tab::link_targets`] does not know yet get one [`Session::symlink_target`] read here, on the logic pass, so the paint pass only ever reads the map.
+    fn refresh_link_targets(&mut self) {
+        let mut todo: Vec<(PaneSlot, usize)> = Vec::new();
+        for (slot, pane) in &self.model.panes {
+            for (ix, tab) in pane.tabs.iter().enumerate() {
+                if tab.entries.entries.iter().any(|e| e.is_symlink) {
+                    todo.push((*slot, ix));
+                }
+            }
+        }
+        for (slot, ix) in todo {
+            self.resolve_link_targets(slot, ix);
+        }
+    }
+
+    /// One tab's half of [`Self::refresh_link_targets`]: collect the symlink rows whose key the cache does not have yet, resolve each within the budget, and insert the answer.
+    ///
+    /// Archive tabs are skipped whole — their `row_abs` is the *container*, and a member's target is not the container's — and a `None` answer (a read that failed) is an answer too: it is what keeps a dangling link from being re-read on every pass.
+    fn resolve_link_targets(&mut self, slot: PaneSlot, ix: usize) {
+        let keys: Vec<AbsPath> = match self.model.tab_at((slot, ix)) {
+            Some(tab) if !tab.path.store.is_archive() => tab
+                .entries
+                .entries
+                .iter()
+                .filter(|e| e.is_symlink)
+                .filter_map(|e| tab.row_abs(e))
+                .filter(|p| !tab.link_targets.contains_key(p))
+                .take(Self::LINK_TARGET_BUDGET)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
+            return;
+        };
+        for key in keys {
+            let target = self.session.symlink_target(&key);
+            tab.link_targets.insert(key, target);
+        }
+    }
+
     fn tab_mut_of(&mut self, slot: PaneSlot) -> Option<&mut crate::state::Tab> {
         self.model.panes.get_mut(&slot)?.active_tab_mut()
     }
@@ -1300,6 +1350,9 @@ impl ZenApp {
             }
             // …and the verb the hold fires into, or a `Folder size` menu row asks for.
             PaneCommand::FolderSize { key } => self.measure_row_size(slot, &key),
+            // The link half of the hold gesture and the target-text click: both resolve the row's key again when the command runs — the row may have moved, or gone, between the press and the fire — the same rule `FolderSize` follows.
+            PaneCommand::CopyLinkTarget { key } => self.copy_link_target(slot, &key),
+            PaneCommand::RevealLinkTarget { key } => self.reveal_link_target(slot, &key),
             PaneCommand::Sort(column) => {
                 if let Some(tab) = self.tab_mut_of(slot) {
                     // Go's own rule (`api/dir.go:121-124`): a fresh column starts *ascending*, and
@@ -1877,6 +1930,8 @@ impl ZenApp {
         // `DirChanged` that queued a re-list) has its directory rows resolved here, once, before
         // any painter asks for a cell (§10.4).
         self.refresh_stale_sizes();
+        // The symlink targets, on the same beat: a page's symlink rows get their `read_link` here, once, before any painter asks for the `> target` text or a click asks for the copy.
+        self.refresh_link_targets();
         // §8's pass, on the same "the engine's answers changed" beat: the Size Tree orders are
         // rebuilt on their stamps (the paint path is a reader, §7), and the one walk that sizes a
         // tree tab is asked for, once, behind §8.4's gate.
@@ -2805,6 +2860,8 @@ impl ZenApp {
             .show(ui, |ui| {
                 crate::dock_content::show(self, ui);
             });
+        // The pane commands ran inside the dock draw above: a `CopyLinkTarget`'s text is written here, the same frame the click landed in — `Harness::output` reads this frame only, so a frame of delay would be a frame of lost clipboard.
+        self.flush_pending_copy(ui.ctx());
         // The auto-hidden bars, over the dock they float on: first the markers that say where the ones
         // still tucked away are, then the bars that are out or sliding. Both are on `Order::Middle`,
         // which is under the menus, tooltips and toasts the calls below put on `Order::Foreground`.
@@ -4053,6 +4110,81 @@ impl ZenApp {
             .and_then(|tab| tab.row_by_key(key).and_then(|entry| tab.row_abs(entry)));
         if let Some(path) = found {
             self.measure_size(slot, &path);
+        }
+    }
+
+    /// Resolve a row **key** to its symlink's absolute target, answering `(name, target)` and caching the answer in the tab's [`Tab::link_targets`].
+    ///
+    /// The same resolver [`Self::measure_row_size`] follows — `row_by_key`, not a page scan — and the same silent no-op when the key names no row any more: the hold fires on the frame after the one that reported it, and a re-sort or a `DirChanged` reload may have moved the row.
+    ///
+    /// A row whose target failed to read answers `(name, None)`: the caller says the failure out loud, and the cache keeps it from being re-read every command.
+    fn link_target_of(&mut self, slot: PaneSlot, key: &str) -> Option<(String, Option<AbsPath>)> {
+        // §1.8's rule, the gate `measure_row_size` opens with: an archive row's `row_abs` is the *container*, and a member has no link target of its own.
+        if self.in_archive(slot) {
+            return None;
+        }
+        let found = self.shown_tab(slot).and_then(|tab| {
+            let entry = tab.row_by_key(key)?;
+            let name = entry.name.clone();
+            let path = tab.row_abs(entry)?;
+            let cached = tab.link_targets.get(&path).cloned();
+            Some((name, path, cached))
+        });
+        let (name, path, cached) = found?;
+        match cached {
+            // The resolve pass already answered: `Some(target)` is the target, `None` is the read failure the caller toasts.
+            Some(answer) => Some((name, answer)),
+            // Unknown so far — the pass has not reached the row, or its budget ran out: resolve synchronously and cache, so the command and the next paint agree.
+            None => {
+                let target = self.session.symlink_target(&path);
+                if let Some(tab) = self.shown_tab_mut(slot) {
+                    tab.link_targets.insert(path.clone(), target.clone());
+                }
+                Some((name, target))
+            }
+        }
+    }
+
+    /// The target-text click's verb: the absolute target onto the clipboard, and a Success toast that says so.
+    ///
+    /// The text itself leaves as [`Self::pending_copy`] — `run_command` has no [`egui::Context`], and the flush after the dock draw writes it the same frame.
+    fn copy_link_target(&mut self, slot: PaneSlot, key: &str) {
+        let Some((name, target)) = self.link_target_of(slot, key) else {
+            return;
+        };
+        let Some(target) = target else {
+            self.notices.post(
+                toast::Level::Warning,
+                format!("cannot read the link target of {name}"),
+            );
+            return;
+        };
+        self.pending_copy = Some(target.to_string_lossy());
+        self.notices.post(
+            toast::Level::Success,
+            format!("copied the target of {name} to the system clipboard"),
+        );
+    }
+
+    /// The hold's verb on a symlink row: reveal the target's containing folder in this tab with the target row selected and scrolled — [`Self::reveal_in_parent`]'s whole promise, aimed at the target instead of at the row the press was on.
+    fn reveal_link_target(&mut self, slot: PaneSlot, key: &str) {
+        let Some((name, target)) = self.link_target_of(slot, key) else {
+            return;
+        };
+        let Some(target) = target else {
+            self.notices.post(
+                toast::Level::Warning,
+                format!("cannot read the link target of {name}"),
+            );
+            return;
+        };
+        self.reveal_in_parent(slot, target);
+    }
+
+    /// Write the clipboard text a `CopyLinkTarget` left behind, the same frame the command ran in.
+    fn flush_pending_copy(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.pending_copy.take() {
+            ctx.copy_text(text);
         }
     }
 

@@ -107,6 +107,16 @@ pub enum PaneCommand {
         /// the row may have moved — or gone — between the press and the fire.
         key: String,
     },
+    /// A primary click on the **target text** of a symlink row: the shell copies the link's absolute target to the system clipboard and toasts, and the row's selection is left alone (the click replaced the normal [`RowEvent::Select`] for that press).
+    CopyLinkTarget {
+        /// The row's [`Tab::row_key`], the same shape [`Self::FolderSize`] carries.
+        key: String,
+    },
+    /// The 1.5 s right-button hold on a **symlink** row: reveal the target's containing folder in this tab with the target row selected — the link half of the hold gesture, and the verb that **wins** on a symlink-to-dir row (a link gets the reveal, a plain directory keeps the folder-size walk).
+    RevealLinkTarget {
+        /// The row's [`Tab::row_key`].
+        key: String,
+    },
     /// Right-click on a **folder that is not a row** — a breadcrumb chip (Go's
     /// `showFolderContextMenu`, wired at `navigation.js:211-215`). The menu acts on `path`, not on the
     /// pane's selection.
@@ -300,6 +310,8 @@ pub struct HoldSight {
     /// right press on its row is a right-click that egui stops calling one at exactly the same
     /// moment as one on a directory.
     pub is_dir: bool,
+    /// Is it a **symlink** row: the second half of the arm gate, and the tie-break of the fired verb — a link's hold reveals the target's folder even when the row is also a directory (a symlink-to-dir is `is_dir` **and** `is_symlink`), and a plain directory keeps the walk.
+    pub is_link: bool,
 }
 
 /// A hold in flight.
@@ -474,11 +486,10 @@ impl Hold {
                 if !sight.rect.expand(frame.slack).contains(sight.at) {
                     return HoldStep::Nothing;
                 }
-                // §1.7's gate, and `app.js:99`'s `data-dir === "true"`: a file's size is
-                // `lstat().st_size`, already painted, so there is nothing to walk and nothing to
-                // arm. The press record above is already this row's, which is what its release is
-                // paid out of — the timer is the only thing a file row cannot start.
-                if !sight.is_dir {
+                // §1.7's gate, and `app.js:99`'s `data-dir === "true"`: a file's size is `lstat().st_size`, already painted, so there is nothing to walk and nothing to arm — **except** a symlink, whose hold reveals the target's folder instead (the priority rule: a link row arms for the reveal even when the link is not to a directory, and a symlink-to-dir arms for the reveal and not for the walk).
+                //
+                // The press record above is already this row's, which is what its release is paid out of — the timer is the only thing a plain file row cannot start.
+                if !sight.is_dir && !sight.is_link {
                     return HoldStep::Nothing;
                 }
                 self.armed = Some(HoldArmed {
@@ -494,9 +505,10 @@ impl Hold {
                 // hold is over and the new one starts on this frame's clock — which is the whole
                 // point of arming on the key: the row that slid under the cursor does not inherit
                 // a timer it never started.
-                if !sight.is_dir {
-                    // …unless the new row is a file's, which has no timer to start. Its press is
-                    // still recorded, so its release still gets its menu.
+                if !sight.is_dir && !sight.is_link {
+                    // …unless the new row is a plain file's, which has no timer to start.
+                    //
+                    // Its press is still recorded, so its release still gets its menu.
                     self.armed = None;
                     return HoldStep::Cancelled;
                 }
@@ -1245,9 +1257,19 @@ pub fn show(
         }
         HoldStep::Fired => {
             if let Some(sight) = &inner.sight {
-                out.push(PaneCommand::FolderSize {
-                    key: sight.key.clone(),
-                });
+                // The priority rule: a symlink row's hold reveals the target's folder **even when the row is also a directory** (a symlink-to-dir is `is_dir` and `is_symlink`); a plain directory keeps the folder-size walk.
+                //
+                // The fired hold has already eaten its release's menu either way (`Hold::consumed`), so no context menu is owed.
+                let command = if sight.is_link {
+                    PaneCommand::RevealLinkTarget {
+                        key: sight.key.clone(),
+                    }
+                } else {
+                    PaneCommand::FolderSize {
+                        key: sight.key.clone(),
+                    }
+                };
+                out.push(command);
             }
         }
         HoldStep::Nothing | HoldStep::Cancelled => {}
@@ -1815,6 +1837,7 @@ fn hold_sight(
         rect: hit.rect,
         at,
         is_dir: entry.is_dir,
+        is_link: entry.is_symlink,
     })
 }
 
@@ -1870,6 +1893,25 @@ fn paint_row(
     let key = Tab::row_key(entry);
     let path = tab.row_abs(entry);
     let sel = row_state(path.as_ref(), tab.sel.contains(key), facts.cut);
+    let renaming = is_renaming(tab, entry);
+    // The symlink target text: a **list** row of a link whose target resolved, with the editor out of the name cell (the editor owns the name while it is open, and the target is measured off the name's width).
+    //
+    // Archive rows never carry one: their `row_abs` is the container and the resolve pass leaves their cache empty, so the read below answers `None` there by construction — the store test keeps the intent visible.
+    let target_text: Option<String> = if tab.view != ViewMode::Grid && !renaming {
+        symlink_target_text(tab, path.as_ref())
+    } else {
+        None
+    };
+    // The span the painter draws the `> {target}` text into: the same helper off the same context the row is painted with, so the hit-test below and the pixels above cannot disagree.
+    let target_span = target_text.as_deref().and_then(|target| {
+        entry_row::link_target_span(
+            ui.ctx(),
+            entry_row::list_name_rect(hit.rect, &hit.metrics.columns, tokens),
+            &entry.name,
+            target,
+            tokens.font_size,
+        )
+    });
     if tab.view == ViewMode::Grid {
         entry_row::paint_grid_tile(ui, hit, entry, sel, tokens);
     } else {
@@ -1883,12 +1925,23 @@ fn paint_row(
                 // The editor owns this row's name from here on: `rename_rects` puts its glyph box on
                 // the rect this call would otherwise paint the name into, so painting both would show
                 // the old name behind the new one. The icon is *not* part of that deal.
-                renaming: is_renaming(tab, entry),
+                renaming,
+                link_target: target_text.as_deref(),
             },
             &hit.metrics.columns,
             &facts.sizes,
             tokens,
         );
+    }
+    // The hover card of a symlink row whose target resolved: the target and the two gestures it unlocks.
+    //
+    // `on_hover_ui` and not `on_hover_text`: the text form would offer the target path as the widget's a11y *name* (the note in `tab_bar`'s tab tooltip), and the row's name is what `get_by_label` must keep finding.
+    if let Some(target) = target_text.as_deref() {
+        hit.response.clone().on_hover_ui(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.label(format!("Target: {target}"));
+            ui.label("Click the target to copy it · Hold right-click to reveal its folder");
+        });
     }
     // The decoration paints and never allocates, so the row's a11y node comes from here: one
     // node per row, labelled with the entry name (`Response::widget_info`, plan §9.2 step 8).
@@ -1898,8 +1951,34 @@ fn paint_row(
         info.label = Some(name.as_str().into());
         info
     });
-    let _ = key;
-    row_event(hit, ix, entry_ix, facts.watch.swallow)
+    let mut event = row_event(hit, ix, entry_ix, facts.watch.swallow);
+    // A primary click that started on the target text is a **copy**, not a select: the decode is the twisty's pattern (`interact_pointer_pos` is where the press began, and the span is the rect the painter drew the text into).
+    //
+    // Double-click keeps its `Activate` precedence inside `row_event`, and a drag out of the row keeps its grab — only the `Select` outcome is replaced, and only for that press.
+    if let Some(span) = target_span
+        && matches!(event, Some(RowEvent::Select { .. }))
+        && hit
+            .response
+            .interact_pointer_pos()
+            .is_some_and(|p| span.contains(p))
+    {
+        event = Some(RowEvent::CopyTarget {
+            key: key.to_string(),
+        });
+    }
+    event
+}
+
+/// The display string of a symlink row's resolved target, or `None` for every row that paints no target text: an archive tab (whose `row_abs` is the *container*, and whose cache the resolve pass never fills), a row without an absolute path, or a target whose read failed.
+fn symlink_target_text(tab: &Tab, path: Option<&AbsPath>) -> Option<String> {
+    let path = path?;
+    if tab.path.store.is_archive() {
+        return None;
+    }
+    tab.link_targets
+        .get(path)
+        .and_then(|target| target.as_ref())
+        .map(AbsPath::to_string_lossy)
 }
 
 /// Draw one **Size Tree** row and read its click (`docs/size-tree-design.md` §10).
@@ -2130,6 +2209,7 @@ fn apply_events(
     for event in events {
         match event {
             RowEvent::Select { ix, kind } => sel.apply(kind, ix, order.len(), |i| order.key_at(i)),
+            RowEvent::CopyTarget { key } => out.push(PaneCommand::CopyLinkTarget { key }),
             RowEvent::Activate { ix } => out.push(PaneCommand::Open { ix }),
             RowEvent::ActivateKey { key } => out.push(PaneCommand::OpenKey { key }),
             RowEvent::Context { ix, at } => out.push(PaneCommand::Context { ix, at }),
@@ -2802,6 +2882,7 @@ mod tests {
             rect: row_rect(),
             at,
             is_dir: true,
+            is_link: false,
         }
     }
 
@@ -2809,6 +2890,16 @@ mod tests {
     fn file_sight(key: &str, at: Pos2) -> HoldSight {
         HoldSight {
             is_dir: false,
+            is_link: false,
+            ..sight(key, at)
+        }
+    }
+
+    /// …and what a **symlink** row reports: the press that arms the timer for the reveal, whether the link points at a directory or not (the priority rule's other half).
+    fn link_sight(key: &str, at: Pos2, is_dir: bool) -> HoldSight {
+        HoldSight {
+            is_dir,
+            is_link: true,
             ..sight(key, at)
         }
     }
@@ -3122,6 +3213,36 @@ mod tests {
             "paid to the row the press was on, at the position it reported"
         );
         assert_eq!(owed.at, centre());
+    }
+
+    #[test]
+    fn a_symlink_row_arms_the_timer_even_when_the_link_is_not_a_directory() {
+        // The link half of the gate: a plain file row arms nothing (§1.7), but a symlink's hold is the reveal gesture, so the timer starts on `is_link` alone — and a symlink-to-dir arms for the reveal too (the priority rule's other half lives in `show`'s Fired branch, which picks the verb off the same flag).
+        let mut hold = Hold::default();
+        let link = link_sight("link-to-file", centre(), false);
+        assert_eq!(
+            hold.tick(&frame(Some(&link), 0.0, true)),
+            HoldStep::Armed,
+            "a symlink row arms even though the link is not a directory"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&link), hold_seconds() - 0.1, true)),
+            HoldStep::Armed,
+            "…and stays armed until the timer"
+        );
+        assert_eq!(
+            hold.tick(&frame(Some(&link), hold_seconds(), true)),
+            HoldStep::Fired,
+            "the link hold fires at HOLD_DURATION like a walk does"
+        );
+        assert!(hold.consumed, "…and eats its own release's menu");
+        let mut hold = Hold::default();
+        let dir_link = link_sight("link-to-dir", centre(), true);
+        assert_eq!(
+            hold.tick(&frame(Some(&dir_link), 0.0, true)),
+            HoldStep::Armed,
+            "a symlink-to-dir row arms as well"
+        );
     }
 
     #[test]

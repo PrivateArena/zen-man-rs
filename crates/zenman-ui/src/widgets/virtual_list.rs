@@ -155,6 +155,13 @@ pub enum RowEvent {
         /// How.
         kind: SelKind,
     },
+    /// A primary click that started on the **target text** of a symlink row: the shell copies the target and the row's selection is left alone — the click *replaces* the normal [`Self::Select`] for that press rather than adding to it.
+    ///
+    /// Keyed, like the tree rows' verbs: the row may have moved between the press and the frame that applies the command.
+    CopyTarget {
+        /// The row's `Tab::row_key`.
+        key: String,
+    },
     /// Right-click on a row (`Some(ix)`) or on the background (`None`).
     Context {
         /// Listing row index, or `None` for the empty area below the rows.
