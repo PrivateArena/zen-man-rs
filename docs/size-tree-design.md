@@ -117,7 +117,10 @@ tree keeps that fact true instead of adding a second key space:
    mean different things by the same spelling.
 4. `has_children(dir)` for a **fetched node** = "listed and non-empty", `true` when the node has never
    been listed. A triangle on an empty folder that reveals nothing after one click is honest; a folder
-   that shows no triangle and cannot be opened by the tree is not. The **root row is the exception**: it
+   that shows no triangle and cannot be opened by the tree is not. A never-listed directory answers
+   `has_children` = `true` and `folded` = `true`: the unknown is *whether there is more to see*, not
+   whether children are on screen now, and none are, so its triangle points `▶` until the click that
+   fetches. The **root row is the exception**: it
    is the one node whose listing is always in hand (`Tab::entries` — §3's own economy), so it knows the
    answer either way and paints the triangle from `!entries.is_empty() || has_more` (`panels/size_tree.rs`,
    `root_row`). A triangle on a known-empty root would be the one version of this rule that is a lie,
@@ -409,7 +412,7 @@ not `<name>` — the label would lie about the indent to buy back the count. Lef
 | click a row | select it (as today; `Selection` is key-based) |
 | double-click / `Enter` a directory row | open it as the pane's folder (as today; the tree resets and re-measures the new root) |
 | click the triangle | fold/unfold that node; nothing else |
-| `ArrowLeft` / `ArrowRight` | fold / unfold (or step to parent / first child). `ArrowLeft` on a **never-listed** directory FOLDs and fetches nothing — such a node paints expanded (§5.4's "unknown"), so folding is the honest first press, and a fetch is `ArrowRight`'s job alone (`ZenApp::fold_cursor`, `app.rs:5721`) |
+| `ArrowLeft` / `ArrowRight` | fold / unfold (or step to parent / first child). `ArrowLeft` on a **never-listed** directory steps to its parent and fetches nothing — such a node already paints `▶` (§5.4's "unknown" buys a triangle, not a subtree), so there is nothing to fold, and a fetch is `ArrowRight`'s job alone (`ZenApp::fold_cursor`) |
 | `Ctrl+Del`, `C`, `X`, `V`, `F2`, right-click | work on deep rows: keys resolve through `row_by_key`, paths through `all_rows` (§6) |
 | hold right-click 1.5 s on a directory row | the existing `Folder size` gesture, on a deep row too (`measure_size` is keyed by `row_key`, which a deep row has) |
 | a right-press released between egui's click window and the 1.5 s timer | the hold debt is paid as a menu — and in a Size Tree it answers the **key-carrying** `ContextKey`, resolved against the painted order, so a deep row gets its menu too (`file_pane.rs:1253`) |
@@ -535,8 +538,9 @@ not that the rows below it keep their rects while it does.
     opened nodes' directory rows and nothing else, so the root row could never resolve its own total:
     `measured` stayed false forever and the §8.4 gate would have re-asked until the latch closed — a
     walk-loop on every tree tab. The tab's host path is now `dir_rows()`'s first entry (`state.rs:1427`).
-  * **The first triangle click on a never-listed node cannot be a literal toggle.** Such a node paints
-    expanded (§5.4's "unknown" is not an answer to "is it folded"), so `toggle` would have *folded* a
+  * **The first triangle click on a never-listed node cannot be a literal toggle.** Such a node is
+    painted `▶` and has no listing behind it (§5.4's "unknown" is not an answer to "is it folded"),
+    so `toggle` would have *folded* a
     node with nothing to hide and the user's first click on every folder would have done nothing.
     `apply_events` asks `needs_children` instead and sends `FoldNode { expand: true }` — fetch first,
     fold second, children on screen next frame (`file_pane.rs:1963`).

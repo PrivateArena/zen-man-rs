@@ -501,7 +501,10 @@ pub struct TreeRow {
     pub is_root: bool,
     /// `true` for a directory row (plan F5: a link to a directory counts).
     pub is_dir: bool,
-    /// `true` when this node's subtree is folded, i.e. `collapsed` holds its key (§5.3).
+    /// `true` when this node's subtree is **not on screen**: `collapsed` holds its key (§5.3), or it
+    /// is a directory whose children were never listed, so there is nothing under the row yet (§5.4).
+    /// The triangle paints `▶` on either reading, which is the point: the glyph describes the screen
+    /// and not the membership of one set.
     pub folded: bool,
     /// `true` when the row may be opened — "listed and non-empty", or *unknown* for a directory that
     /// has never been listed (§5.4). A triangle on an empty folder that reveals nothing after one

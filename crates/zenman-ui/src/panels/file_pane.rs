@@ -2234,10 +2234,10 @@ fn apply_events(
                 // fold-back — takes the toggle below and costs the engine nothing.
                 if needs_children(model.tab, &key) {
                     // The node has never been listed, so the click *opens* it — which is not what
-                    // `toggle` would have done: an unlisted directory is painted expanded (§5.4's
-                    // "unknown" is not an answer to "is it folded", and `has_children` is true), so
-                    // a literal toggle would have *folded* a node that had nothing to hide, and the
-                    // user's first click on a folder would have done nothing at all. §14's test 5
+                    // `toggle` would have done: such a row paints `▶` (§5.4's "unknown" buys a
+                    // triangle and not a listing), so a literal toggle would have *folded* a node
+                    // that had nothing to hide, and the user's first click on a folder would have
+                    // done nothing at all. §14's test 5
                     // is the case: one click, one listing, children on screen next frame.
                     out.push(PaneCommand::FoldNode { key, expand: true });
                 } else {

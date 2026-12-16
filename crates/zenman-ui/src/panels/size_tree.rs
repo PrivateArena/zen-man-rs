@@ -120,7 +120,12 @@ impl Child<'_> {
             depth,
             is_root: false,
             is_dir: self.entry.is_dir,
-            folded: tree.is_folded(&self.key),
+            // Closed = the user folded it, **or** its children were never listed: either way nothing
+            // sits under the row, and the triangle must say so (§10's arrow describes the screen).
+            // §5.4's "unknown" answer buys a *triangle*, not an open node. A file keeps the fold
+            // alone: it has no listing, and treating that as `folded` would call a file closed.
+            folded: tree.is_folded(&self.key)
+                || (self.entry.is_dir && tree.kids(&self.key).is_none()),
             // §5.4, through [`SizeTree::has_children`]: listed-and-non-empty, or unknown.
             has_children: tree.has_children(&self.key, self.entry.is_dir),
             // The `… and N more` row of §11, emitted by [`emit`] for the *node* whose listing is
@@ -441,8 +446,9 @@ fn emit(
     };
     for child in list {
         let row = child.row(tree, depth, denom);
-        // A folded node keeps its own row and loses its subtree (§5.3); a directory whose children
-        // were never fetched is still opened, because the click is what fetches them (§5.4).
+        // A folded node keeps its own row and loses its subtree (§5.3), and a never-listed directory
+        // has no entry in `children` to descend into either way — its `folded` is why the triangle
+        // points right until the click that fetches (§5.4).
         let descend = row.is_dir && !row.folded && row.has_children;
         let child_denom = row.bytes.or(denom);
         rows.push(row);
@@ -839,8 +845,8 @@ mod tests {
             .find(|row| row.key == "logs/old")
             .expect("old is a row");
         assert!(
-            old.has_children && !old.folded,
-            "never listed (§5.4): a triangle, and nothing under it yet"
+            old.has_children && old.folded,
+            "never listed (§5.4): a triangle, and nothing under it yet, so the arrow reads closed"
         );
         assert_eq!(old.src, TreeSrc::Kids(1), "the handle into logs' listing");
         assert_eq!(old.parent, "logs");

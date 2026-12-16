@@ -6155,7 +6155,8 @@ impl ZenApp {
     ///   fetches and opens, so the fold rule lives in exactly one place); on an **open**
     ///   directory → move the cursor onto its first child; on a file or the `… and N more` row →
     ///   nothing.
-    /// * `Left` on an **open** directory → fold it; on a folded one or a file → move the cursor to
+    /// * `Left` on an **open** directory → fold it; on a folded one (a never-listed directory paints
+    ///   `▶`, §5.4), a file → move the cursor to
     ///   its parent node's row; a root child (whose parent is the synthetic root row, which the
     ///   cursor can never stand on — [`RowOrder::key_at`] answers `None` for it, §6) and the root
     ///   row itself answer nothing.
@@ -6259,9 +6260,9 @@ impl ZenApp {
                     return;
                 }
                 if row.is_dir && !row.folded {
-                    // Fold. A never-listed directory has nothing on screen to hide, but it
-                    // paints expanded (§5.4's "unknown"), so folding it is the honest first
-                    // press and the next one steps to the parent — no fetch, no command.
+                    // Fold. A never-listed directory cannot reach this arm: it paints `▶` (§5.4),
+                    // so `folded` is already true and the press below steps to the parent instead of
+                    // hiding a subtree that was never on screen.
                     if let Some(tab) = self.tab_mut_of(slot) {
                         tab.tree.set_folded(&row.key, true);
                     }
