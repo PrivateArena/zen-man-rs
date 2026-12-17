@@ -20,9 +20,7 @@ use egui::{Rect, vec2};
 use zenman_core::ops::batch_rename::{Row, RowStatus, Rules};
 use zenman_core::path::AbsPath;
 use zenman_core::store::config::PaneSlot;
-use zenman_ui::dialogs::batch_rename::{
-    BatchRename, extension_dropped, preview_cells, row_status_text,
-};
+use zenman_ui::dialogs::batch_rename::{BatchRename, preview_cells, row_status_text};
 use zenman_ui::dialogs::search_manager::{SearchManager, result_cells};
 use zenman_ui::panels::file_pane::{band, band_at};
 use zenman_ui::theme::Tokens;
@@ -214,7 +212,8 @@ fn a_bands_two_halves_are_disjoint_and_the_right_one_hugs_the_pane_edge() {
 // ------------------------------------------------------------------ D12: the preview is a table
 
 /// The exact rows and rules `tests/snapshots.rs` renders as `13-batch-rename.png`: find `t`, replace
-/// `T`, **Rename Extension Too** ticked — i.e. the frame whose `a.txt→a` line looked truncated.
+/// `T`, **Rename Extension Too** ticked — the frame where the fix shows the untouched `c.md` row as
+/// muted instead of green.
 fn scene() -> BatchRename {
     let listing = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("parity-defects");
     let rows: Vec<Row> = ["a.txt", "b.txt", "c.md"]
@@ -243,20 +242,9 @@ fn scene() -> BatchRename {
 }
 
 #[test]
-fn the_extension_drop_is_the_quirk_and_the_table_says_so() {
-    assert!(
-        extension_dropped("a.txt", "a"),
-        "Go's `Rename Extension Too` previews the stem alone (`batch-rename.js:281`)"
-    );
-    assert!(
-        !extension_dropped("a.txt", "a.txt"),
-        "nothing dropped, nothing said"
-    );
-    assert_eq!(
-        row_status_text(RowStatus::Success, true),
-        "RENAMED (extension dropped)"
-    );
-    assert_eq!(row_status_text(RowStatus::Unchanged, false), "UNCHANGED");
+fn the_whole_name_replacement_keeps_the_extension_and_the_colours_follow() {
+    assert_eq!(row_status_text(RowStatus::Success), "RENAMED");
+    assert_eq!(row_status_text(RowStatus::Unchanged), "UNCHANGED");
 
     let table = scene().table();
     let cells: Vec<(&str, &str, &str)> = table
@@ -272,11 +260,11 @@ fn the_extension_drop_is_the_quirk_and_the_table_says_so() {
     assert_eq!(
         cells,
         vec![
-            ("a.txt", "a", "RENAMED (extension dropped)"),
-            ("b.txt", "b", "RENAMED (extension dropped)"),
-            ("c.md", "c", "RENAMED (extension dropped)"),
+            ("a.txt", "a.TxT", "RENAMED"),
+            ("b.txt", "b.TxT", "RENAMED"),
+            ("c.md", "c.md", "UNCHANGED"),
         ],
-        "15c D12: `a.txt -> a` is the kept Go quirk, not a truncated paint — so the Status column says so"
+        "the extension-drop bug is fixed: `t`→`T` rewrites the extension where the name has one, \n         and `c.md` — which the rules never touched — is UNCHANGED, not a false green (15c D12)"
     );
 }
 

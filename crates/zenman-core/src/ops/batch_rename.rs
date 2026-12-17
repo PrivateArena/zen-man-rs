@@ -16,10 +16,14 @@
 //!
 //! 1. split the name: for a *file*, `lastDot > 0` puts everything from the dot into the extension;
 //! 2. if `find` is non-empty, replace **every** occurrence in the stem (or, with
-//!    [`Rules::include_extension`], in the whole name, then re-split);
-//! 3. expand the counter tokens in both halves — `[n]` and `[n:W]`, `n = start + index × step` where
+//!    [`Rules::include_extension`], in the whole name — and the result *is* the whole name, so the
+//!    extension survives; Go dropped it, the port does not);
+//! 3. run the three order-of-magnitude modes in order — [`Rules::prepend`] in front of the stem,
+//!    [`Rules::append`] behind it (behind the *extension* in whole-name mode),
+//!    [`Rules::extension`] replacing the file's extension; each empty, each skipped;
+//! 4. expand the counter tokens in both halves — `[n]` and `[n:W]`, `n = start + index × step` where
 //!    `index` is the row's position in the selection;
-//! 4. classify: an empty target is a conflict, an identical target is *unchanged*, a name already in the
+//! 5. classify: an empty target is a conflict, an identical target is *unchanged*, a name already in the
 //!    folder that is not itself part of the batch is a conflict, and a target two rows picked is a
 //!    conflict.
 //!
@@ -44,7 +48,10 @@
 //!   `^ $`, greedy and lazy `* + ? {m,n}`, groups with numbered captures, alternation. JS-only syntax
 //!   (`\b`, lookaround, backreferences, named groups) is refused at compile time with
 //!   [`CoreError::BadRegex`], which is a *reportable* error, not a wrong rename. Substitution understands
-//!   `$1`-`$99`, `$0`/`$&` (whole match) and `$$`.
+//!   `$1`-`$99`, `$0`/`$&` (whole match) and `$$`. Like `name_match`, execution is a **Thompson NFA
+//!   simulation** — linear time, so no pattern can park the UI thread — extended to carry one capture-slot
+//!   array per live thread (the Pike-VM-with-captures shape), which keeps the backtracker's
+//!   leftmost-first semantics that `$1` substitutions depend on.
 
 use std::collections::HashSet;
 
@@ -92,6 +99,15 @@ pub struct Rules {
     /// Go's `batch-rename-ext` checkbox: run the replacement over the whole file name, extension
     /// included, instead of over the stem only.
     pub include_extension: bool,
+    /// Inserted at the start of the stem — before the extension for a file, before the whole name
+    /// for a directory. Empty (like [`Rules::find`]) means "skip this step".
+    pub prepend: String,
+    /// Inserted at the end of the stem; with [`Rules::include_extension`], after the extension
+    /// instead. Empty means "skip this step".
+    pub append: String,
+    /// Replaces the file's extension, dot included — a leading dot is added when the text lacks
+    /// one. A directory is left alone. Empty means "skip this step".
+    pub extension: String,
     /// `counter-start`. Go's `parseInt(x,10) || 1`, i.e. 0 and garbage both read as 1 — see [`Rules::counter`].
     pub counter_start: i64,
     /// `counter-step`, same defaulting.
@@ -106,6 +122,9 @@ impl Default for Rules {
             regex: false,
             ignore_case: false,
             include_extension: false,
+            prepend: String::new(),
+            append: String::new(),
+            extension: String::new(),
             counter_start: 1,
             counter_step: 1,
         }
@@ -310,7 +329,7 @@ pub fn preview(rows: &[Row], rules: &Rules, existing: &HashSet<String>) -> Previ
     }
 }
 
-/// The per-row transform: split, replace, counter, rejoin.
+/// The per-row transform: split, replace, prepend/append/extension, counter, rejoin.
 fn rename_one(
     row: &Row,
     rules: &Rules,
@@ -318,26 +337,46 @@ fn rename_one(
     replace_live: bool,
     counter: i64,
 ) -> String {
-    let (stem, ext) = split_name(&row.name, row.is_dir);
-    let (mut stem, mut ext) = (stem.to_string(), ext.to_string());
-    if replace_live {
-        if rules.include_extension {
-            let full = replace(&row.name, engine, rules);
-            let (s, e) = split_name(&full, row.is_dir);
-            stem = s.to_string();
-            ext = e.to_string();
+    // The whole-name arm: the replacement runs over the entire name, and what it produces *is* the
+    // name. Go re-split the replaced name and returned the stem alone (`batch-rename.js:281`),
+    // which silently dropped the extension; the port keeps Go's checkbox and drops that bug.
+    let (mut stem, mut ext) = if replace_live && rules.include_extension {
+        (replace(&row.name, engine, rules), String::new())
+    } else {
+        let (stem, ext) = split_name(&row.name, row.is_dir);
+        let stem = if replace_live {
+            replace(stem, engine, rules)
         } else {
-            stem = replace(stem.as_str(), engine, rules);
+            stem.to_string()
+        };
+        (stem, ext.to_string())
+    };
+    // The three ordering modes run after the replacement and before the counter. In whole-name mode
+    // `ext` is empty, so `stem` carries the whole name and one insert/push covers both modes.
+    if !rules.prepend.is_empty() {
+        stem.insert_str(0, &rules.prepend);
+    }
+    if !rules.append.is_empty() {
+        stem.push_str(&rules.append);
+    }
+    if !rules.extension.is_empty() && !row.is_dir {
+        let mut dot = rules.extension.clone();
+        if !dot.starts_with('.') {
+            dot.insert(0, '.');
         }
+        if rules.include_extension {
+            // `stem` holds the whole name: its old extension goes off here, the new one goes back
+            // on at the rejoin below.
+            let (head, _) = split_name(&stem, false);
+            stem = head.to_string();
+        }
+        ext = dot;
     }
     if let Some(text) = expand_counter(&stem, counter) {
         stem = text;
     }
     if let Some(text) = expand_counter(&ext, counter) {
         ext = text;
-    }
-    if rules.include_extension {
-        return stem;
     }
     // One buffer, not a `format!` — the target string is the only allocation this row needs beyond the
     // replacement itself, and 10 k of them are the plan's budget.
@@ -560,16 +599,19 @@ pub fn apply(
 
 // --------------------------------------------------------------------------------------------- pattern
 //
-// A backtracking matcher over `char`s: compiled to a small instruction list (`Save`/`Split`/`Char`/…),
-// run recursively. It exists because the workspace has no regex crate and rule "no new packages" keeps
-// it that way — the same trade step 11 made in `services/name_match.rs`, and the reason it is
+// A Thompson NFA simulation over `char`s: compiled to a small instruction list
+// (`Save`/`Split`/`Char`/…), run state-set-at-a-time with one capture-slot array per live thread.
+// It exists because the workspace has no regex crate and rule "no new packages" keeps it that way —
+// the same trade step 11 made in `services/name_match.rs`, and the reason it is
 // deliberately *small*: only what the rename dialog can be asked for.
 
 /// The rename pattern engine (see the module docs of [`crate::ops::batch_rename`]).
 ///
-/// A compiled program of tiny instructions, run by a recursive backtracker with explicit `Save` slots —
-/// the textbook Thompson-plus-backtracking shape, in ~200 lines, which is the whole argument for
-/// writing it here instead of taking a dependency.
+/// A compiled program of tiny instructions, run by a linear-time NFA simulation: every alternative
+/// the program could be in at a given character is active at once, each carrying its own capture
+/// slots (the Pike-VM-with-captures shape). Threads sit in *priority* order — the order a
+/// backtracker would try them — and the first to finish wins, which is what keeps `$1`-style
+/// substitutions leftmost-first, exactly like JavaScript.
 pub mod pattern {
     /// One instruction of the compiled program.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,6 +645,28 @@ pub mod pattern {
         slots: usize,
         ignore_case: bool,
         source: String,
+    }
+
+    /// One live thread of the simulation: the consuming instruction it waits on, and the capture
+    /// slots it carries. Each thread owns its slot array, so a `Save` in one alternative never
+    /// bleeds into another the way a backtracker's restore-on-failure would.
+    #[derive(Clone, Debug)]
+    struct Thread {
+        pc: usize,
+        slots: Vec<Option<usize>>,
+    }
+
+    /// The mutable parts of one epsilon-closure insertion.
+    struct Run<'a> {
+        input: &'a [char],
+        /// `seen[pc] == stamp` marks "a higher-priority thread already visited `pc` in this
+        /// closure batch" — the dedupe that keeps the simulation linear.
+        seen: &'a mut [u64],
+        next: &'a mut Vec<Thread>,
+        /// The closure's depth-first work-stack, reused across every insertion of one run so the
+        /// hot loop allocates nothing per instruction.
+        work: &'a mut Vec<(usize, Vec<Option<usize>>)>,
+        stamp: u64,
     }
 
     /// A whole-match plus its numbered captures, all as character spans.
@@ -676,55 +740,139 @@ pub mod pattern {
             cases.into_iter().flatten().any(|v| v >= lo && v <= hi)
         }
 
-        fn step(
+        /// Epsilon-closure insertion in backtracking order: a `Split` explores its first branch to
+        /// exhaustion before its second, and the *first* thread to arrive at a consuming
+        /// instruction claims it — a lower-priority thread at the same instruction can only ever
+        /// repeat the higher-priority one's fate, so it is dropped, which is what bounds the work.
+        /// Reaching `Accept` records the match and abandons everything still queued, because all of
+        /// it is lower priority than the match — the same stop a backtracker makes at its first
+        /// success.
+        fn add(
             &self,
-            i: usize,
-            input: &[char],
+            run: &mut Run<'_>,
+            accept: &mut Option<(usize, Vec<Option<usize>>)>,
             pos: usize,
-            slots: &mut [Option<usize>],
-        ) -> Option<usize> {
-            match self.prog[i] {
-                Inst::Accept => Some(pos),
-                Inst::Jmp(t) => self.step(t, input, pos, slots),
-                Inst::Split(a, b) => self
-                    .step(a, input, pos, slots)
-                    .or_else(|| self.step(b, input, pos, slots)),
-                Inst::Save(n) => {
-                    let old = slots[n];
-                    slots[n] = Some(pos);
-                    let out = self.step(i + 1, input, pos, slots);
-                    if out.is_none() {
-                        slots[n] = old;
-                    }
-                    out
+            pc: usize,
+            slots: Vec<Option<usize>>,
+        ) {
+            run.work.clear();
+            run.work.push((pc, slots));
+            while let Some((p, mut slots)) = run.work.pop() {
+                if accept.is_some() {
+                    return;
                 }
-                Inst::Start => (pos == 0).then(|| self.step(i + 1, input, pos, slots))?,
-                Inst::End => (pos == input.len()).then(|| self.step(i + 1, input, pos, slots))?,
-                Inst::Any => (pos < input.len() && input[pos] != '\n')
-                    .then(|| self.step(i + 1, input, pos + 1, slots))?,
-                Inst::Char(c) => (pos < input.len() && self.same(input[pos], c))
-                    .then(|| self.step(i + 1, input, pos + 1, slots))?,
-                Inst::Class { negated, lo, hi } => {
-                    let hit = pos < input.len() && self.in_range(input[pos], lo, hi);
-                    (hit != negated).then(|| self.step(i + 1, input, pos + 1, slots))?
+                if run.seen[p] == run.stamp {
+                    continue;
+                }
+                run.seen[p] = run.stamp;
+                match self.prog[p] {
+                    Inst::Jmp(t) => run.work.push((t, slots)),
+                    Inst::Save(n) => {
+                        slots[n] = Some(pos);
+                        run.work.push((p + 1, slots));
+                    }
+                    Inst::Split(a, b) => {
+                        run.work.push((b, slots.clone()));
+                        run.work.push((a, slots));
+                    }
+                    Inst::Start => {
+                        if pos == 0 {
+                            run.work.push((p + 1, slots));
+                        }
+                    }
+                    Inst::End => {
+                        if pos == run.input.len() {
+                            run.work.push((p + 1, slots));
+                        }
+                    }
+                    Inst::Accept => *accept = Some((pos, slots)),
+                    Inst::Char(..) | Inst::Any | Inst::Class { .. } => {
+                        run.next.push(Thread { pc: p, slots });
+                    }
                 }
             }
         }
 
-        fn try_at(
-            &self,
-            input: &[char],
-            from: usize,
-            slots: &mut [Option<usize>],
-        ) -> Option<Found> {
-            for pos in from..=input.len() {
-                slots.iter_mut().for_each(|s| *s = None);
-                if let Some(end) = self.step(0, input, pos, slots) {
-                    return Some(Found {
-                        start: pos,
-                        end,
-                        slots: slots.to_owned(),
-                    });
+        /// Does the waiting instruction eat `ch`? The simulation only ever asks with a character it
+        /// actually has — `[^x]` matching *end-of-input* is the bug that made the old recursive
+        /// matcher consume the tail of the string forever.
+        fn holds(&self, pc: usize, ch: char) -> bool {
+            match self.prog[pc] {
+                Inst::Char(c) => self.same(ch, c),
+                Inst::Any => ch != '\n',
+                Inst::Class { negated, lo, hi } => self.in_range(ch, lo, hi) != negated,
+                _ => false,
+            }
+        }
+
+        /// The leftmost-first match at or after character `from`. One closure round per start
+        /// position is O(prog), so `[^-]*?` over a long name runs in linear time per position
+        /// instead of exploding the stack the way the old recursive matcher did.
+        fn try_at(&self, input: &[char], from: usize) -> Option<Found> {
+            let mut seen = vec![0_u64; self.prog.len()];
+            let mut cur: Vec<Thread> = Vec::new();
+            let mut nxt: Vec<Thread> = Vec::new();
+            let mut work: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+            let stride = u64::try_from(input.len() + 2).unwrap_or(u64::MAX);
+            for start in from..=input.len() {
+                // A closure batch is stamped by (start, pos): `seen` survives across start
+                // positions and must not confuse one run's position 4 with the next run's.
+                let base = u64::try_from(start)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(stride);
+                cur.clear();
+                let mut accept = None;
+                {
+                    let mut run = Run {
+                        input,
+                        seen: &mut seen,
+                        next: &mut cur,
+                        work: &mut work,
+                        stamp: base
+                            .saturating_add(u64::try_from(start).unwrap_or(0))
+                            .saturating_add(1),
+                    };
+                    self.add(&mut run, &mut accept, start, 0, vec![None; self.slots]);
+                }
+                let mut best = accept;
+                let mut pos = start;
+                while !cur.is_empty() && pos < input.len() {
+                    let ch = input[pos];
+                    let stamp = base
+                        .saturating_add(u64::try_from(pos).unwrap_or(0))
+                        .saturating_add(2);
+                    let mut accept: Option<(usize, Vec<Option<usize>>)> = None;
+                    nxt.clear();
+                    for t in cur.drain(..) {
+                        if accept.is_some() {
+                            break; // what is left of the list is lower priority than the match
+                        }
+                        if !self.holds(t.pc, ch) {
+                            continue; // the thread dies; the list still walks on in priority order
+                        }
+                        let mut run = Run {
+                            input,
+                            seen: &mut seen,
+                            next: &mut nxt,
+                            work: &mut work,
+                            stamp,
+                        };
+                        let mut one = None;
+                        self.add(&mut run, &mut one, pos + 1, t.pc + 1, t.slots);
+                        accept = one;
+                    }
+                    if accept.is_some() {
+                        // Every survivor of `cur` that could still extend the match sits ahead of
+                        // the match in priority order, so this match may be replaced only by a
+                        // higher-priority one — which is exactly the greedy-loop rule backtracking
+                        // has: `a+` prefers its longer run over its shorter one.
+                        best = accept;
+                    }
+                    std::mem::swap(&mut cur, &mut nxt);
+                    pos += 1;
+                }
+                if let Some((end, slots)) = best {
+                    return Some(Found { start, end, slots });
                 }
             }
             None
@@ -734,8 +882,7 @@ pub mod pattern {
         #[must_use]
         pub fn find(&self, text: &str, from: usize) -> Option<Found> {
             let input: Vec<char> = text.chars().collect();
-            let mut slots = vec![None; self.slots];
-            self.try_at(&input, from.min(input.len()), &mut slots)
+            self.try_at(&input, from.min(input.len()))
         }
 
         /// `true` when the pattern matches anywhere in `text`.
@@ -752,13 +899,12 @@ pub mod pattern {
             let mut out = String::with_capacity(text.len());
             let mut i = 0;
             let mut guard = 0;
-            let mut slots = vec![None; self.slots];
             // The common keystroke case: a replacement with no `$` in it needs neither the matched
             // text nor an expansion pass, so neither is built.
             let literal = !replacement.contains('$');
             while i <= input.len() && guard < 1_000_000 {
                 guard += 1;
-                match self.try_at(&input, i, &mut slots) {
+                match self.try_at(&input, i) {
                     Some(found) => {
                         out.extend(input[i..found.start].iter().copied());
                         if literal {
@@ -1030,6 +1176,9 @@ pub mod pattern {
             let Some(c) = self.peek() else {
                 return Ok(atom);
             };
+            if c == '{' {
+                return self.repeat_of(atom);
+            }
             let (min, max) = match c {
                 '*' => (0, None),
                 '+' => (1, None),
@@ -1037,6 +1186,58 @@ pub mod pattern {
                 _ => return Ok(atom),
             };
             self.at += 1;
+            let greedy = !self.eat('?');
+            Ok(Node::Repeat {
+                node: Box::new(atom),
+                min,
+                max,
+                greedy,
+            })
+        }
+
+        /// `{m}`, `{m,n}` and `{m,}` after an atom — the documented bounded repeat, which the
+        /// compiler has always emitted (`Builder`'s `Some(max)` arm) and the parser is only now
+        /// learning to read. Counts are capped: the program repeats the atom `min` times, so a
+        /// four-digit repeat would be a denial of service, not a rename.
+        fn repeat_of(&mut self, atom: Node) -> Result<Node, String> {
+            const MAX_REPEAT: u32 = 1_000;
+            self.at += 1; // '{'
+            let digits = |self_: &mut Self| -> Result<String, String> {
+                let start = self_.at;
+                while self_.chars.get(self_.at).is_some_and(char::is_ascii_digit) {
+                    self_.at += 1;
+                }
+                Ok(self_.chars[start..self_.at].iter().collect())
+            };
+            let min_text = digits(self)?;
+            if min_text.is_empty() {
+                return Err("repeat count needs digits before ','".to_string());
+            }
+            let min = min_text
+                .parse::<u32>()
+                .map_err(|_| "repeat count too large".to_string())?;
+            let max = if self.eat(',') {
+                let after = digits(self)?;
+                if after.is_empty() {
+                    None // `{m,}`
+                } else {
+                    let n = after
+                        .parse::<u32>()
+                        .map_err(|_| "repeat count too large".to_string())?;
+                    if n < min {
+                        return Err("repeat range counts are backwards".to_string());
+                    }
+                    Some(n)
+                }
+            } else {
+                Some(min)
+            };
+            if !self.eat('}') {
+                return Err("missing closing '}'".to_string());
+            }
+            if min > MAX_REPEAT || max.is_some_and(|n| n > MAX_REPEAT) {
+                return Err("repeat counts are capped at 1000".to_string());
+            }
             let greedy = !self.eat('?');
             Ok(Node::Repeat {
                 node: Box::new(atom),
@@ -1259,6 +1460,122 @@ mod tests {
     }
 
     #[test]
+    fn bounded_repeats_parse_the_way_the_module_doc_promised() {
+        // The `{m,n}` form has always had a compiler (`Builder`'s bounded arm) and never had a
+        // reader; the quantifier is now parsed, capped (the program repeats the atom `min` times),
+        // and its captures behave like the greedy loop's.
+        let re = pattern::Regex::new("a{2,3}", false).expect("compiles");
+        assert_eq!(re.replace_all("aaaa", "X"), "Xa");
+        let re = pattern::Regex::new("(a){2,3}", false).expect("compiles");
+        let f = re.find("aa", 0).expect("matches");
+        assert_eq!(
+            f.group(1),
+            Some((1, 2)),
+            "the last iteration writes the group"
+        );
+        let re = pattern::Regex::new("(ab){1,2}c", false).expect("compiles");
+        assert_eq!(re.replace_all("ababc", "[$0]"), "[ababc]");
+        assert!(
+            pattern::Regex::new("a{2,1}", false).is_err(),
+            "backwards counts"
+        );
+        assert!(
+            pattern::Regex::new("a{9999}", false).is_err(),
+            "capped at 1000"
+        );
+        assert!(pattern::Regex::new("a{", false).is_err(), "unclosed repeat");
+        assert!(pattern::Regex::new("a{}", false).is_err(), "no digits");
+    }
+
+    #[test]
+    fn group_references_survive_the_engine_swap_the_way_the_rename_dialog_needs_them() {
+        // The user's stated case: `(\w+)\.ext` reshapes the name, and the text a match leaves
+        // behind must reach the output untouched — the `replace_all` loop's unmatched-suffix step.
+        let re = pattern::Regex::new(r"(\w+)\.ext", false).expect("compiles");
+        assert_eq!(
+            re.replace_all("aaaa.ext", "$1bbbb"),
+            "aaaabbbb",
+            "the pattern consumes `.ext`, so the replacement *is* the whole name"
+        );
+        assert_eq!(
+            re.replace_all("aaaa.ext.txt", "$1bbbb"),
+            "aaaabbbb.txt",
+            "the `.txt` the pattern never matched is still there"
+        );
+    }
+
+    #[test]
+    fn quantifiers_over_a_long_input_cannot_run_away() {
+        use std::time::Instant;
+        // Two blowups the recursive backtracker had, both dead in the simulation: a negated class
+        // used to "match" end-of-input forever (`hit = false != negated = true`), overflowing the
+        // stack on any greedy `[^-]*`; and `[^-]*?` was the crash the dialog could type in.
+        // Both forms now walk the string once: the assertion is that they finish, and finish fast.
+        let input = "a".repeat(1000);
+        let start = Instant::now();
+        let lazy = pattern::Regex::new("[^-]*?", false)
+            .expect("compiles")
+            .replace_all(&input, "X");
+        assert!(lazy.contains('X'), "the lazy star replaced");
+        let lazy_took = start.elapsed();
+        let start = Instant::now();
+        let greedy = pattern::Regex::new("[^-]*", false)
+            .expect("compiles")
+            .replace_all(&input, "X");
+        let greedy_took = start.elapsed();
+        assert_eq!(
+            greedy, "XX",
+            "one greedy match swallows the string, and JS's trailing empty match is kept"
+        );
+        assert!(
+            lazy_took.as_millis() < 2_000 && greedy_took.as_millis() < 2_000,
+            "linear simulation: lazy {lazy_took:?}, greedy {greedy_took:?}"
+        );
+        // And through the rename path, which is where the crash was typed in.
+        let rows = vec![row(&input, false)];
+        let p = preview(
+            &rows,
+            &Rules {
+                find: "[^-]*?".to_string(),
+                regex: true,
+                include_extension: true,
+                ..Rules::default()
+            },
+            &HashSet::new(),
+        );
+        assert!(p.regex_error.is_none());
+    }
+
+    #[test]
+    fn captures_keep_backtracking_priority_not_longest_match() {
+        // Leftmost-first is what makes `$1` substitutions predictable: the first alternative that
+        // can match wins even when a later one could match more, and a greedy star takes the longest
+        // run *of its own* before anything lower-priority is consulted.
+        let re = pattern::Regex::new("(a)|(ab)", false).expect("compiles");
+        let f = re.find("ab", 0).expect("matches");
+        assert_eq!(f.group(1), Some((0, 1)), "the first alternative wins");
+        assert_eq!(f.group(2), None);
+        let re = pattern::Regex::new("(a+)b", false).expect("compiles");
+        let f = re.find("aab", 0).expect("matches");
+        assert_eq!(f.group(1), Some((0, 2)), "greedy `a+` keeps both a's");
+        let re = pattern::Regex::new("(a+?)b", false).expect("compiles");
+        let f = re.find("aab", 0).expect("matches");
+        assert_eq!(
+            f.group(1),
+            Some((0, 2)),
+            "lazy still expands as far as the following `b` forces — the same span greedy reaches \
+             here, which is what backtracking gives too"
+        );
+        let re = pattern::Regex::new("(a+?)", false).expect("compiles");
+        let f = re.find("aab", 0).expect("matches");
+        assert_eq!(
+            f.group(1),
+            Some((0, 1)),
+            "unfollowed, the lazy star stops at one"
+        );
+    }
+
+    #[test]
     fn the_case_insensitive_literal_arm_is_the_same_rename_as_the_regex_arm() {
         // Go compiles `new RegExp(escape(find), "gi")` for the case box; the port scans for the text
         // instead, so the two must agree.
@@ -1359,5 +1676,137 @@ mod tests {
         let p = preview(&rows, &rules, &set(&["a.txt"]));
         assert_eq!(p.rows[0].status, RowStatus::Conflict);
         assert_eq!(p.rows[0].reason, "Filename cannot be empty");
+    }
+
+    #[test]
+    fn whole_name_mode_keeps_the_extension_the_replacement_did_not_touch() {
+        // The Go quirk is fixed: Find `.js` → Replace `.ext` with "Whole name" renames
+        // `a.js` to `a.ext`, and a name with no `.js` in it is *unchanged*, not silently
+        // de-exteneded.
+        let rows = vec![
+            row("a.js", false),
+            row("keyboard.js", false),
+            row("a.jpg", false),
+        ];
+        let p = preview(
+            &rows,
+            &Rules {
+                find: ".js".to_string(),
+                replace: ".ext".to_string(),
+                include_extension: true,
+                ..Rules::default()
+            },
+            &set(&["a.js", "keyboard.js", "a.jpg"]),
+        );
+        assert_eq!(names(&p), ["a.ext", "keyboard.ext", "a.jpg"]);
+        assert_eq!(p.rows[2].status, RowStatus::Unchanged);
+    }
+
+    #[test]
+    fn prepend_and_append_run_on_the_stem_and_the_extension_rule_replaces_it() {
+        // Prepend and append land on either side of the stem; the extension rule swaps the dot-part
+        // whole, adding the dot when the typed text lacks one. Directories: prepend and append hug
+        // the whole name, the extension rule is a no-op.
+        let file = row("photo.jpg", false);
+        let dir = row("shots", true);
+        let existing = set(&["photo.jpg", "shots"]);
+        let p = preview(
+            std::slice::from_ref(&file),
+            &Rules {
+                prepend: "2024-".to_string(),
+                ..Rules::default()
+            },
+            &existing,
+        );
+        assert_eq!(p.rows[0].preview, "2024-photo.jpg");
+        let p = preview(
+            std::slice::from_ref(&file),
+            &Rules {
+                append: "-edit".to_string(),
+                ..Rules::default()
+            },
+            &existing,
+        );
+        assert_eq!(p.rows[0].preview, "photo-edit.jpg");
+        let p = preview(
+            std::slice::from_ref(&file),
+            &Rules {
+                extension: "png".to_string(),
+                ..Rules::default()
+            },
+            &existing,
+        );
+        assert_eq!(p.rows[0].preview, "photo.png", "the dot is added");
+        let p = preview(
+            std::slice::from_ref(&file),
+            &Rules {
+                extension: ".jpeg".to_string(),
+                ..Rules::default()
+            },
+            &existing,
+        );
+        assert_eq!(p.rows[0].preview, "photo.jpeg");
+        let p = preview(
+            std::slice::from_ref(&dir),
+            &Rules {
+                prepend: "old-".to_string(),
+                extension: "bak".to_string(),
+                ..Rules::default()
+            },
+            &existing,
+        );
+        assert_eq!(
+            p.rows[0].preview, "old-shots",
+            "a directory has no extension to replace"
+        );
+        let p = preview(
+            &[dir],
+            &Rules {
+                append: "!".to_string(),
+                ..Rules::default()
+            },
+            &existing,
+        );
+        assert_eq!(
+            p.rows[0].preview, "shots!",
+            "and the append runs after the whole name"
+        );
+    }
+
+    #[test]
+    fn whole_name_mode_appends_after_the_extension() {
+        // The one place the checkbox changes the new modes: in whole-name mode `append` lands at
+        // the very end of the name, extension behind it.
+        let p = preview(
+            &[row("a.jpg", false)],
+            &Rules {
+                append: "-v2".to_string(),
+                include_extension: true,
+                ..Rules::default()
+            },
+            &set(&["a.jpg"]),
+        );
+        assert_eq!(p.rows[0].preview, "a.jpg-v2");
+    }
+
+    #[test]
+    fn the_new_modes_run_after_the_replace_and_before_the_counter() {
+        let p = preview(
+            &[row("photo 1.jpg", false)],
+            &Rules {
+                find: "photo".to_string(),
+                replace: "IMG".to_string(),
+                prepend: "[n:3]-".to_string(),
+                append: " (final)".to_string(),
+                extension: "png".to_string(),
+                counter_start: 4,
+                ..Rules::default()
+            },
+            &set(&["photo 1.jpg"]),
+        );
+        assert_eq!(
+            p.rows[0].preview, "004-IMG 1 (final).png",
+            "replace → prepend/append → counter, in that order"
+        );
     }
 }

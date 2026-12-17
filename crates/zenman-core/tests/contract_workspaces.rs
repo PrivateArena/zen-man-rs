@@ -832,8 +832,9 @@ fn the_preview_engine_reproduces_every_rule_batch_rename_js_has() {
         "a.jpg",
         false,
     )];
-    // Go's `renameExt` branch computes `finalExtPart` and then returns only `finalNamePart`
-    // (`batch-rename.js:269-281`): ticking "include the extension" therefore *removes* it.
+    // The whole-name arm *used to* reproduce Go's `renameExt` bug (`batch-rename.js:281` returned
+    // `finalNamePart` alone, dropping the extension). It no longer does: the replacement runs over
+    // the whole name and the whole name is the result.
     let rules_ext = Rules {
         find: "g".to_string(),
         replace: "k".to_string(),
@@ -842,9 +843,14 @@ fn the_preview_engine_reproduces_every_rule_batch_rename_js_has() {
     };
     let p = batch_rename::preview(&rows2, &rules_ext, &existing(&["a.jpg"]));
     assert_eq!(
-        p.rows[0].preview, "a",
-        "Go's `renameExt` arm returns `finalNamePart` alone (`batch-rename.js:281`), so ticking the \
-        box **drops the extension** — a Go bug the port reproduces, loudly, in the preview"
+        p.rows[0].preview, "a.jpk",
+        "`g`→`k` over the whole name `a.jpg` reaches the extension and keeps it — Go dropped the \
+        extension here, and the port no longer follows it"
+    );
+    assert_eq!(
+        p.rows[0].status,
+        batch_rename::RowStatus::Success,
+        "the name really did change"
     );
     let p = batch_rename::preview(
         &rows2,
@@ -935,7 +941,7 @@ fn the_preview_engine_reproduces_every_rule_batch_rename_js_has() {
     );
     assert_eq!(
         p.rows[0].preview, "shot1",
-        "the whole name is replaced, and the dot is consumed"
+        "the pattern consumed the dot, and the replacement *is* the whole name now (Go reached \n         the same text by accident, by dropping the extension)"
     );
     // ── the named JS/`regex`-crate divergence: `$&` is not the whole match here
     let p = batch_rename::preview(
@@ -1030,6 +1036,152 @@ fn the_preview_engine_reproduces_every_rule_batch_rename_js_has() {
     );
     assert_eq!(p.rows[0].reason, "Filename cannot be empty");
     assert!(p.has_conflicts() && p.first_conflict().is_some());
+}
+
+#[test]
+fn prepend_append_and_extension_are_the_no_regex_ways_to_reach_the_common_renames() {
+    let dir = scratch_dir("modes");
+    let rows = rows_in(&dir, &["a.jpg", "b.js", "notes"]);
+    let notes = Row::new(
+        AbsPath::from_path(dir.join("notes")).expect("abs"),
+        "notes",
+        true,
+    );
+    let existing = existing(&["a.jpg", "b.js", "notes"]);
+    // ── each mode on its own
+    let p = batch_rename::preview(
+        &[rows[0].clone(), notes.clone()],
+        &Rules {
+            prepend: "2024-".to_string(),
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(
+        names_of(&p),
+        ["2024-a.jpg", "2024-notes"],
+        "prepend goes in front of the stem: before the extension for a file, before the whole \
+         name for a directory"
+    );
+    let p = batch_rename::preview(
+        &rows,
+        &Rules {
+            append: "-v2".to_string(),
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(
+        names_of(&p),
+        ["a-v2.jpg", "b-v2.js", "notes-v2"],
+        "append goes at the end of the stem, ahead of the extension"
+    );
+    let p = batch_rename::preview(
+        &[rows[0].clone(), rows[1].clone(), notes.clone()],
+        &Rules {
+            extension: "png".to_string(),
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(
+        names_of(&p),
+        ["a.png", "b.png", "notes"],
+        "the dot is added, and a directory is left alone"
+    );
+    let p = batch_rename::preview(
+        &rows,
+        &Rules {
+            extension: ".tar.gz".to_string(),
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(
+        names_of(&p)[0],
+        "a.tar.gz",
+        "a dotted replacement is used verbatim"
+    );
+    // ── combined with find/replace, in that order: replace, then the three, then the counter
+    let p = batch_rename::preview(
+        &[rows[0].clone()],
+        &Rules {
+            find: "a".to_string(),
+            replace: "z".to_string(),
+            prepend: "[n:2]-".to_string(),
+            append: "!".to_string(),
+            extension: "png".to_string(),
+            counter_start: 3,
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(
+        p.rows[0].preview, "03-z!.png",
+        "the whole pipeline in one pass: `a`→`z`, wrap, re-ext, expand `[n]`"
+    );
+    // ── whole-name mode: replace *and* append see the extension
+    let p = batch_rename::preview(
+        &[rows[1].clone()],
+        &Rules {
+            find: "js".to_string(),
+            replace: "ts".to_string(),
+            append: "-min".to_string(),
+            include_extension: true,
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(
+        p.rows[0].preview, "b.ts-min",
+        "whole name mode: the replace reaches the extension, the append lands behind it"
+    );
+    // ── empty means skip: the default rules rename nothing
+    let p = batch_rename::preview(&rows, &Rules::default(), &existing);
+    assert_eq!(p.changed(), 0);
+}
+
+#[test]
+fn the_whole_name_fix_flips_the_old_false_renames_to_unchanged() {
+    // The screenshot bug: Find `.js` → Replace `.ext` with "Whole name" showed *every* row green,
+    // because the dropped extension made every target differ from its original. With the fix the
+    // status column answers "did anything actually change".
+    let dir = scratch_dir("colours");
+    let rows = vec![
+        Row::new(
+            AbsPath::from_path(dir.join("keyboard.js")).expect("abs"),
+            "keyboard.js",
+            false,
+        ),
+        Row::new(
+            AbsPath::from_path(dir.join("menu.min.js")).expect("abs"),
+            "menu.min.js",
+            false,
+        ),
+        Row::new(
+            AbsPath::from_path(dir.join("readme.md")).expect("abs"),
+            "readme.md",
+            false,
+        ),
+    ];
+    let existing = existing(&["keyboard.js", "menu.min.js", "readme.md"]);
+    let p = batch_rename::preview(
+        &rows,
+        &Rules {
+            find: ".js".to_string(),
+            replace: ".ext".to_string(),
+            include_extension: true,
+            ..Rules::default()
+        },
+        &existing,
+    );
+    assert_eq!(names_of(&p), ["keyboard.ext", "menu.min.ext", "readme.md"]);
+    assert_eq!(
+        p.rows[2].status,
+        batch_rename::RowStatus::Unchanged,
+        "a row the rules never touched is muted, not green"
+    );
+    assert_eq!(p.changed(), 2);
 }
 
 #[test]

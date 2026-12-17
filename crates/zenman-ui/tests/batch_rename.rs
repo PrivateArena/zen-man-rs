@@ -130,13 +130,13 @@ fn the_rules_run_on_the_stem_unless_the_extension_box_is_ticked() {
         ..rules.clone()
     };
     let set = preview(&["a.jpg"], &whole, &[]);
-    assert_eq!(status(&set, "a.jpg").1, "a", "{:?}", set.rows);
+    assert_eq!(status(&set, "a.jpg").1, "a.png", "{:?}", set.rows);
 }
 
 #[test]
-fn the_extension_box_drops_the_extension_as_go_did() {
-    // `batch-rename.js:281`: with `ext` ticked, `previewName` is `finalNamePart` alone. The port
-    // keeps the bug, so this test says it out loud rather than letting it be "fixed" later.
+fn the_extension_box_replaces_the_whole_name_and_keeps_the_extension() {
+    // The fixed Go bug (`batch-rename.js:281` returned `finalNamePart` alone, dropping the
+    // extension): with `ext` ticked the replacement now runs over — and stays — the whole name.
     let rules = Rules {
         find: "cat".to_string(),
         replace: "dog".to_string(),
@@ -144,11 +144,20 @@ fn the_extension_box_drops_the_extension_as_go_did() {
         ..Rules::default()
     };
     let set = preview(&["cat.txt"], &rules, &[]);
-    let (_, name) = status(&set, "cat.txt");
+    let (kind, name) = status(&set, "cat.txt");
     assert_eq!(
-        name, "dog",
-        "the extension is no longer dropped — parity broken"
+        name, "dog.txt",
+        "whole-name replacement keeps the extension"
     );
+    assert_eq!(kind, RowStatus::Success);
+    // And a row the rules never touch is *unchanged*, not green — the screenshot bug: every row
+    // showed as renamed solely because the dropped extension made every target differ.
+    let miss = Rules {
+        find: "cat".to_string(),
+        ..rules.clone()
+    };
+    let set = preview(&["dog.txt"], &miss, &["dog.txt"]);
+    assert_eq!(status(&set, "dog.txt").0, RowStatus::Unchanged);
 }
 
 #[test]

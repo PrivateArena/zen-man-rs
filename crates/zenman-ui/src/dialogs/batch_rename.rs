@@ -12,12 +12,14 @@
 //! job spinner, a blinking caret) costs nothing. [`BatchRename::computes`] counts the recomputes so a
 //! test can assert exactly that.
 //!
-//! # Go's two kept bugs, visible here
+//! # The one Go bug kept, visible here
 //!
 //! * the `case` checkbox is wired to the `i` **flag**, so *checked means ignore case* — Go's label
-//!   says the opposite; this dialog labels the behaviour and keeps the semantics;
-//! * with the extension box ticked, `previewName` is the *stem* alone, i.e. **the extension is
-//!   dropped** (`batch-rename.js:281`). Kept, and named in the field's hover text.
+//!   says the opposite; this dialog labels the behaviour and keeps the semantics.
+//!
+//! The other visible Go difference is now a plain fix, not a quirk: with "Whole name" ticked the
+//! replacement runs over the entire name **including** the extension, and keeps it — Go returned the
+//! stem alone and silently dropped the extension (`batch-rename.js:281`).
 //!
 //! A bad pattern is not an error row: it is one panel-level message and every target left untouched
 //! (`PreviewSet::regex_error`), which is what the browser showed.
@@ -108,23 +110,15 @@ pub fn preview_cells(rect: Rect) -> [Rect; 3] {
     out
 }
 
-/// Did the rename drop the extension? Go's `Rename Extension Too` box previews the **stem** alone
-/// (`batch-rename.js:281`), which is why `a.txt` legitimately renames to `a` — 15c D12 checked, and it
-/// is the kept quirk, not a truncated paint.
+/// The status column's words: Go's dry-run labels. A row is *RENAMED* only when its target actually
+/// differs from its name — the preview engine says so through [`RowStatus`], and the green of
+/// [`Tokens::success`] belongs to that answer alone.
 #[must_use]
-pub fn extension_dropped(original: &str, preview: &str) -> bool {
-    original.rfind('.').is_some() && preview.rfind('.').is_none()
-}
-
-/// The status column's words: Go's dry-run labels, plus the reason when the reason is the extension
-/// box (15c D12 — the frame has to *say* what happened).
-#[must_use]
-pub fn row_status_text(kind: RowStatus, dropped_extension: bool) -> &'static str {
-    match (kind, dropped_extension) {
-        (RowStatus::Success, true) => "RENAMED (extension dropped)",
-        (RowStatus::Success, false) => "RENAMED",
-        (RowStatus::Unchanged, _) => "UNCHANGED",
-        (RowStatus::Conflict, _) => "CONFLICT",
+pub fn row_status_text(kind: RowStatus) -> &'static str {
+    match kind {
+        RowStatus::Success => "RENAMED",
+        RowStatus::Unchanged => "UNCHANGED",
+        RowStatus::Conflict => "CONFLICT",
     }
 }
 
@@ -157,12 +151,7 @@ impl BatchRename {
                 preview: row.preview.clone(),
                 kind: row.status,
                 status: {
-                    let words = row_status_text(
-                        row.status,
-                        self.rules.include_extension
-                            && row.status == RowStatus::Success
-                            && extension_dropped(&row.original, &row.preview),
-                    );
+                    let words = row_status_text(row.status);
                     if row.status == RowStatus::Conflict && !row.reason.is_empty() {
                         format!("{words} ({})", row.reason)
                     } else {
@@ -250,9 +239,51 @@ impl BatchRename {
                         changed |= ui
                             .checkbox(&mut self.rules.include_extension, "Whole name")
                             .on_hover_text(
-                                "Go's `ext` box — ticking it drops the extension, as Go did",
+                                "Run the replacement over the entire file name, extension included",
                             )
                             .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Prepend").color(tokens.text_muted));
+                        let mut prepend = self.rules.prepend.clone();
+                        let field = ui.add_sized(
+                            vec2(tokens.form_field_width, tokens.menu_item_height),
+                            egui::TextEdit::singleline(&mut prepend)
+                                .hint_text("text in front of the name"),
+                        );
+                        if field.changed() {
+                            self.rules.prepend = prepend;
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Append").color(tokens.text_muted));
+                        let mut append = self.rules.append.clone();
+                        let field = ui.add_sized(
+                            vec2(tokens.form_field_width, tokens.menu_item_height),
+                            egui::TextEdit::singleline(&mut append)
+                                .hint_text("text behind the name"),
+                        );
+                        if field.changed() {
+                            self.rules.append = append;
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Extension").color(tokens.text_muted));
+                        let mut extension = self.rules.extension.clone();
+                        let field = ui.add_sized(
+                            vec2(tokens.form_field_width, tokens.menu_item_height),
+                            egui::TextEdit::singleline(&mut extension)
+                                .hint_text("new extension, with or without the dot"),
+                        )
+                        .on_hover_text(
+                            "Replaces the file's extension; directories are left alone. In \"Whole name\" mode the append lands after the extension",
+                        );
+                        if field.changed() {
+                            self.rules.extension = extension;
+                            changed = true;
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Counter").color(tokens.text_muted));
@@ -313,8 +344,9 @@ impl BatchRename {
                         .color(tokens.text_main),
                     );
                     // The preview is a **table** (15c D12): Go's dry-run view gave every row its
-                    // original name, its new name and a status, and the old `old → new` line read as a
-                    // truncation exactly where Go's kept extension quirk had done something real.
+                    // original name, its new name and a status; green means the name *changed*, and a
+                    // row the rules did not touch is muted — the whole point of "Whole name" keeping
+                    // the extension.
                     let table = self.table();
                     preview_header(ui, tokens);
                     ScrollArea::vertical()

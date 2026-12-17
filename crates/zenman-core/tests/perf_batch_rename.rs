@@ -70,6 +70,9 @@ fn fixture() -> (Vec<Row>, Rules, HashSet<String>) {
         regex: false,
         ignore_case: true,
         include_extension: false,
+        prepend: String::new(),
+        append: String::new(),
+        extension: String::new(),
         counter_start: 1,
         counter_step: 1,
     };
