@@ -1507,6 +1507,7 @@ fn the_delete_ladder_only_destroys_what_the_user_agreed_to() {
             sources: vec![file.clone()],
             mode: DeleteMode::Trash,
             permanent_fallback: true,
+            size_credits: Vec::new(),
         },
         session.next_origin(),
     ));
@@ -1557,6 +1558,7 @@ fn the_delete_ladder_only_destroys_what_the_user_agreed_to() {
             sources: vec![anchored.clone()],
             mode: DeleteMode::Trash,
             permanent_fallback: true,
+            size_credits: Vec::new(),
         },
         session3.next_origin(),
     ));

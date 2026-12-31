@@ -44,7 +44,7 @@ use crate::limits::Limits;
 use crate::ops::chmod::{self, ChmodReport, ChmodReq};
 use crate::ops::clipboard::{self, Clipboard, ClipboardStore};
 use crate::ops::create_file::{self, CreateFileReq};
-use crate::ops::delete::{self, DeleteReport, DeleteReq};
+use crate::ops::delete::{self, DeleteReport, DeleteReq, SizeHint};
 use crate::ops::launch::{self, LaunchReport, RunKind};
 use crate::ops::mkdir::{self, MkdirReq};
 use crate::ops::r#move::{MoveFs, OsMoveFs};
@@ -59,7 +59,7 @@ use crate::services::dirs::{
     DirService, DirSizeOpts, DirSizeSink, DirSizeStat, FsSource, ListDir, OsDirRead,
 };
 use crate::services::search_live::{SearchAdmission, SearchLane, SearchQuery, SearchService};
-use crate::services::sizes::SizeService;
+use crate::services::sizes::{RemovedSubject, SizeService};
 use crate::store::config::ZenConfig;
 use crate::store::sizes::{F_PARTIAL, SizeKey, SizeRecord};
 
@@ -749,6 +749,20 @@ impl Session {
         self.inner.sizes.note_ops(ops);
     }
 
+    /// The search-index half of [`Self::note_index_all`], without the size half: the ops reach
+    /// the live [`IndexIntent`] only, never [`SizeService::note_ops`](crate::services::sizes::SizeService::note_ops).
+    ///
+    /// This is the **only sanctioned bypass of §9.1's funnel**, and exactly one caller uses it:
+    /// the delete job when the request carried [`DeleteReq::size_credits`](crate::ops::delete::DeleteReq::size_credits)
+    /// — a Size-Tree delete whose size half was already settled, in the same call, by
+    /// [`Self::dir_size_delta_removed`] (delta credit instead of §9.2's ancestor deletions,
+    /// `size-tree` §8.5). Every other mutation path must keep calling `note_index_all`; a size
+    /// event that skips this funnel is the wrong number that survives restarts (§9.1's whole
+    /// point).
+    pub fn note_search_all(&self, ops: &[IndexOp]) {
+        self.intent().note_all(ops);
+    }
+
     /// §9.4's pre-mutation claim: tell the size cache which directories this call is about to change,
     /// **before** the first byte moves. The claim expires a racing walk's proof (§8.4) — the walk's
     /// read of a directory now happens either before the claim (its row is dropped) or after it (it
@@ -1397,6 +1411,27 @@ impl Session {
             ))
         });
         Receipt::Running { job: id, origin }
+    }
+
+    /// The delta half of a Size-Tree delete (`size-tree` §8.5, `size-cache` §9.3's pair): the
+    /// removed paths' ancestor rows are **subtracted**, not deleted, so the tree keeps painting
+    /// numbers and its re-arm gate never fires. Thin mapping onto
+    /// [`SizeService::note_removals_credited`](crate::services::sizes::SizeService::note_removals_credited);
+    /// see that method for the ordering, flag, and fallback rules. Returns the number of
+    /// subjects actually credited (the caller's toast detail); subjects with no known total
+    /// ride the plain §9.2 triple instead, which is today's behaviour for that path.
+    #[must_use]
+    pub fn dir_size_delta_removed(&self, subjects: &[SizeHint]) -> usize {
+        let mapped: Vec<RemovedSubject> = subjects
+            .iter()
+            .map(|h| RemovedSubject {
+                key: SizeKey::host(&h.path),
+                is_dir: h.is_dir,
+                bytes: h.bytes,
+                files: h.files,
+            })
+            .collect();
+        self.inner.sizes.note_removals_credited(&mapped)
     }
 
     /// The synchronous form of the size walk: no cache **lookup of its own root** (the walk runs
@@ -2073,7 +2108,7 @@ impl Session {
             let ops: Vec<IndexOp> = report
                 .deleted()
                 .into_iter()
-                .zip(kinds)
+                .zip(kinds.iter().copied())
                 .map(|(gone, is_dir)| {
                     if is_dir {
                         IndexOp::Pruned { path: gone.clone() }
@@ -2082,7 +2117,34 @@ impl Session {
                     }
                 })
                 .collect();
-            sess.note_index_all(&ops);
+            // §9.1's funnel, with one sanctioned exception: a Size-Tree delete (`size-tree`
+            // §8.5) settles its size half by delta, so the index side runs alone and the
+            // ancestor rows are subtracted instead of deleted. A deleted subject with no hint
+            // (a file the tree never numbered) rides the §9.2 triple inside
+            // `note_removals_credited` — today's behaviour for exactly that path.
+            if req.size_credits.is_empty() {
+                sess.note_index_all(&ops);
+            } else {
+                sess.note_search_all(&ops);
+                let joined: Vec<SizeHint> = report
+                    .deleted()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, gone)| {
+                        req.size_credits
+                            .iter()
+                            .find(|h| &h.path == gone)
+                            .cloned()
+                            .unwrap_or_else(|| SizeHint {
+                                path: gone.clone(),
+                                is_dir: kinds.get(ix).copied().unwrap_or(false),
+                                bytes: 0,
+                                files: 0,
+                            })
+                    })
+                    .collect();
+                let _ = sess.dir_size_delta_removed(&joined);
+            }
             if report.incomplete() {
                 sess.push(EngineEvent::Notice {
                     level: crate::events::NoticeLevel::Warn,

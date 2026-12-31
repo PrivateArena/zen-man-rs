@@ -49,7 +49,8 @@ use crate::index::intent::IndexOp;
 use crate::limits::Limits;
 use crate::path::AbsPath;
 use crate::store::sizes::{
-    F_SUBTREE_KNOWN, SizeBatch, SizeKey, SizeOpenOpts, SizeReader, SizeRecord, SizeStore,
+    F_FROM_CACHE, F_SUBTREE_KNOWN, SizeBatch, SizeKey, SizeOpenOpts, SizeReader, SizeRecord,
+    SizeStore,
 };
 
 /// The file the persistent mode owns, beside `zen-man.db` (design §14: derived from the data
@@ -60,6 +61,25 @@ pub const SIZES_FILE_NAME: &str = "sizes.redb";
 const COALESCE_WINDOW: Duration = Duration::from_millis(200);
 /// The worker's batch cap in rows (§7: "≤50 000 rows"); hitting it commits without waiting.
 const COALESCE_ROW_CAP: usize = 50_000;
+
+/// A path removed while a Size Tree tab owned it, with the caller's best-known totals (the
+/// delta-credit input of [`SizeService::note_removals_credited`], `size-tree` design §8.5's
+/// no-re-walk rule; `size-cache` §9.3's pair-in-one-unit).
+///
+/// `is_dir` subjects take their exact totals from the service's own cached row (`bytes`,
+/// `files`, `dirs` all live there); the `bytes`/`files` pair on this struct is the hint for
+/// **file** subjects only, which have no row by design (`size-cache` §5: rows are directories).
+#[derive(Clone, Debug)]
+pub struct RemovedSubject {
+    /// The removed path's store key (`SizeKey::host` for every caller today).
+    pub key: SizeKey,
+    /// `true` when the subject was a directory: its row (and subtree range) go with it.
+    pub is_dir: bool,
+    /// Total bytes — the service's own row for a dir subject, the caller's hint for a file.
+    pub bytes: u64,
+    /// Total file count, same sourcing as `bytes`.
+    pub files: u64,
+}
 
 /// A walk's right to write its rows (§8.4): the `seq` the walk read at start, plus the root it
 /// was for. `record_walk` compares the captured `seq` against the mutation ring under the one
@@ -328,6 +348,20 @@ enum SizeMsg {
     Remove(Vec<Vec<u8>>),
     /// One `[lo, hi)` subtree range to delete.
     SubtreeRemove { lo: Vec<u8>, hi: Vec<u8> },
+    /// Delta credit (`size-tree` §8.5's no-re-walk delete, `size-cache` §9.3's pair in one
+    /// unit): ancestor rows rewritten, subject rows and subject subtrees removed. Merged into
+    /// [`Pending`] as a single message so the ancestor rewrite and the subject delete commit in
+    /// **one** `write_batch` transaction — split across two commits, a crash between them
+    /// re-materialises a wrong total either way, which is exactly what §9.3's asymmetry
+    /// forbids.
+    Credit {
+        /// Rewritten ancestor rows (byte-ordered keys, one per credited strict ancestor).
+        upserts: Vec<(Vec<u8>, SizeRecord)>,
+        /// Subject keys (and a fallback subject's whole §9.2 chain) to delete.
+        removes: Vec<Vec<u8>>,
+        /// Subject subtree ranges (and fallback subjects' ranges) to delete.
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    },
     /// Commit everything queued so far `Immediate` and answer on the channel when the fsync is
     /// done (§9.3: the flush is how a lazy batch becomes durable).
     Flush(Sender<()>),
@@ -386,6 +420,29 @@ impl Pending {
                 // upserts) (review B2), and the answer only has to be right once, at
                 // `take_batch`. See [`Pending::apply_ranges`].
                 self.ranges.insert((lo, hi));
+            }
+            SizeMsg::Credit {
+                upserts,
+                removes,
+                ranges,
+            } => {
+                // One unit, one order: upserts first, then removes, then ranges — the same
+                // merge algebra as the three arms above, and the removes still win a key an
+                // upsert named (a fallback subject's §9.2 chain may cross a credited chain in
+                // the same call, and the delete is the conservative half). Upsert and remove
+                // keys of one credit are disjoint by construction; the overlap case is the
+                // fallback's, and it must delete.
+                for (key, record) in upserts {
+                    self.removes.remove(&key);
+                    self.upserts.insert(key, record);
+                }
+                for key in removes {
+                    self.upserts.remove(&key);
+                    self.removes.insert(key);
+                }
+                for (lo, hi) in ranges {
+                    self.ranges.insert((lo, hi));
+                }
             }
             SizeMsg::Flush(_) => {
                 // Handled by the worker before the merge; a flush never reaches the batch.
@@ -1037,6 +1094,155 @@ impl SizeService {
         for (lo, hi) in ranges {
             let _ = self.send(SizeMsg::SubtreeRemove { lo, hi });
         }
+    }
+
+    /// The delta half of a Size-Tree delete (`size-tree` design §8.5's "get the numbers back"
+    /// without a re-walk; `size-cache` §9.2's triple, minus the ancestor deletions).
+    ///
+    /// Where [`note_ops`](Self::note_ops) deletes the whole §9.2 triple for a removed path, this
+    /// **subtracts** instead: each removed subject's total comes off every strict ancestor row
+    /// still in the mirror, `F_SUBTREE_KNOWN` is kept (the flag asserts row *existence* per child
+    /// dir, and removing one child's row does not falsify it for the rest — clearing it would
+    /// force the re-walk this call exists to avoid), `F_PARTIAL` is kept verbatim (lower bound −
+    /// lower bound = lower bound, §8.6's flag propagation), and `F_FROM_CACHE` is added — the
+    /// credited total was assembled from cached children, not re-read from disk (diagnostic only,
+    /// §12). Only the subject's own row is deleted (plus its subtree range, for a dir).
+    ///
+    /// * Totals: a dir subject uses the service's own cached row — it is the only holder of
+    ///   `dirs` (`Tab::sizes`' `FileSizes` has no room, §12/D10); a file subject uses the
+    ///   caller's hint, since files have no row by design (§5). A subject with neither falls
+    ///   back to the plain §9.2 triple **inside this call** — that path's ancestors go the way
+    ///   `note_ops` would have taken them, which is the Size Tree's re-arm gate's cue for one
+    ///   prune walk (today's behaviour, no regression).
+    /// * `walked_at` is stamped **now**, not kept: the claim below has `at == now`, and with the
+    ///   old stamp F7(a)'s `claim.at > walked_at` would make the row's own durable copy
+    ///   permanently unreadable after a mirror eviction — a `--`-after-eviction bug.
+    /// * Underflow clamps with `saturating_sub` and touches no flag: underflow means the cache
+    ///   was already lying, the delta did not create the doubt, and forcing `--` here would
+    ///   re-walk a tree whose numbers are no worse than they were a frame ago.
+    /// * Proof/ring ordering (§8.4, F2): the claim of every subject happens under the same lock
+    ///   as the mirror edits, so a walk whose proof predates the delete dies in
+    ///   [`record_walk`](Self::record_walk)'s filter — the subject's ring key lies inside every
+    ///   strict ancestor's probe range, and a stale walk cannot resurrect the pre-delete total.
+    /// * Durability (§9.3, §7): the rewritten rows and the deletes leave as **one**
+    ///   [`SizeMsg::Credit`], so the ancestor rewrite and the subject delete share one write
+    ///   transaction — the pair must never split across commits.
+    ///
+    /// Subjects that nest (both a directory and something under it in one call) keep the
+    /// outermost only: its row's total already contains the inner one's, and crediting both
+    /// would subtract twice. Returns the number of subjects whose totals were actually credited
+    /// (fallbacks excluded — the caller's toast detail).
+    pub fn note_removals_credited(&self, subjects: &[RemovedSubject]) -> usize {
+        if subjects.is_empty() {
+            return 0;
+        }
+        let now = now_epoch_secs();
+        let mut mem = lock(&self.mem);
+        // F2, under the same lock as every mirror edit below: the claim names every subject, so
+        // no walk can slip between "the ring knows" and "the mirror subtracted".
+        let keys: Vec<SizeKey> = subjects.iter().map(|s| s.key.clone()).collect();
+        mem.claim(&keys, now);
+        let cap = self.limits.size_cache_proof_ring.max(1);
+        mem.trim_ring(cap);
+        // Drop nested subjects before any total is read — **against every other subject, not
+        // only earlier ones**: with `[inner, outer]` an earlier-only check keeps both, the outer
+        // pre-read still contains the inner, and the ancestors lose the inner's bytes twice
+        // (confidently, with `F_SUBTREE_KNOWN` kept). Keep the outermost of a chain; for one key
+        // spelled twice, keep the first spelling. Then read every total *before* any row is
+        // removed — a subject's subtree delete would otherwise erase a later subject's row
+        // inside the same call.
+        let kept: Vec<usize> = subjects
+            .iter()
+            .enumerate()
+            .filter(|(ix, s)| {
+                !subjects.iter().enumerate().any(|(j, o)| {
+                    j != *ix && o.key.is_ancestor_or_self(&s.key) && (o.key != s.key || j < *ix)
+                })
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        let totals: Vec<Option<(u64, u64, u32)>> = kept
+            .iter()
+            .map(|&ix| {
+                let s = &subjects[ix];
+                if s.is_dir {
+                    // dirs delta = the subject's own descendant dirs + the subject itself.
+                    mem.mirror_get(&s.key)
+                        .map(|row| (row.bytes, row.files, row.dirs.saturating_add(1)))
+                } else if s.bytes > 0 || s.files > 0 {
+                    Some((s.bytes, s.files, 0))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut credited = 0usize;
+        let mut upserts: Vec<(Vec<u8>, SizeRecord)> = Vec::new();
+        let mut removes: Vec<Vec<u8>> = Vec::new();
+        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // Pass 1, credits: subtract, delete only the subject. A missing ancestor is skipped —
+        // its store copy reads `--` from the claim moment on (F7(a)), which is the same visible
+        // answer as deleting it, and higher ancestors are still credited independently.
+        for (&ix, total) in kept.iter().zip(&totals) {
+            let s = &subjects[ix];
+            let Some((b, f, d)) = *total else {
+                continue;
+            };
+            let before = upserts.len();
+            for ancestor in s.key.ancestors() {
+                let anc = SizeKey::from_raw(ancestor.to_vec());
+                if let Some(row) = mem.mirror_get(&anc) {
+                    let next = SizeRecord {
+                        bytes: row.bytes.saturating_sub(b),
+                        files: row.files.saturating_sub(f),
+                        dirs: row.dirs.saturating_sub(d),
+                        walked_at: now,
+                        flags: row.flags | F_FROM_CACHE,
+                    };
+                    mem.mirror_insert(anc.clone(), next);
+                    upserts.push((anc.bytes().to_vec(), next));
+                }
+            }
+            mem.mirror_remove(&s.key);
+            removes.push(s.key.bytes().to_vec());
+            if s.is_dir {
+                let (lo, hi) = s.key.subtree_bounds();
+                mem.mirror_remove_range(&lo, &hi);
+                ranges.push((lo, hi));
+            }
+            // The count only credits subjects whose chain actually moved a row (nit: a subject
+            // whose every ancestor is missing rewrote nothing).
+            if upserts.len() > before {
+                credited += 1;
+            }
+        }
+        // Pass 2, fallbacks: the §9.2 triple for subjects with no known total, applied after
+        // every credit so a triple never deletes a row this call just rewrote and then has the
+        // queue delete anyway — the remove wins per key in `Pending::push`, and the mirror must
+        // end where the queue will.
+        for (&ix, total) in kept.iter().zip(&totals) {
+            if total.is_some() {
+                continue;
+            }
+            let s = &subjects[ix];
+            mem.mirror_remove(&s.key);
+            removes.push(s.key.bytes().to_vec());
+            let (lo, hi) = s.key.subtree_bounds();
+            mem.mirror_remove_range(&lo, &hi);
+            ranges.push((lo, hi));
+            for ancestor in s.key.ancestors() {
+                let anc = SizeKey::from_raw(ancestor.to_vec());
+                mem.mirror_remove(&anc);
+                removes.push(anc.bytes().to_vec());
+            }
+        }
+        // One message, one batch (§9.3's pair): never split this into three sends.
+        let _ = self.send(SizeMsg::Credit {
+            upserts,
+            removes,
+            ranges,
+        });
+        credited
     }
 
     /// Make the cache durable before returning: the exit path, a `Recalculate`, the tests (§9.3).
@@ -1952,6 +2158,362 @@ mod tests {
         svc.note_ops(&[IndexOp::AttributesChanged { path: abs("/a/b") }]);
         assert_eq!(svc.mirror_len(), 2, "a chmod is not a size event");
         assert!(has(&svc, "/a"));
+    }
+
+    // --------------------------------------------------------------------------------  delta credit
+    //
+    // `note_removals_credited` (size-tree §8.5, size-cache §9.3's pair in one unit): a delete
+    // under a live Size Tree subtracts ancestors instead of deleting them.
+
+    /// A row with all five fields spelled out — the delta math is about `dirs`, which `rec`
+    /// cannot express.
+    fn drec(bytes: u64, files: u64, dirs: u32, flags: u16) -> SizeRecord {
+        SizeRecord {
+            bytes,
+            files,
+            dirs,
+            walked_at: 5_000,
+            flags,
+        }
+    }
+
+    fn subject(text: &str, is_dir: bool, bytes: u64, files: u64) -> RemovedSubject {
+        RemovedSubject {
+            key: key(text),
+            is_dir,
+            bytes,
+            files,
+        }
+    }
+
+    #[test]
+    fn note_removals_credited_subtracts_ancestors_keeps_known_and_drops_the_subject() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/"), drec(100, 10, 5, F_SUBTREE_KNOWN)),
+                (key("/a"), drec(60, 6, 3, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(30, 3, 2, F_SUBTREE_KNOWN)),
+                (key("/a/b/c"), drec(10, 1, 0, F_SUBTREE_KNOWN)),
+                (key("/sibling"), drec(40, 4, 2, F_SUBTREE_KNOWN)),
+            ],
+        );
+        // A dir subject: its totals come from its own row, the hint is ignored.
+        let n = svc.note_removals_credited(&[subject("/a/b/c", true, 0, 0)]);
+        assert_eq!(n, 1, "the subject was credited, not fallen back");
+        let root = svc.lookup(&key("/")).expect("root keeps its row");
+        assert_eq!((root.bytes, root.files, root.dirs), (90, 9, 4));
+        let a = svc.lookup(&key("/a")).expect("a keeps its row");
+        assert_eq!((a.bytes, a.files, a.dirs), (50, 5, 2));
+        assert_eq!(
+            root.flags,
+            F_SUBTREE_KNOWN | F_FROM_CACHE,
+            "known survives (the delta is not a doubt), cache-added (the total is assembled)"
+        );
+        assert_eq!(a.flags, F_SUBTREE_KNOWN | F_FROM_CACHE);
+        assert!(!has(&svc, "/a/b/c"), "only the subject's own row goes");
+        assert_eq!(
+            svc.lookup(&key("/sibling")).expect("off-chain").bytes,
+            40,
+            "a row off the chain is untouched, flag and all"
+        );
+    }
+
+    #[test]
+    fn note_removals_credited_drops_the_inner_of_nested_subjects_in_any_order() {
+        // The antichain is order-free: with `[inner, outer]` an earlier-only check kept both,
+        // the outer's pre-read still contained the inner, and every shared ancestor lost the
+        // inner's bytes twice — confidently, with `F_SUBTREE_KNOWN` kept. One subtract, period.
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 5, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(30, 3, 2, F_SUBTREE_KNOWN)),
+                (key("/a/b/c"), drec(10, 1, 0, F_SUBTREE_KNOWN)),
+            ],
+        );
+        let n = svc
+            .note_removals_credited(&[subject("/a/b/c", true, 0, 0), subject("/a/b", true, 0, 0)]);
+        assert_eq!(
+            n, 1,
+            "only the outer is credited; the inner rides inside its total"
+        );
+        let a = svc.lookup(&key("/a")).expect("credited once");
+        assert_eq!((a.bytes, a.files, a.dirs), (70, 7, 2));
+        assert!(!has(&svc, "/a/b"), "the outer subject's row goes");
+        assert!(
+            !has(&svc, "/a/b/c"),
+            "and the inner with it, inside the outer's subtree range"
+        );
+    }
+
+    #[test]
+    fn note_removals_credited_mixed_credit_and_fallback_removes_win_per_key() {
+        // Pass 2's §9.2 triple for an unknown-total subject reaches an ancestor pass 1 just
+        // rewrote: per key the remove wins (mirror and queue end where the batch ends), and a
+        // credited sibling row off the fallback's chain survives untouched.
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 5, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(30, 3, 2, F_SUBTREE_KNOWN)),
+                (key("/a/b/c"), drec(10, 1, 0, F_SUBTREE_KNOWN)),
+            ],
+        );
+        let n = svc
+            .note_removals_credited(&[subject("/a/b/c", true, 0, 0), subject("/a/x", true, 0, 0)]);
+        assert_eq!(n, 1);
+        assert!(
+            svc.lookup(&key("/a")).is_none(),
+            "the fallback's ancestor remove beats the credit's rewrite"
+        );
+        assert!(svc.lookup(&key("/")).is_none());
+        assert_eq!(
+            svc.lookup(&key("/a/b"))
+                .expect("credited row survives")
+                .bytes,
+            20,
+            "the credit landed before the chain above it was dropped"
+        );
+    }
+
+    #[test]
+    fn note_removals_credited_file_hint_subtracts_bytes_and_one_file() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 3, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(40, 4, 1, F_SUBTREE_KNOWN)),
+            ],
+        );
+        // A file subject: no row exists for it (§5), so the caller's hint is the total.
+        let n = svc.note_removals_credited(&[subject("/a/b/f.txt", false, 40, 1)]);
+        assert_eq!(n, 1);
+        let b = svc.lookup(&key("/a/b")).expect("parent credited");
+        assert_eq!(
+            (b.bytes, b.files, b.dirs),
+            (0, 3, 1),
+            "bytes and files subtract, dirs does not (a file is not a directory)"
+        );
+        let a = svc.lookup(&key("/a")).expect("grandparent credited");
+        assert_eq!((a.bytes, a.files, a.dirs), (60, 9, 3));
+    }
+
+    #[test]
+    fn note_removals_credited_keeps_partial_on_ancestors() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 3, F_PARTIAL)),
+                (key("/a/b"), drec(30, 3, 1, F_PARTIAL)),
+            ],
+        );
+        svc.note_removals_credited(&[subject("/a/b/c.bin", false, 10, 1)]);
+        let a = svc.lookup(&key("/a")).expect("credited");
+        assert_eq!((a.bytes, a.files), (90, 9));
+        assert_eq!(
+            a.flags,
+            F_PARTIAL | F_FROM_CACHE,
+            "lower bound − lower bound = lower bound (§8.6), and a credit never ADDS known"
+        );
+    }
+
+    #[test]
+    fn note_removals_credited_clamps_underflow_without_touching_flags() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(&proof, vec![(key("/a"), drec(5, 1, 1, F_SUBTREE_KNOWN))]);
+        // The file hint claims more bytes than its ancestor's row holds: the cache was already
+        // lying, the delta did not create the doubt, so clamp to 0 and keep the flags —
+        // forcing `--` here would re-walk a tree no worse than it was a frame ago.
+        svc.note_removals_credited(&[subject("/a/b.txt", false, 30, 3)]);
+        let a = svc.lookup(&key("/a")).expect("still answers");
+        assert_eq!(
+            (a.bytes, a.files, a.dirs),
+            (0, 0, 1),
+            "dirs untouched by a file"
+        );
+        assert_eq!(a.flags, F_SUBTREE_KNOWN | F_FROM_CACHE);
+    }
+
+    #[test]
+    fn note_removals_credited_missing_ancestor_reads_none_after_claim() {
+        // The F7 interplay: an ancestor the mirror no longer holds is *skipped* by the delta,
+        // and its store copy then reads `--` on its own — the subject claim lies inside the
+        // ancestor's probe range, so `invalidated_after` (F7 a) poisons the pre-delete total.
+        let dir = Scratch::new("sizes-credit-missing-anc");
+        let svc = SizeService::persistent(dir.path(), &limits(|l| l.size_cache_mirror_bytes = 150));
+        wait_ready(&svc);
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(&proof, vec![(key("/a"), drec(100, 10, 2, 0))]);
+        svc.record_walk(&proof, vec![(key("/a/b"), drec(40, 4, 1, 0))]);
+        assert_eq!(svc.mirror_len(), 2, "both fit the window");
+        svc.record_walk(&proof, vec![(key("/a/b/c"), drec(10, 1, 0, 0))]);
+        assert_eq!(
+            svc.mirror_len(),
+            2,
+            "the coldest ancestor fell out of the window"
+        );
+        svc.flush();
+        let n = svc.note_removals_credited(&[subject("/a/b/c", true, 0, 0)]);
+        assert_eq!(n, 1, "the subject was still credited from its own row");
+        assert_eq!(
+            svc.lookup(&key("/a/b")).map(|r| r.bytes),
+            Some(30),
+            "the resident ancestor is subtracted"
+        );
+        assert!(
+            svc.lookup(&key("/a")).is_none(),
+            "the evicted ancestor's store copy is unreadable behind the claim — `--`, never a
+             pre-delete total bought back out of the file"
+        );
+        svc.flush();
+    }
+
+    #[test]
+    fn note_removals_credited_dir_without_row_falls_back_to_the_triple() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 2, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(40, 4, 1, F_SUBTREE_KNOWN)),
+            ],
+        );
+        // `/a/x` has no row: nothing to subtract, so the §9.2 triple runs inside the call —
+        // the chain goes, which is the re-arm gate's cue for one prune walk (today's behaviour).
+        let n = svc.note_removals_credited(&[subject("/a/x", true, 0, 0)]);
+        assert_eq!(n, 0, "a fallback is not a credit");
+        assert!(!has(&svc, "/a/x"), "the subject");
+        assert!(
+            !has(&svc, "/a"),
+            "and the ancestor chain, exactly like `note_ops`"
+        );
+        assert!(
+            has(&svc, "/a/b"),
+            "a row off the chain survives, flag and all"
+        );
+    }
+
+    #[test]
+    fn note_removals_credited_stale_walk_cannot_resurrect_ancestors() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 2, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(40, 4, 1, F_SUBTREE_KNOWN)),
+                (key("/a/b/c"), drec(10, 1, 0, F_SUBTREE_KNOWN)),
+            ],
+        );
+        let stale = proof_for(&svc, "/");
+        svc.note_removals_credited(&[subject("/a/b/c", true, 0, 0)]);
+        // The walk read the tree before the delete and lands after it, re-publishing pre-delete
+        // totals for the subject and every ancestor: the credit's ring claim names the subject,
+        // which lies inside every ancestor's probe range, so all three rows die in the filter.
+        svc.record_walk(
+            &stale,
+            vec![
+                (key("/a"), drec(100, 10, 2, 0)),
+                (key("/a/b"), drec(40, 4, 1, 0)),
+                (key("/a/b/c"), drec(10, 1, 0, 0)),
+            ],
+        );
+        assert_eq!(
+            svc.lookup(&key("/a")).map(|r| r.bytes),
+            Some(90),
+            "the credited total survives, not the resurrected one"
+        );
+        assert_eq!(svc.lookup(&key("/a/b")).map(|r| r.bytes), Some(30));
+        assert!(!has(&svc, "/a/b/c"), "and the subject stays deleted");
+    }
+
+    #[test]
+    fn note_removals_credited_credit_and_delete_are_one_atomic_batch() {
+        // §9.3's pair in one unit: the ancestor rewrite and the subject delete share one write
+        // transaction, so no commit order can leave a resurrectable wrong row behind.
+        let dir = Scratch::new("sizes-credit-atomic");
+        let svc = SizeService::persistent(dir.path(), &limits(|_| {}));
+        wait_ready(&svc);
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 3, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(40, 4, 1, F_SUBTREE_KNOWN)),
+                (key("/a/b/c"), drec(10, 1, 0, F_SUBTREE_KNOWN)),
+                (key("/a/b/c/deep"), drec(4, 1, 0, F_SUBTREE_KNOWN)),
+            ],
+        );
+        svc.flush();
+        let before = svc.durable_commits();
+        svc.note_removals_credited(&[subject("/a/b/c", true, 0, 0)]);
+        svc.flush();
+        assert_eq!(
+            svc.durable_commits(),
+            before + 1,
+            "one `Immediate` commit carries rewrite and deletes together"
+        );
+        drop(svc); // joins the worker; nothing is left pending.
+        let store = reopen(dir.path());
+        let got = store
+            .reader()
+            .read_many(&[
+                &key("/a"),
+                &key("/a/b"),
+                &key("/a/b/c"),
+                &key("/a/b/c/deep"),
+            ])
+            .expect("read");
+        assert_eq!(
+            got[0].map(|r| r.bytes),
+            Some(90),
+            "credited ancestor is durable"
+        );
+        assert_eq!(got[1].map(|r| r.bytes), Some(30));
+        assert_eq!(got[2], None, "the subject row is gone from the file");
+        assert_eq!(got[3], None, "and its subtree range with it");
+    }
+
+    #[test]
+    fn note_removals_credited_then_note_ops_sibling_chain_still_deletes() {
+        let svc = SizeService::memory_only(&limits(|_| {}));
+        let proof = proof_for(&svc, "/");
+        svc.record_walk(
+            &proof,
+            vec![
+                (key("/a"), drec(100, 10, 3, F_SUBTREE_KNOWN)),
+                (key("/a/b"), drec(40, 4, 1, F_SUBTREE_KNOWN)),
+                (key("/a/sib"), drec(30, 3, 1, F_SUBTREE_KNOWN)),
+                (key("/a/sib/kid"), drec(20, 2, 0, F_SUBTREE_KNOWN)),
+            ],
+        );
+        svc.note_removals_credited(&[subject("/a/b/x.bin", false, 10, 1)]);
+        assert_eq!(svc.lookup(&key("/a")).map(|r| r.bytes), Some(90));
+        // A later ordinary invalidation on a sibling: the funnel still deletes the whole chain,
+        // credited rows included — a credit is not a protective seal.
+        svc.note_ops(&[IndexOp::Deleted {
+            path: abs("/a/sib/kid"),
+        }]);
+        for text in ["/a", "/a/sib", "/a/sib/kid"] {
+            assert!(!has(&svc, text), "{text} is part of the §9.2 chain");
+        }
+        assert!(
+            has(&svc, "/a/b"),
+            "a row off the chain survives the sibling's triple"
+        );
     }
 
     #[test]

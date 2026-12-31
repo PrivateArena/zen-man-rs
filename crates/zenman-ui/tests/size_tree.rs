@@ -1858,19 +1858,16 @@ fn a_hold_on_a_deep_folder_measures_that_folder() {
 #[test]
 #[cfg(unix)]
 fn a_delete_under_a_latched_tree_gets_the_numbers_back() {
-    // §8.5's self-healing where §8.4's latch cannot satisfy the gate: a tree containing one
-    // unreadable directory can *never* report `size_subtree_known`, so the first walk latches the
-    // tab forever — and a delete must still get the ancestors' numbers back without the user
-    // asking. The re-arm is the engine's own deletion report inside `resolve_tab_sizes`: a key
-    // the map held that the batch no longer answers. The delete lands inside an **open node**,
-    // so the tab's page never changes and no re-list washes the map — the refresh pass is the
-    // only witness, which is exactly the case the latch used to wedge.
+    // §8.5's self-healing on the tab whose gate can never satisfy — rewritten for the delta
+    // (`size-tree` §8.5's credit path, `size-cache` §9.3's pair in one unit): a tree containing
+    // one unreadable directory latches after the first walk, and the OLD build could only get
+    // the numbers back through the re-arm's blank frame plus a second prune walk. Under the
+    // credit, the delete subtracts from the ancestor rows in place: `beta`'s number never leaves
+    // the map, the totals that land are the disk's, and the walk count stays at one.
     let session = common::session("rearm");
     let root = fixture_dir("rearm").join("rearm-root");
-    // Sweep a mode left behind by an earlier *failed* run, and promise to leave none behind for the
-    // next: `000` would refuse the fixture's own `write` below, and the scratch fixture outlives
-    // the process that made it unreadable. This is the pattern every chmod test now shares
-    // (`common::FixtureMode`), which is why the hand-written sweep that used to sit here is gone.
+    // Sweep a mode left behind by an earlier *failed* run, and promise to leave none behind for
+    // the next (`common::FixtureMode`, the pattern every chmod test shares).
     let noread = common::FixtureMode::claim(&root.join("noread"));
     std::fs::create_dir_all(root.join("noread")).expect("the unreadable directory");
     std::fs::write(root.join("noread").join("hidden.bin"), vec![b'x'; 100]).expect("a file");
@@ -1886,6 +1883,7 @@ fn a_delete_under_a_latched_tree_gets_the_numbers_back() {
     for _ in 0..4 {
         harness.run();
     }
+    let root_abs = root_abs(shown(&harness));
     let beta_abs = {
         let tab = shown(&harness);
         let entry = tab
@@ -1896,10 +1894,12 @@ fn a_delete_under_a_latched_tree_gets_the_numbers_back() {
             .expect("`beta` is a row of the fixture");
         tab.row_abs(entry).expect("a host row")
     };
-    assert!(
-        shown(&harness).sizes.contains_key(&beta_abs),
-        "`beta` has a number, from the one root walk"
-    );
+    let beta_before = shown(&harness)
+        .sizes
+        .get(&beta_abs)
+        .unwrap_or_else(|| panic!("`beta` has a number, from the one root walk"))
+        .bytes;
+    let root_before = shown(&harness).sizes[&root_abs].bytes;
     assert!(
         shown(&harness).tree.walk_failed,
         "and the tab latched: the picture can never complete over a `noread`"
@@ -1911,62 +1911,57 @@ fn a_delete_under_a_latched_tree_gets_the_numbers_back() {
     click_at(&mut harness, fold);
     assert!(shown(&harness).tree.kids("beta").is_some());
     shown_mut(&mut harness).sel.select_key("beta/b1.txt");
-    // Dispatched *without* the helper's settle frames: the blanking of the map and the re-armed
-    // walk's landing are the two events the loop below must each get a frame to witness, and a
-    // batch of settling frames could swallow the blank between them.
     let ctx = harness.ctx.clone();
     harness
         .state_mut()
         .dispatch(PaneSlot::Left, zenman_ui::keymap::Command::Delete, &ctx);
     // The delete is a job (the trash move answers `Running`), so the disk change has to settle
-    // *before* the observation loop starts — and the loop starts on the frame right after the
-    // file is gone, so the blanking of the map cannot hide between settling frames.
+    // *before* the observation loop starts.
     common::settle_until(&mut harness, "the deep delete to reach the disk", |_| {
         !root.join("beta").join("b1.txt").exists()
     });
-    assert!(
-        !root.join("beta").join("b1.txt").exists(),
-        "the deep delete reached the disk"
-    );
-    // Now watch the map, frame by frame: (a) `beta`'s number must go to `--`, (b) exactly one
-    // new walk must start, (c) the number must come back. The window between the refresh that
-    // blanks it and the re-armed walk that refills it is real but short, so the loop is the
-    // assertion's clock, and every frame is a chance to see each half.
+    // Frame by frame: (a) `beta`'s key never leaves the map — the delta credits the ancestor it
+    // stands under, and the refresh pass keeps getting an answer for it, so there is no blank
+    // window to witness any more; (b) the numbers that land are the credited ones; (c) no second
+    // walk ever started.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-    let mut went_blank = false;
-    let mut came_back = false;
-    while std::time::Instant::now() < deadline {
-        // One frame per iteration, not `run_ok`'s settle-until-quiet: the blank window is one
-        // frame wide *by design* (the same logic pass that blanks the map asks the re-armed
-        // walk), and a batching runner would swallow the very event under test.
+    loop {
+        // One frame per iteration, not `run_ok`'s settle-until-quiet: a batching runner would
+        // swallow a blank frame if one ever came back, and "never" is the assertion.
         harness.step();
         {
             let tab = shown(&harness);
-            if !tab.sizes.contains_key(&beta_abs) {
-                went_blank = true;
-            } else if went_blank {
-                came_back = true;
+            assert!(
+                tab.sizes.contains_key(&beta_abs),
+                "(a) the delete must never blank the ancestor it credits"
+            );
+            if tab
+                .sizes
+                .get(&beta_abs)
+                .is_some_and(|s| s.bytes == beta_before - 3)
+                && tab
+                    .sizes
+                    .get(&root_abs)
+                    .is_some_and(|s| s.bytes == root_before - 3)
+            {
+                break;
             }
         }
-        if came_back {
-            break;
-        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "(b) the credited numbers never arrived: beta {:?}",
+            shown(&harness).sizes.get(&beta_abs)
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(
-        went_blank,
-        "(a) the delete took `beta`'s number off the map — the refresh pass re-asked and the \
-         engine no longer answered"
-    );
-    assert!(
-        came_back,
-        "(c) the number came back without the user asking: the re-arm started a walk and it landed"
-    );
     assert_eq!(
         walks(&harness),
-        2,
-        "(b) exactly one new walk — the re-arm is one ask per deletion, and the latch re-closed \
-         behind it (the tree still has its `noread`, so satisfaction is still unreachable)"
+        1,
+        "(c) no re-arm, no re-walk: the delta answered the delete in place"
+    );
+    assert!(
+        shown(&harness).tree.walk_failed,
+        "the latch is untouched — the credit never needed it"
     );
 }
 
@@ -2287,21 +2282,16 @@ fn a_change_in_a_node_nobody_opened_starts_no_listing() {
 #[test]
 fn a_delete_under_a_measured_tree_gets_the_new_number_back() {
     // §2's promise and §1's loop, in the shape that needs no latch: every directory is readable,
-    // so the first walk *satisfies* the gate and nothing is latched. What the build does with the
-    // delete is NOT the visible `--` of Step 4's latched test, and the reason is worth the words:
-    // the invalidation is synchronous in the size-cache mirror, but the tab's *copy* is only
-    // re-asked when the **coalesced** `DirChanged` arrives (50 ms, `PROGRESS_THROTTLE`), while
-    // `tick_size_trees`' gate asks again as soon as `size_subtree_known` goes false — i.e. on the
-    // next logic pass, off the mirror. On a five-file tree the re-asked walk answers inside the
-    // coalescing window, so the row goes from the old total to the new one and never paints `--`.
-    // The latched test is the shape where the gate cannot ask, the re-arm has to, and the blank
-    // therefore IS the frame the user sees. What this test pins is the half that ships here:
-    // exactly one re-ask, and the number that lands is the disk's.
+    // so the first walk *satisfies* the gate. What the build does with the delete is now the
+    // delta, not the re-walk (`size-tree` §8.5's credit path): the ancestor rows are subtracted
+    // **in place** — `beta` goes 6 to 3 with no second `DirSize` job, the map never blanks for a
+    // credited ancestor, and the painted root row moves with it. This pins all three halves.
     let mut harness = tree_harness("rearm-plain");
     choose_flat(&mut harness, "Size Tree");
     wait_for_walk(&mut harness);
     unfold_beta(&mut harness);
     let dir = shown_dir(&harness);
+    let root = root_abs(shown(&harness));
     let beta_abs = {
         let tab = shown(&harness);
         let entry = tab
@@ -2317,6 +2307,7 @@ fn a_delete_under_a_measured_tree_gets_the_new_number_back() {
         .get(&beta_abs)
         .unwrap_or_else(|| panic!("`beta` reads a number from the one root walk"))
         .bytes;
+    let root_before = shown(&harness).sizes[&root].bytes;
     assert_eq!(before, 6, "b1.txt (3 B) and inner/b2.txt (3 B)");
     assert!(
         !shown(&harness).tree.walk_failed,
@@ -2329,21 +2320,44 @@ fn a_delete_under_a_measured_tree_gets_the_new_number_back() {
     harness
         .state_mut()
         .dispatch(PaneSlot::Left, zenman_ui::keymap::Command::Delete, &ctx);
-    // The number the row ends with is the tree's own answer, read off the cached order: §7's
-    // stamp means the row's `bytes` is the map's, so this is the paint-side claim, not a state one.
-    common::settle_until(&mut harness, "the re-asked walk to republish `beta`", |h| {
-        h.state()
-            .model
-            .panes
-            .get(&PaneSlot::Left)
-            .and_then(|p| p.active_tab())
-            .and_then(|t| t.sizes.get(&beta_abs))
-            .is_some_and(|sizes| sizes.bytes < before)
-    });
+    // Frame by frame: `beta`'s key must never leave the map (the delta credits the ancestor, so
+    // the refresh pass keeps getting an answer), and the totals that land are the disk's.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        // One frame per iteration: a batching runner would swallow a blank frame if one ever
+        // came back, and "never" is half the assertion.
+        harness.step();
+        {
+            let tab = shown(&harness);
+            assert!(
+                tab.sizes.contains_key(&beta_abs),
+                "the delta must never blank the ancestor it credits"
+            );
+            if tab
+                .sizes
+                .get(&beta_abs)
+                .is_some_and(|s| s.bytes == before - 3)
+                && tab
+                    .sizes
+                    .get(&root)
+                    .is_some_and(|s| s.bytes == root_before - 3)
+            {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the credited numbers never arrived: beta {:?}, root {:?}",
+            shown(&harness).sizes.get(&beta_abs),
+            shown(&harness).sizes.get(&root)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let tab = shown(&harness);
     assert_eq!(
         tab.sizes[&beta_abs].bytes, 3,
-        "the ancestor row came back with the bytes that are still there, asked by the mode and not          by the user (§1's loop: see a hog, delete it, see the new totals)"
+        "the ancestor row came down to the bytes that are still there, credited by the mode and \
+         not asked for by the user (§1's loop: see a hog, delete it, see the new totals)"
     );
     let root_row = tab
         .tree
@@ -2354,15 +2368,132 @@ fn a_delete_under_a_measured_tree_gets_the_new_number_back() {
         .expect("the root row");
     assert_eq!(
         root_row.bytes,
-        Some(13),
-        "and the root row, the other ancestor, moved with it: 16 B minus the 3 B that left"
+        Some(root_before - 3),
+        "and the root row, the other ancestor, moved with it: 3 B left the tree"
     );
     assert_eq!(
         walks(&harness),
-        2,
-        "exactly one re-ask for one deletion — the gate is one ask per unsatisfied pass, not one          per frame"
+        1,
+        "no second `DirSize` job for one deletion: the delta keeps the gate shut (product rule D1)"
     );
     let _ = std::fs::write(dir.join("beta").join("b1.txt"), b"b1\n");
+}
+
+#[test]
+fn a_delta_delete_never_rearms_the_gate() {
+    // The gate half of the delta, on the case a file hint cannot cover: a **directory** row
+    // (`inner`, with its own cached row) goes, its parent's row is subtracted from the service's
+    // own numbers, and the re-arm's `held` snapshot cannot fire because `delete_req` dropped the
+    // subject key the moment the delete was asked. No walk, no latch move.
+    let mut harness = tree_harness("delta-dir");
+    choose_flat(&mut harness, "Size Tree");
+    wait_for_walk(&mut harness);
+    unfold_beta(&mut harness);
+    let dir = shown_dir(&harness);
+    let inner_abs = {
+        let tab = shown(&harness);
+        let kids = tab.tree.kids("beta").expect("`beta` is open");
+        tab.row_abs(
+            kids.entries
+                .iter()
+                .find(|e| e.name == "inner")
+                .expect("`inner` is a row of `beta`"),
+        )
+        .expect("a host row")
+    };
+    let beta_abs = {
+        let tab = shown(&harness);
+        let entry = tab
+            .entries
+            .entries
+            .iter()
+            .find(|e| e.name == "beta")
+            .expect("`beta` is a root row");
+        tab.row_abs(entry).expect("a host row")
+    };
+    let inner_before = shown(&harness).sizes[&inner_abs].bytes;
+    let beta_before = shown(&harness).sizes[&beta_abs].bytes;
+    assert_eq!(inner_before, 3, "`inner` holds b2.txt (3 B)");
+    assert_eq!(beta_before, 6, "`beta` holds b1.txt and `inner`");
+    assert_eq!(walks(&harness), 1, "one walk so far");
+    let at = node_rect(&harness, "inner").center();
+    click_at(&mut harness, at);
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .dispatch(PaneSlot::Left, zenman_ui::keymap::Command::Delete, &ctx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        harness.step();
+        {
+            let tab = shown(&harness);
+            if tab
+                .sizes
+                .get(&beta_abs)
+                .is_some_and(|s| s.bytes == beta_before - 3)
+            {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parent's credited total never arrived: {:?}",
+            shown(&harness).sizes.get(&beta_abs)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let tab = shown(&harness);
+    assert!(
+        !tab.sizes.contains_key(&inner_abs),
+        "the subject key stays out of the map — its own deletion must not re-arm the gate"
+    );
+    assert_eq!(
+        tab.sizes[&beta_abs].bytes,
+        beta_before - 3,
+        "the parent row came down by `inner`'s total, asked by nobody"
+    );
+    assert_eq!(walks(&harness), 1, "and still no second walk");
+    assert!(!tab.tree.walk_failed, "the latch never moved");
+    let _ = std::fs::write(dir.join("beta").join("inner").join("b2.txt"), b"b2\n");
+}
+
+#[test]
+fn entering_the_size_tree_again_reshadows_even_a_complete_cache() {
+    // Product rule D2: the delta-maintained cache is trusted until the next **entry**, and an
+    // entry is a full re-seed (`dir_size_fresh` semantics, `size-cache` §11.3's two-step). A
+    // complete, satisfying cache no longer stops the second entry from asking — today it asked
+    // zero times, which is exactly the hole the delta opens and re-entry must close.
+    let mut harness = tree_harness("reentry");
+    choose_flat(&mut harness, "Size Tree");
+    wait_for_walk(&mut harness);
+    assert_eq!(walks(&harness), 1, "the first entry: one walk");
+    let root = root_abs(shown(&harness));
+    assert!(
+        shown(&harness).sizes.contains_key(&root),
+        "and the cache is complete"
+    );
+    assert!(
+        harness.state().session.size_subtree_known(&root),
+        "complete enough that the OLD gate would have asked nothing"
+    );
+    choose_flat(&mut harness, "This folder");
+    choose_flat(&mut harness, "Size Tree");
+    assert_eq!(
+        walks(&harness),
+        2,
+        "re-entry asks again despite the complete cache — one fresh scan per entry"
+    );
+    wait_for_walk(&mut harness);
+    assert!(
+        shown(&harness).sizes.contains_key(&root),
+        "and the numbers come back after the rescan"
+    );
+    settle(&mut harness);
+    assert_eq!(
+        walks(&harness),
+        2,
+        "one scan per entry, never one per frame"
+    );
 }
 
 // ============================================================ the root's own re-list, and the tree

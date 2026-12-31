@@ -622,6 +622,14 @@ pub struct SizeTree {
     /// when the latch tripped). `walk_failed` alone cannot tell "the walk failed" from "nobody has
     /// asked yet", and asking from a cold start is the one thing the pass must do.
     asked: bool,
+    /// `true` when the next §8 pass must ask a **fresh** walk (`dir_size_fresh` semantics) rather
+    /// than the cached shortcut: set on entering the mode, which is the product's re-seed point —
+    /// the delta-maintained cache (`size-tree` §8.5's credit path) is trusted only until the next
+    /// entry, and external changes stay invisible until then (§8.4's gate has no other way to
+    /// learn about them; `size-cache` §2's manual-repair rule, one scan per entry, no TTL).
+    /// Consumed at the ask frame by [`SizeTree::take_rescan`], and deliberately **not** set by
+    /// `reset` — navigating a tree tab is not entering it.
+    needs_rescan: bool,
 }
 
 impl SizeTree {
@@ -635,6 +643,7 @@ impl SizeTree {
             dirty: true,
             walk_failed: false,
             asked: false,
+            needs_rescan: false,
         }
     }
 
@@ -746,6 +755,35 @@ impl SizeTree {
     pub fn allow_remeasure(&mut self) {
         self.walk_failed = false;
         self.asked = false;
+    }
+
+    /// Mark the next §8 ask as a **fresh** walk — the entry-into-the-mode stamp. The only
+    /// callers are `SizeTree::reset_for_flat` and the tests; a failed fresh walk latches as
+    /// usual and the flag is already consumed, so an entry never re-scans in a loop
+    /// (`size-tree` §8.4's loop-proof, one fresh scan per entry, product rule D2).
+    pub fn mark_rescan(&mut self) {
+        self.needs_rescan = true;
+    }
+
+    /// The `SetFlat` door in one call: leaving or re-arming the mode **resets** the tree (§12),
+    /// and entering `SizeTree` additionally stamps the fresh-scan-on-entry flag. Paired because
+    /// the pairing is the invariant — a reset that enters the mode without the stamp is exactly
+    /// the hole product rule D2 closes (the delta-maintained cache trusted past its entry) —
+    /// and it keeps the pane command one statement (`run_command` lives at the crate's
+    /// cognitive-complexity lint cap).
+    pub fn reset_for_flat(&mut self, entering_size_tree: bool) {
+        self.reset();
+        if entering_size_tree {
+            self.mark_rescan();
+        }
+    }
+
+    /// Answer "does the next ask have to be fresh?" and clear the stamp in the same breath, so
+    /// the flag cannot outlive the frame that consumed it — the same take-not-peek rule as
+    /// [`SizeTree::take_dirty`].
+    #[must_use]
+    pub fn take_rescan(&mut self) -> bool {
+        std::mem::take(&mut self.needs_rescan)
     }
 
     /// `true` when a root walk is outstanding (§8.4).
@@ -1216,6 +1254,12 @@ impl Tab {
         let mut tab = Self::new(id, self.path.clone(), self.title.clone());
         tab.view = self.view;
         tab.flat = self.flat;
+        // §8.5's fresh-on-entry rule reaches here too: a duplicate is a *new* tab, and a new
+        // Size Tree tab enters fresh even when its sibling's delta-maintained cache looks
+        // complete — without the mark the gate would answer from the shared store with zero walks.
+        if tab.flat == FlatMode::SizeTree {
+            tab.tree.mark_rescan();
+        }
         tab.sort = self.sort;
         tab.group = self.group;
         tab

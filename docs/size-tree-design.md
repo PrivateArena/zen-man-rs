@@ -311,6 +311,35 @@ The rows are cheap (§3); the *numbers* are the expensive part, and they must no
    `a_delete_under_a_latched_tree_gets_the_numbers_back` (`tests/size_tree.rs`) watches it frame by
    frame and pins all three obligations: the number goes off the map, exactly one new walk starts, and
    it comes back without the user asking.
+
+### 8.5 Deletion credits and fresh-on-entry rescan (rev 2.3)
+
+Item 5's re-arm costs a prune walk per delete — fine for a stray delete, unacceptable for the
+ cleanup workflow this mode exists for, where the user deletes one big row after another. Rev 2.3
+ splits the two cases:
+
+* **A delete issued from a Size Tree tab with known totals is credited, not invalidated.**
+  `delete_req` (`app.rs`) fills `DeleteReq::size_credits` (dir totals from `Tab::sizes`, file
+  `st_size` from the entry) and drops the subject keys from the tab's size map at click; the job
+  routes through `Session::note_search_all` (search index only) plus
+  `Session::dir_size_delta_removed` → `SizeService::note_removals_credited`
+  (`services/sizes.rs`): under one lock, claim the subjects (F2), read every subject's totals
+  *before* removing anything, subtract them (saturating) from each **strict-ancestor mirror row**
+  that has one — keeping `F_SUBTREE_KNOWN`/`F_PARTIAL`, adding `F_FROM_CACHE`, stamping
+  `walked_at = now` — and remove only the subject rows (dirs with their subtree range). Nesting
+  subjects keep the outermost only, in any input order. A subject with no known total falls back
+  to the §9.2 triple *after* all credits, per-key removes winning the merged batch. The rewrite
+  and the deletes leave as one `SizeMsg::Credit` → one `write_batch` transaction (`Immediate`),
+  never split. The gate stays shut: `walks()` does not move on a credited delete
+  (`a_delete_under_a_measured_tree_gets_the_new_number_back`, `a_delta_delete_never_rearms_the_gate`).
+* **The cache is trusted until the next *fresh* Size Tree entry.** Switching a tab into the mode
+  (`SetFlat`) or duplicating a Size Tree tab marks `SizeTree::needs_rescan`; `tick_size_trees`
+  consumes it with `measure_size_fresh` → `dir_size_fresh` (forget root+subtree+ancestors, walk
+  `prune: false`) — one full rescan per entry reseeds whatever external changes the credited
+  cache never saw. No TTL, watcher stays off; staleness between entries is the accepted trade.
+* **Everything else keeps the old shape**: plain-list/archive/other-mode deletes, quick-find
+  `DeleteFound`, paste/rename/undo invalidation, and Properties' `Recalculate` all ride the §9.1
+  funnel and item 5's re-arm exactly as before.
 6. While a walk runs the rows show what is already known and `--` for the rest; the pane paints one notice
    line (`measuring sizes…`, `measuring_note`, `file_pane.rs:2087`) in the banner's style so a slow disk is
    explained rather than mysterious. No new progress widget: the job is tracked by `jobs_ui` like every

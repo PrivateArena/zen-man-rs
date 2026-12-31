@@ -25,7 +25,7 @@ use zenman_core::ops::ConflictPolicy;
 use zenman_core::ops::chmod::ChmodReq;
 use zenman_core::ops::clipboard::{ClipOp, ClipScope, ClipboardStore};
 use zenman_core::ops::create_file::CreateFileReq;
-use zenman_core::ops::delete::{DeleteMode, DeleteReq};
+use zenman_core::ops::delete::{DeleteMode, DeleteReq, SizeHint};
 use zenman_core::ops::mkdir::MkdirReq;
 use zenman_core::ops::paste::{PasteMode, PasteReq};
 use zenman_core::ops::rename::RenameReq;
@@ -849,6 +849,15 @@ impl ZenApp {
             if latched && !asked {
                 continue;
             }
+            // The entry stamp is consumed here, after the two `continue`s that can happen on a
+            // frame where no ask is possible at all (a walk out, a latched tab), so an entry
+            // cannot lose its fresh scan to a frame that was never going to ask — and before the
+            // store question, so the flag can never loop (§8.4's loop-proof, size-tree §8.5's
+            // re-seed-on-entry rule).
+            let rescan = self
+                .model
+                .tab_at_mut((slot, ix))
+                .is_some_and(|tab| tab.tree.take_rescan());
             let known = !archive && self.session.size_subtree_known(&root);
             let satisfied = known && measured;
             if asked {
@@ -862,8 +871,15 @@ impl ZenApp {
                 }
                 continue;
             }
-            if !archive && !latched && !satisfied {
-                self.measure_size(slot, &root);
+            if !archive && !latched && (rescan || !satisfied) {
+                // A fresh entry asks the forget-and-re-walk verb regardless of `satisfied` — a
+                // complete cache still re-seeds, that is the product rule (§8.5); the ordinary
+                // unsatisfied ask keeps the cached shortcut.
+                if rescan {
+                    self.measure_size_fresh(slot, &root);
+                } else {
+                    self.measure_size(slot, &root);
+                }
             }
         }
     }
@@ -1415,8 +1431,10 @@ impl ZenApp {
                     // flat modes — leaving it drops it, entering it starts from nothing (and from the
                     // tree's own biggest-first default, §9). `Tab::sort` is left alone on purpose: it
                     // is the order the *listing* is in, and the mode the tab comes back to must come
-                    // back the way the user left it.
-                    tab.tree.reset();
+                    // back the way the user left it. Entering `SizeTree` additionally stamps the
+                    // fresh-scan-on-entry flag (`size-tree` §8.5, product rule D2): the delta-
+                    // maintained cache is trusted only until the next entry.
+                    tab.tree.reset_for_flat(flat == FlatMode::SizeTree);
                 }
                 self.list(slot, false, false);
             }
@@ -4282,6 +4300,52 @@ impl ZenApp {
         }
     }
 
+    /// The **fresh** twin of [`Self::measure_size`], asked once per entry into the mode
+    /// (`SizeTree::take_rescan`): [`Session::dir_size_fresh`] forgets the root's chain durably
+    /// (one `flush()` fsync — the same price Properties' Recalculate already pays, and memory-
+    /// only caches answer immediately) and re-walks with `prune: false`, reseeding the delta-
+    /// maintained cache (`size-tree` §8.5's trust-until-next-entry rule, `size-cache` §11.3's
+    /// two-step repair).
+    ///
+    /// Every latch and dedup step is `measure_size`'s, deliberately: the same `allow_remeasure` +
+    /// `note_root_walk` bookkeeping (a fresh walk that fails latches exactly like an ordinary one
+    /// — the rescan flag was already consumed at the ask frame, so an entry never re-scans in a
+    /// loop), the same `pending_size` filing (the gate's `asking` check therefore blocks any
+    /// second job while the fresh walk runs, and a `Folder size` hold on the same root cannot
+    /// double-ask).
+    fn measure_size_fresh(&mut self, slot: PaneSlot, path: &AbsPath) {
+        let Some(ix) = self.shown_tab_index(slot) else {
+            return;
+        };
+        if self
+            .model
+            .tab_at((slot, ix))
+            .is_some_and(|tab| tab.pending_size.values().any(|waiting| waiting == path))
+        {
+            return;
+        }
+        if let Some(tab) = self.model.tab_at_mut((slot, ix))
+            && tab.flat == FlatMode::SizeTree
+            && tab.path.host_abs().as_ref() == Some(path)
+        {
+            tab.tree.allow_remeasure();
+            tab.tree.note_root_walk();
+        }
+        let origin = self.session.next_origin();
+        match self.session.dir_size_fresh(path, origin) {
+            Receipt::Done(_) => self.resolve_tab_sizes(slot, ix),
+            Receipt::Running { job, .. } => {
+                let tab_id = self.model.tab_at((slot, ix)).map(|tab| tab.id);
+                if let Some(info) = self.session.job_info(job) {
+                    self.jobs.track(info, Some(slot), tab_id);
+                    if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                        tab.pending_size.insert(job, path.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Extract the shown archive (or its selection) into the directory that holds it.
     ///
     /// The conflict policy is the caller's, because `ops::ConflictPolicy` is the engine's own answer
@@ -5175,13 +5239,7 @@ impl ZenApp {
                     return;
                 }
                 let origin = self.session.next_origin();
-                let req = DeleteReq {
-                    sources: paths,
-                    mode: DeleteMode::Permanent,
-                    // The confirm *is* the opt-in plan **D6** asks for: the user has just been told,
-                    // in the dialog's own words, that nothing is recoverable.
-                    permanent_fallback: true,
-                };
+                let req = self.delete_req(slot, paths, true);
                 match self.session.delete(&req, origin) {
                     Ok(Receipt::Running { job, origin }) => self.note_running(slot, job, origin),
                     Ok(Receipt::Done(report)) => self.notices.post(
@@ -6504,6 +6562,86 @@ impl ZenApp {
         );
     }
 
+    /// Build the [`DeleteReq`] for a pane-initiated delete, filling the Size Tree's delta seam
+    /// (`size-tree` §8.5) when — and only when — the shown tab is a live Size Tree on a host
+    /// folder: each selected row's best-known totals ride along as [`SizeHint`]s (dir rows from
+    /// `Tab::sizes`, which may answer `(0, 0)` — the service then uses its own row or falls back;
+    /// file rows from the entry's own `st_size`), so the job subtracts ancestors in place instead
+    /// of deleting their rows and re-walking. Every other tab shape gets the credit-free request
+    /// — `DeleteReq::to_trash`/`permanent` defaults — and the §9.1 funnel runs unchanged
+    /// (`size-cache` §9.2's triple, today's behaviour; product rule D4 also keeps quick-find's
+    /// `DeleteFound` credit-free, so it never routes through here).
+    ///
+    /// When crediting, the subject keys are also **removed** from `Tab::sizes`/`sizes_partial`
+    /// here, at click time: the re-arm pass snapshots the keys the tab *held* (`held`,
+    /// `resolve_tab_sizes`), and a subject the engine is about to stop answering must not be on
+    /// that list, or its own deletion would re-arm the gate the delta exists to keep shut. A
+    /// *failed* delete therefore shows `--` for that row until a fold-out refresh or the next
+    /// fresh-on-entry re-walk re-asks it (§8.5's rescan is the true self-heal) — rarer than the
+    /// delta it protects.
+    fn delete_req(&mut self, slot: PaneSlot, sources: Vec<AbsPath>, permanent: bool) -> DeleteReq {
+        let mut credits: Vec<SizeHint> = Vec::new();
+        if let Some(ix) = self.shown_tab_index(slot)
+            && let Some(tab) = self.model.tab_at_mut((slot, ix))
+            && tab.flat == FlatMode::SizeTree
+            && !matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
+        {
+            for path in &sources {
+                let row = tab
+                    .all_rows()
+                    .find(|e| tab.row_abs(e).as_ref() == Some(path));
+                match row {
+                    Some(e) if e.is_dir => {
+                        let (bytes, files) = tab
+                            .sizes
+                            .get(path)
+                            .map(|f| (f.bytes, f.files.unwrap_or(0)))
+                            .unwrap_or((0, 0));
+                        credits.push(SizeHint {
+                            path: path.clone(),
+                            is_dir: true,
+                            bytes,
+                            files,
+                        });
+                    }
+                    Some(e) => credits.push(SizeHint {
+                        path: path.clone(),
+                        is_dir: false,
+                        bytes: e.size.max(0) as u64,
+                        files: 1,
+                    }),
+                    // A source the tree cannot name as a row gets no hint: the job falls back
+                    // to the §9.2 triple for it, exactly the credit-free behaviour.
+                    None => {}
+                }
+            }
+            if !credits.is_empty() {
+                for path in &sources {
+                    tab.sizes.remove(path);
+                    tab.sizes_partial.remove(path);
+                }
+                tab.note_sizes_changed();
+            }
+        }
+        let req = if permanent {
+            DeleteReq {
+                sources,
+                mode: DeleteMode::Permanent,
+                // The confirm *is* the opt-in plan **D6** asks for: the user has just been told,
+                // in the dialog's own words, that nothing is recoverable.
+                permanent_fallback: true,
+                size_credits: Vec::new(),
+            }
+        } else {
+            DeleteReq::to_trash(sources)
+        };
+        if credits.is_empty() {
+            req
+        } else {
+            req.with_size_credits(credits)
+        }
+    }
+
     /// <kbd>Delete</kbd> — **the trash path** (plan **D6**): `DeleteReq::to_trash`, which never
     /// escalates to destroying bytes without the user's answer. The tab reloads itself through the
     /// `DirChanged` the job emits.
@@ -6513,8 +6651,9 @@ impl ZenApp {
             self.nothing_selected("delete");
             return;
         }
+        let req = self.delete_req(slot, sources, false);
         let origin = self.session.next_origin();
-        match self.session.delete(&DeleteReq::to_trash(sources), origin) {
+        match self.session.delete(&req, origin) {
             Ok(Receipt::Running { job, origin }) => self.note_running(slot, job, origin),
             Ok(Receipt::Done(report)) => self.notices.post(
                 toast::Level::Success,

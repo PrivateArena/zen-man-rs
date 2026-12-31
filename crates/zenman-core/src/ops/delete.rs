@@ -65,6 +65,25 @@ impl DeleteMode {
     }
 }
 
+/// One deleted path's best-known totals, carried on [`DeleteReq::size_credits`] so the delete
+/// job can hand the Size Tree's delta its subtraction material instead of falling back to
+/// whole-chain invalidation (`size-tree` design §8.5's no-re-walk delete; `size-cache` §9.3's
+/// pair). The engine never stats the dead path — these are the numbers the **caller** already
+/// had: the tree's cached `Tab::sizes` entry for a directory row, the listing's own `st_size`
+/// for a file row. A directory does not need them (the size cache holds its row, `dirs`
+/// included); a file with no hint rides the plain §9.2 triple, i.e. today's behaviour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SizeHint {
+    /// The path being deleted, as the selection named it.
+    pub path: AbsPath,
+    /// `true` when the row was a directory.
+    pub is_dir: bool,
+    /// Known total bytes (`0` when unknown — see `SizeHint`'s no-hint rule).
+    pub bytes: u64,
+    /// Known file count (`0` when unknown).
+    pub files: u64,
+}
+
 /// One delete request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteReq {
@@ -78,6 +97,13 @@ pub struct DeleteReq {
     /// preference (`Prefs::delete_mode`) / Shift+Delete lane. It is *not* consulted when
     /// [`DeleteMode::Permanent`] was requested outright — there the user already asked for the bytes to go.
     pub permanent_fallback: bool,
+    /// The Size Tree delta seam (`size-tree` §8.5): non-empty **only** when the caller is a live
+    /// Size Tree tab, and then it covers every source. The delete job routes the size half of
+    /// its ops through [`crate::session::Session::dir_size_delta_removed`] instead of
+    /// [`crate::session::Session::note_index_all`]’s ancestor-deleting funnel — the tree keeps
+    /// painting numbers and no re-walk starts. Empty means “ordinary delete”: the funnel runs
+    /// unchanged, so every other caller (quick-find, plain list, undo, tests) is untouched.
+    pub size_credits: Vec<SizeHint>,
 }
 
 impl DeleteReq {
@@ -88,6 +114,7 @@ impl DeleteReq {
             sources,
             mode: DeleteMode::Trash,
             permanent_fallback: false,
+            size_credits: Vec::new(),
         }
     }
 
@@ -98,7 +125,16 @@ impl DeleteReq {
             sources,
             mode: DeleteMode::Permanent,
             permanent_fallback: false,
+            size_credits: Vec::new(),
         }
+    }
+
+    /// Attach the Size Tree's delta hints (`size-tree` §8.5) — the only writer of
+    /// [`DeleteReq::size_credits`], so the plain constructors stay the “no delta” default.
+    #[must_use]
+    pub fn with_size_credits(mut self, size_credits: Vec<SizeHint>) -> Self {
+        self.size_credits = size_credits;
+        self
     }
 }
 

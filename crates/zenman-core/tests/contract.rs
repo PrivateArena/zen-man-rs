@@ -260,6 +260,7 @@ fn d04_errors_are_typed_and_the_session_survives_them() {
                 sources: vec![],
                 mode: DeleteMode::Trash,
                 permanent_fallback: false,
+                size_credits: Vec::new(),
             },
             origin,
         )
