@@ -141,8 +141,13 @@ pub enum RowFill {
 /// A lookup rather than a map so the widget crate never learns where the answers came from. Since
 /// design §10.2 the closure behind it is a read of [`crate::state::Tab::sizes`] — the tab's own
 /// page map, refreshed once per landing by the shell — and not an engine call per row per frame.
+/// The second closure reads [`crate::state::Tab::sizes_partial`] beside it, so a `F_PARTIAL`
+/// total reads as one in the plain list too, not only in the Size Tree (§10's `~`).
 #[derive(Clone, Copy)]
-pub struct SizeLookup<'a>(pub &'a dyn Fn(&AbsPath) -> Option<FileSizes>);
+pub struct SizeLookup<'a>(
+    pub &'a dyn Fn(&AbsPath) -> Option<FileSizes>,
+    pub &'a dyn Fn(&AbsPath) -> bool,
+);
 
 impl SizeLookup<'_> {
     /// The size of one path, `None` when the walk has not run — the `--` case.
@@ -151,8 +156,14 @@ impl SizeLookup<'_> {
         (self.0)(path)
     }
 
+    /// `true` when this path's cached total is a lower bound (`F_PARTIAL`) — the `~` case.
+    #[must_use]
+    pub fn partial(&self, path: &AbsPath) -> bool {
+        (self.1)(path)
+    }
+
     /// A lookup that knows nothing: every directory row renders `--`.
-    pub const UNKNOWN: SizeLookup<'static> = SizeLookup(&|_| None);
+    pub const UNKNOWN: SizeLookup<'static> = SizeLookup(&|_| None, &|_| false);
 }
 
 /// The placeholder a size cell shows when nobody has read a size: the `--` of [`size_cell`]'s unknown
@@ -203,6 +214,23 @@ pub fn size_text(is_dir: bool, bytes: Option<u64>, files: Option<u64>) -> String
 /// modes cannot diverge.
 #[must_use]
 pub fn size_cell(entry: &FileEntry, sizes: Option<FileSizes>) -> String {
+    size_cell_marked(entry, sizes, false)
+}
+
+/// [`size_cell`], with the Size Tree's lower-bound rule (§10): a `partial` total gets
+/// [`PARTIAL_SIZE`] in front of the whole cell, and the marker only rides along when there is a
+/// number to qualify — `~`-prefixed `--` would be a claim about a number that does not exist.
+#[must_use]
+pub fn size_cell_marked(entry: &FileEntry, sizes: Option<FileSizes>, partial: bool) -> String {
+    let text = size_cell_text(entry, sizes);
+    if partial && sizes.is_some() {
+        format!("{PARTIAL_SIZE}{text}")
+    } else {
+        text
+    }
+}
+
+fn size_cell_text(entry: &FileEntry, sizes: Option<FileSizes>) -> String {
     if !entry.is_dir {
         let bytes = u64::try_from(entry.size.max(0)).unwrap_or(u64::MAX);
         return size_text(false, Some(bytes), None);
@@ -425,7 +453,11 @@ pub fn paint_list_row(
     let rect = hit.rect;
     let [name, rel, size, date] = column_rects(rect, columns, tokens);
     let (icon, name_text) = name_cells(name, 0.0, tokens);
-    let size_text = size_cell(entry, path.and_then(|p| sizes.get(p)));
+    let size_text = size_cell_marked(
+        entry,
+        path.and_then(|p| sizes.get(p)),
+        path.is_some_and(|p| sizes.partial(p)),
+    );
     let date_text = date_cell(entry);
     paint_cells(
         ui,
@@ -635,7 +667,7 @@ pub fn paint_more_row(
 /// Paint one Size Tree row (`docs/size-tree-design.md` §10):
 ///
 /// ```text
-/// [◀─ depth × tree_indent ─▶][▶/▼][icon] name…………………… [ ▓▓▓▓▓░░░ 12.4 GiB (318 files) ] [date]
+/// [◀─ depth × tree_indent ─▶][▶/▼][icon] name…………………… [ ▓▓▓▓▓░░░ 13.3 GB (318 files) ] [date]
 ///                            twisty        indent grows inside the name cell
 /// ```
 ///
@@ -1126,7 +1158,7 @@ mod tests {
             bytes: 4096,
             files: Some(3),
         };
-        assert_eq!(size_cell(&dir, Some(warmed)), "4.0 KiB (3 files)");
+        assert_eq!(size_cell(&dir, Some(warmed)), "4.1 KB (3 files)");
         let one = FileSizes {
             bytes: 10,
             files: Some(1),
@@ -1166,10 +1198,10 @@ mod tests {
             bytes: 4096,
             files: None,
         };
-        assert_eq!(size_cell(&counted, Some(measured)), "4.0 KiB (3 files)");
+        assert_eq!(size_cell(&counted, Some(measured)), "4.1 KB (3 files)");
         assert_eq!(
             size_cell(&entry("d", true, 0, None), Some(measured)),
-            "4.0 KiB (-- files)"
+            "4.1 KB (-- files)"
         );
     }
 
@@ -1183,15 +1215,51 @@ mod tests {
             files: None,
         };
         let cell = size_cell(&dir, Some(sizes));
-        assert_eq!(cell, "4.0 KiB (-- files)");
+        assert_eq!(cell, "4.1 KB (-- files)");
         assert!(!cell.contains("undefined"), "{cell}");
+    }
+
+    /// §10's lower-bound marker in the **plain list**, not only in the Size Tree: a `F_PARTIAL`
+    /// total must never read as an exact one, and `~` on a `--` must never claim to bound a
+    /// number that does not exist.
+    #[test]
+    fn a_partial_total_is_marked_in_the_plain_cell_too() {
+        let dir = entry("d", true, 0, None);
+        let measured = FileSizes {
+            bytes: 4096,
+            files: Some(3),
+        };
+        assert_eq!(
+            size_cell_marked(&dir, Some(measured), true),
+            "~4.1 KB (3 files)"
+        );
+        assert_eq!(
+            size_cell_marked(&dir, Some(measured), false),
+            "4.1 KB (3 files)"
+        );
+        assert_eq!(
+            size_cell_marked(&dir, None, true),
+            "--",
+            "a bound nobody measured stays a bare `--`"
+        );
+        // The lookup's own half: `partial` answers through the second closure.
+        let known = |p: &AbsPath| {
+            (p.as_path().to_str() == Some("/d")).then_some(FileSizes {
+                bytes: 4096,
+                files: Some(3),
+            })
+        };
+        let partial = |p: &AbsPath| p.as_path().to_str() == Some("/d");
+        let sizes = SizeLookup(&known, &partial);
+        let d = AbsPath::from_path("/d").expect("abs");
+        assert!(sizes.partial(&d) && sizes.get(&d).is_some());
     }
 
     #[test]
     fn a_file_shows_its_own_size_even_when_zero() {
         // Size 0 is a *fact* for a file and must look different from the unknown of a directory.
         assert_eq!(size_cell(&entry("empty", false, 0, None), None), "0 B");
-        assert_eq!(size_cell(&entry("a", false, 1536, None), None), "1.5 KiB");
+        assert_eq!(size_cell(&entry("a", false, 1536, None), None), "1.5 KB");
         // The degraded row (`dir-perm-noexec.json`) has `size: 0` and no count.
         let degraded = entry("noexec.bin", false, 0, None);
         assert_eq!(size_cell(&degraded, None), "0 B");
@@ -1336,7 +1404,7 @@ mod tests {
         };
         // Bytes and a count: the wording §1 promises, from both painters.
         let counted = entry("many", true, 40, Some(318));
-        assert_eq!(size_cell(&counted, Some(measured)), "4.0 KiB (318 files)");
+        assert_eq!(size_cell(&counted, Some(measured)), "4.1 KB (318 files)");
         assert_eq!(
             tree_size_cell(&tree_row(true, Some(4096), false), Some(&counted),),
             size_cell(&counted, Some(measured)),
@@ -1347,7 +1415,7 @@ mod tests {
             bytes: 4096,
             files: None,
         };
-        assert_eq!(size_cell(&dir, Some(bytes_only)), "4.0 KiB (-- files)");
+        assert_eq!(size_cell(&dir, Some(bytes_only)), "4.1 KB (-- files)");
         assert_eq!(
             tree_size_cell(&tree_row(true, Some(4096), false), None),
             size_cell(&dir, Some(bytes_only))
@@ -1356,10 +1424,10 @@ mod tests {
         assert_eq!(size_cell(&dir, None), "--");
         assert_eq!(tree_size_cell(&tree_row(true, None, true), None), "--");
         // A file is its own bytes, and a tree row's file is the number the builder resolved.
-        assert_eq!(size_cell(&file, None), "1.5 KiB");
+        assert_eq!(size_cell(&file, None), "1.5 KB");
         assert_eq!(
             tree_size_cell(&tree_row(false, Some(1536), false), None),
-            "1.5 KiB"
+            "1.5 KB"
         );
         // §1's row, `~`-prefixed: a lower bound reads like the properties card's, and the `~` sits
         // in front of the *whole* cell — Step 3's flag, arriving in the string the pane paints.
@@ -1367,22 +1435,22 @@ mod tests {
             bytes: 13_314_398_618,
             files: Some(318),
         };
-        assert_eq!(size_cell(&counted, Some(huge)), "12.4 GiB (318 files)");
+        assert_eq!(size_cell(&counted, Some(huge)), "13.3 GB (318 files)");
         assert_eq!(
             tree_size_cell(&tree_row(true, Some(huge.bytes), true), Some(&counted)),
-            "~12.4 GiB (318 files)",
+            "~13.3 GB (318 files)",
             "a partial directory shows `~` before the total and keeps the count after it"
         );
         // The lower-bound marker belongs to the tree alone, and only in front of a number.
         assert_eq!(
             tree_size_cell(&tree_row(true, Some(4096), true), None),
-            "~4.0 KiB (-- files)",
+            "~4.1 KB (-- files)",
             "a partial total says so before the digits, not after"
         );
         // The count's precedence is the cache's, then the page's — and the tree reads the same pair.
         assert_eq!(
             tree_size_cell(&tree_row(true, Some(4096), false), Some(&dir)),
-            "4.0 KiB (-- files)"
+            "4.1 KB (-- files)"
         );
     }
 
@@ -1449,7 +1517,7 @@ mod tests {
         let [_, _, size, _] = column_rects(row, &RowColumns::TREE, &tokens);
         let text = shapes
             .iter()
-            .find(|s| s.text == "4.0 KiB (-- files)")
+            .find(|s| s.text == "4.1 KB (-- files)")
             .expect("the row painted its size");
         let track = shapes
             .iter()

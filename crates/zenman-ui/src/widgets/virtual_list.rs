@@ -62,7 +62,7 @@ impl RowColumns {
     /// skips the label when `columns.rel == 0.0`, the same rule that hides it in the plain list), so
     /// this table needs no change to the header's own labels. The size column is wider than the
     /// plain list's because a tree row's cell carries the share bar *behind* a right-aligned total
-    /// (`12.4 GiB (318 files)`), which needs pixels to be readable over.
+    /// (`13.3 GB (318 files)`), which needs pixels to be readable over.
     pub const TREE: RowColumns = RowColumns::new(3.0, 0.0, 1.6, 1.2);
 
     /// The four column widths of a `width`-wide row, in order.

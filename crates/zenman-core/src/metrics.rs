@@ -35,36 +35,33 @@ pub struct FileSizes {
 #[serde(transparent)]
 pub struct ByteSize(pub u64);
 
-/// The units above bytes. `KiB` is binary (1024), which is what the divisor is; the plan's table names
-/// the rest without a binary prefix and the port keeps that spelling rather than silently changing the
-/// UI text later.
-const UNITS: [&str; 5] = ["KiB", "MB", "GB", "TB", "PB"];
+/// The units above bytes, decimal SI (`KB` = 1000), matching `zenman_ui::widgets::disk_meter::format_size`
+/// so the disk tooltip and every size cell agree.
+const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
 
 impl ByteSize {
-    /// Human-readable size: a plain integer count of bytes below one kibibyte, otherwise one decimal
+    /// Human-readable size: a plain integer count of bytes below one kilobyte, otherwise one decimal
     /// place with a unit suffix, capped at `PB`.
     ///
-    /// Shape reference: `frontend/js/utils.js` `formatSize` (the only size formatter in the Go app;
-    /// plan §5.2 cites `utils.js:23-32`, which in this checkout is `positionElementSmartly` — the
-    /// function is at `:1-7`, citation drift of the same kind as `docs/contracts.md` → *Known
-    /// citation drift*). Go's table is `['B','KB','MB','GB','TB']` at two decimals; the plan fixes
-    /// this port's table to `B` + one decimal `KiB/MB/GB/TB/PB`, and that table is what
-    /// `metrics::tests::humanize_matches_go` pins.
+    /// Decimal SI (÷ 1000), the same tiers as the UI's `disk_meter::format_size`. Go's table
+    /// (`frontend/js/utils.js` `formatSize`, `['B','KB','MB','GB','TB']` at two decimals) and the
+    /// plan's binary fix-up are both superseded: the mixed `KiB/MB/GB` spelling was a ported bug,
+    /// and `metrics::tests::humanize_is_decimal` pins the current table.
     #[must_use]
     pub fn humanize(self) -> String {
-        if self.0 < 1024 {
+        if self.0 < 1000 {
             return format!("{} B", self.0);
         }
         let bytes = self.0 as f64;
         let mut exp = 0usize;
         let mut scaled = bytes;
-        while scaled >= 1024.0 && exp < UNITS.len() {
-            scaled /= 1024.0;
+        while scaled >= 1000.0 && exp < UNITS.len() {
+            scaled /= 1000.0;
             exp += 1;
         }
-        // `exp` is the number of divisions, so it is at least 1 here (the value is >= 1024) and at most
-        // `UNITS.len()` (the loop guard): `UNITS[exp - 1]` therefore spans exactly `KiB..=PB`, which also
-        // gives the PB cap for free — anything past 1024 PB stays in `PB` with a large mantissa.
+        // `exp` is the number of divisions, so it is at least 1 here (the value is >= 1000) and at most
+        // `UNITS.len()` (the loop guard): `UNITS[exp - 1]` therefore spans exactly `KB..=PB`, which also
+        // gives the PB cap for free — anything past 1000 PB stays in `PB` with a large mantissa.
         format!("{scaled:.1} {}", UNITS[exp - 1])
     }
 }
@@ -184,30 +181,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn humanize_matches_go() {
-        // The two edges the plan names, then the whole table.
+    fn humanize_is_decimal() {
+        // The two edges, then the whole table, decimal SI: 1000 B is 1.0 KB.
         assert_eq!(ByteSize(0).humanize(), "0 B");
-        assert_eq!(ByteSize(1023).humanize(), "1023 B");
+        assert_eq!(ByteSize(999).humanize(), "999 B");
         assert_eq!(ByteSize(1).humanize(), "1 B");
-        assert_eq!(ByteSize(1024).humanize(), "1.0 KiB");
-        assert_eq!(ByteSize(1536).humanize(), "1.5 KiB");
-        assert_eq!(ByteSize(10_485_759).humanize(), "10.0 MB"); // 10 MiB - 1 byte
+        assert_eq!(ByteSize(1024).humanize(), "1.0 KB");
+        assert_eq!(ByteSize(1536).humanize(), "1.5 KB");
+        assert_eq!(ByteSize(1_048_575).humanize(), "1.0 MB"); // 1 MB - 25 B
         assert_eq!(ByteSize(1_048_576).humanize(), "1.0 MB");
-        assert_eq!(ByteSize(1_073_741_824).humanize(), "1.0 GB");
-        assert_eq!(ByteSize(1_099_511_627_776).humanize(), "1.0 TB");
-        assert_eq!(ByteSize(1_125_899_906_842_624).humanize(), "1.0 PB");
+        assert_eq!(ByteSize(1_073_741_824).humanize(), "1.1 GB");
+        assert_eq!(ByteSize(1_099_511_627_776).humanize(), "1.1 TB");
+        assert_eq!(ByteSize(1_125_899_906_842_624).humanize(), "1.1 PB");
         // Cap: never a unit past PB.
         assert!(ByteSize(u64::MAX).humanize().ends_with(" PB"));
         // The fixture values, straight from `scripts/make-fixtures.py`: sparse.bin is 1 MiB logical and
         // the `many/` directory is the 200-entry page size.
-        assert_eq!(ByteSize(1_048_576).humanize(), "1.0 MB");
-        assert_eq!(ByteSize(4096).humanize(), "4.0 KiB");
+        assert_eq!(ByteSize(4096).humanize(), "4.1 KB");
         assert_eq!(ByteSize(3).humanize(), "3 B");
     }
 
     #[test]
     fn byte_size_displays_as_humanized() {
-        assert_eq!(ByteSize(2048).to_string(), "2.0 KiB");
+        assert_eq!(ByteSize(2048).to_string(), "2.0 KB");
     }
 
     #[test]

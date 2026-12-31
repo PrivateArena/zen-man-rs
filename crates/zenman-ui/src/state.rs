@@ -1087,8 +1087,9 @@ pub struct Tab {
     /// §10.7's re-ask rule says a refresh **deletes** the keys the engine deleted, and a partial set
     /// that outlived its number would paint `~` on a `--`.
     ///
-    /// Only the Size Tree reads it (§10's `~12.4 GiB (318 files)`); every other mode renders the
-    /// plain number, as it did before this field existed.
+    /// The Size Tree reads it for its rows, and the plain list's size cell reads it through
+    /// [`SizeLookup::partial`](crate::widgets::entry_row::SizeLookup::partial) — a lower bound never
+    /// renders as an exact one (§10's `~13.3 GB (318 files)`).
     pub sizes_partial: BTreeSet<AbsPath>,
     /// `true` when the tab's rows must be re-read from the size cache before they are painted
     /// (§10.4): set when a page lands and when a walk finishes, cleared by the resolve pass in

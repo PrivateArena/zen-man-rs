@@ -668,7 +668,7 @@ fn a_seeded_size_reaches_a_tree_row_and_reads_exactly_like_the_list_cell() {
     );
     assert_eq!(
         entry_row::tree_size_cell(row, Some(entry)),
-        "4.0 KiB (-- files)",
+        "4.1 KB (-- files)",
         "the count is the cache's to give, and it has not: `--`, never `0 files`"
     );
     let unmeasured = tab
@@ -2766,7 +2766,7 @@ fn the_tree_size_cell_prints_the_file_count_the_entry_carries() {
     );
     assert_eq!(
         entry_row::tree_size_cell(row, Some(&counted)),
-        "12.4 GiB (318 files)",
+        "13.3 GB (318 files)",
         "the count is the entry's to give, and the cell prints it"
     );
     assert_eq!(

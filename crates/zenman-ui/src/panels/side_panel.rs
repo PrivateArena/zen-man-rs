@@ -136,7 +136,7 @@ pub enum SidePanelCommand {
 ///
 /// The column is either short text (a custom action's role) or a capacity meter (a mounted drive).
 /// The meter is what the 250 px panel can actually afford: Go's own row prints only the volume name
-/// (`sidebar.js:114-117`), and the port's numbers — `369.8 GiB free of 915.8 GiB` — are twice the
+/// (`sidebar.js:114-117`), and the port's numbers — `397.1 GB free of 983.3 GB` — are twice the
 /// width of the longest name, so they become a bar plus the row's tooltip instead of a second line.
 struct RowSpec {
     /// The row's glyph: a built-in name, or — on a custom-action row — a stored user icon

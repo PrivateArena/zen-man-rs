@@ -625,7 +625,7 @@ mod tests {
     fn an_unread_size_is_the_listings_placeholder_not_zero() {
         // Plan §2.4: a size nobody read is not a size of zero, and the popup must not invent its own
         // spelling of the fact either.
-        assert_eq!(size_text(&item("a.txt", false, Some(2048))), "2.0 KiB");
+        assert_eq!(size_text(&item("a.txt", false, Some(2048))), "2.0 KB");
         assert_eq!(size_text(&item("docs", true, None)), UNKNOWN_SIZE);
         assert_eq!(size_text(&item("docs", true, None)), "--");
     }

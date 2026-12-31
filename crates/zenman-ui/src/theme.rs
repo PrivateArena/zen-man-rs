@@ -305,7 +305,7 @@ pub struct Tokens {
     /// is what `text-align: center` does to Go's emoji, and [`Self::row_icon_gap`] is its margin.
     pub drawer_icon_box: f32,
     /// Width of the capacity meter a mounted-drive row paints in place of its long text — the
-    /// 250 px panel cannot hold `home · 369.8 GiB free of 915.8 GiB` on Go's single line, so the
+    /// 250 px panel cannot hold `home · 397.1 GB free of 983.3 GB` on Go's single line, so the
     /// numbers move to the row's tooltip and the fraction is what is painted.
     pub drawer_meter_width: f32,
     /// Height of that bar (the header meter's own bar is [`Self::drawer_meter_height`]'s 3× — a

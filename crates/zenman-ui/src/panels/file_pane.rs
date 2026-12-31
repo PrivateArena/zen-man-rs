@@ -1697,10 +1697,11 @@ fn list(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     let mut commands = Vec::new();
     let tab: &Tab = model.tab;
     let size_of = |path: &AbsPath| tab.sizes.get(path).copied();
+    let partial_of = |path: &AbsPath| tab.sizes_partial.contains(path);
     let slot = model.slot;
     let watch = hold_watch(ui, model.hold);
     let facts = RowFacts {
-        sizes: SizeLookup(&size_of),
+        sizes: SizeLookup(&size_of, &partial_of),
         cut: model.cut,
         watch,
     };
@@ -1755,10 +1756,11 @@ fn grid(ui: &mut Ui, model: &mut PaneModel<'_>, tokens: &Tokens) -> ListOut {
     let mut commands: Vec<PaneCommand> = Vec::new();
     let tab: &Tab = model.tab;
     let size_of = |path: &AbsPath| tab.sizes.get(path).copied();
+    let partial_of = |path: &AbsPath| tab.sizes_partial.contains(path);
     let slot = model.slot;
     let watch = hold_watch(ui, model.hold);
     let facts = RowFacts {
-        sizes: SizeLookup(&size_of),
+        sizes: SizeLookup(&size_of, &partial_of),
         cut: model.cut,
         watch,
     };
@@ -1847,7 +1849,8 @@ fn hold_sight(
 /// one thing: the facts the engine holds that a drawn row needs.
 struct RowFacts<'a> {
     /// The tab's own size map, as a [`SizeLookup`] the row asks with the entry's path
-    /// ([`Tab::sizes`], design §10.2). It used to be a closure over `Session::cached_dir_sizes`,
+    /// ([`Tab::sizes`], design §10.2) plus the lower-bound flags beside it
+    /// ([`Tab::sizes_partial`], §10's `~`). It used to be a closure over `Session::cached_dir_sizes`,
     /// which the row called *per frame per directory*; the map is a memory read of state the shell
     /// already refreshed once per page.
     sizes: SizeLookup<'a>,

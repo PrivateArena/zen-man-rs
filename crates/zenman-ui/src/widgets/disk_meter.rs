@@ -19,25 +19,26 @@ const BAR_MAX_WIDTH: f32 = 240.0;
 const LABEL_GAP: f32 = 8.0;
 /// Corner radius of the two bars (egui takes it as an integer point value).
 const BAR_CORNER: u8 = 3;
-/// One binary step, and the point where the two-decimal form stops being worth its width —
-/// formatting constants, not layout, and the geometry guard's `const` clause is what lets them be
-/// named here instead of in the token table.
-const KIB: f64 = 1024.0;
+/// One decimal (SI) step — the drive-marketing convention macOS also paints with. Deliberate
+/// divergence from the Go original's binary tiers: disk capacities should read like the number on
+/// the drive's label. Formatting constant, not layout.
+const KILO: f64 = 1000.0;
 /// Above this a scaled value is printed without decimals (Go's `formatSize` did the same).
 const WHOLE_NUMBER_LIMIT: f64 = 100.0;
 
-/// Format a byte count the way the Go status bar did (`formatSize`, duplicated twice there — here
-/// once, plan §2.3's bug list).
+/// Format a byte count in decimal SI units (`B, KB, MB, GB, TB, PB`, each step × 1000) — the
+/// macOS-Finder convention, deliberately diverging from Go's binary tiers. The shell's one
+/// formatter for every painted byte count.
 #[must_use]
 pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    if bytes < 1024 {
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1000 {
         return format!("{bytes} B");
     }
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= KIB && unit + 1 < UNITS.len() {
-        value /= KIB;
+    while value >= KILO && unit + 1 < UNITS.len() {
+        value /= KILO;
         unit += 1;
     }
     if value >= WHOLE_NUMBER_LIMIT {
@@ -113,13 +114,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_size_matches_go_tiers() {
+    fn format_size_uses_decimal_tiers() {
         assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(1023), "1023 B");
-        assert_eq!(format_size(1024), "1.0 KiB");
-        assert_eq!(format_size(1536), "1.5 KiB");
-        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0 GiB");
-        assert_eq!(format_size(120 * 1024 * 1024 * 1024), "120 GiB");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        // 5 GiB of bytes is 5.37 GB of label; 120 GiB is 129 GB.
+        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.4 GB");
+        assert_eq!(format_size(120 * 1024 * 1024 * 1024), "129 GB");
     }
 
     #[test]
