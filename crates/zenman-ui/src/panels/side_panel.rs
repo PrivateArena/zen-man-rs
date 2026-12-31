@@ -198,7 +198,7 @@ impl RowSpec {
 /// Draw the left drawer: places, quick launch, favourites, mounted drives.
 pub fn show_left(app: &mut ZenApp, ui: &mut Ui) {
     let tokens = app.tokens;
-    let places = app.session.places();
+    let places = app.places_cached();
     // The fold is read once for the frame: a header click reports [`SidePanelCommand::ToggleSection`],
     // the shell flips it, and the *next* frame draws the folded section.
     let fold = app.model.left_sections;
@@ -1743,6 +1743,8 @@ impl ZenApp {
                 toast::Level::Error,
                 format!("reorder {}: {}", moved.list_noun(), e.user_message()),
             );
+        } else if matches!(moved, RowKey::Quick(_) | RowKey::Bookmark(_)) {
+            self.invalidate_filesystem_caches();
         }
     }
 
@@ -1827,6 +1829,7 @@ impl ZenApp {
             );
             return;
         }
+        self.invalidate_filesystem_caches();
         // The row the user just asked for is a row they want to see — the same auto-unfold the `+`
         // and Save give a new row, for the same reason: a write into a folded section toasts while
         // drawing nothing.
@@ -1886,6 +1889,7 @@ impl ZenApp {
                 "not moved — that path is already bookmarked",
             ),
             Ok(_) => {
+                self.invalidate_filesystem_caches();
                 self.model
                     .left_sections
                     .set_folded(DrawerSection::Bookmarks, false);
@@ -1918,6 +1922,7 @@ impl ZenApp {
     fn remove_quick_launch_row(&mut self, id: &str) {
         match self.session.remove_quick_launch(id) {
             Ok(_) => {
+                self.invalidate_filesystem_caches();
                 // The drawer stays live under an open card (the backdrop takes no clicks), so the
                 // row a card is editing can be deleted from underneath it. Addressed by id there is
                 // nothing to *re-aim* — no other row is ever reachable from the card — but a card
@@ -1976,10 +1981,13 @@ impl ZenApp {
     /// `POST /api/places` `{"action":"add"}` (`api/places.go:147-166`): deduplicated, persisted.
     pub fn add_favourite_path(&mut self, path: &str) {
         match self.session.add_favourite(path) {
-            Ok(list) => self.notices.post(
-                toast::Level::Success,
-                format!("favourite added — {} bookmark(s)", list.len()),
-            ),
+            Ok(list) => {
+                self.invalidate_filesystem_caches();
+                self.notices.post(
+                    toast::Level::Success,
+                    format!("favourite added — {} bookmark(s)", list.len()),
+                );
+            }
             Err(e) => self.notices.post(
                 toast::Level::Error,
                 format!("favourite: {}", e.user_message()),
@@ -1990,10 +1998,13 @@ impl ZenApp {
     /// `POST /api/places` `{"action":"remove"}` (`api/places.go:167-186`).
     pub fn remove_favourite_path(&mut self, path: &str) {
         match self.session.remove_favourite(path) {
-            Ok(list) => self.notices.post(
-                toast::Level::Success,
-                format!("favourite removed — {} bookmark(s)", list.len()),
-            ),
+            Ok(list) => {
+                self.invalidate_filesystem_caches();
+                self.notices.post(
+                    toast::Level::Success,
+                    format!("favourite removed — {} bookmark(s)", list.len()),
+                );
+            }
             Err(e) => self.notices.post(
                 toast::Level::Error,
                 format!("favourite: {}", e.user_message()),

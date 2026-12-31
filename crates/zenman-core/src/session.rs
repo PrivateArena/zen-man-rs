@@ -1298,21 +1298,44 @@ impl Session {
             return Ok(Receipt::Done(cached));
         }
         if req.flat.is_flat() {
-            let dirs = Arc::clone(&self.inner.dirs);
-            let req = req.clone();
-            let label = format!("List {} recursively", req.path);
-            let spec = JobSpec::new(self.inner.jobs.next_id(), JobKind::List, label, origin);
-            let id = spec.id;
-            self.inner.jobs.attach(spec, move |cancel, _progress| {
-                let page = dirs.page_with_cancel(&req, cancel)?;
-                Ok(JobResult::done(
-                    Arc::clone(&page),
-                    format!("{} row(s)", page.total_count),
-                ))
-            });
-            return Ok(Receipt::Running { job: id, origin });
+            return Ok(self.spawn_page_job(req, origin));
         }
         Ok(Receipt::Done(self.inner.dirs.page(req)?))
+    }
+
+    /// Like [`Self::page_dir`], but a cold non-flat page is also a job.
+    ///
+    /// This is the boot/restore path: a stored tab may point at spun-down media, and the first frame
+    /// must not wait for `read_dir`/`lstat` to wake it. A cache hit still returns synchronously.
+    pub fn page_dir_deferred(
+        &self,
+        req: &ListDir,
+        origin: Origin,
+    ) -> Result<Receipt<Arc<DirPage>>, CoreError> {
+        if let Some(cached) = self.inner.dirs.cached_page(req) {
+            return Ok(Receipt::Done(cached));
+        }
+        Ok(self.spawn_page_job(req, origin))
+    }
+
+    fn spawn_page_job(&self, req: &ListDir, origin: Origin) -> Receipt<Arc<DirPage>> {
+        let dirs = Arc::clone(&self.inner.dirs);
+        let req = req.clone();
+        let label = if req.flat.is_flat() {
+            format!("List {} recursively", req.path)
+        } else {
+            format!("List {}", req.path)
+        };
+        let spec = JobSpec::new(self.inner.jobs.next_id(), JobKind::List, label, origin);
+        let id = spec.id;
+        self.inner.jobs.attach(spec, move |cancel, _progress| {
+            let page = dirs.page_with_cancel(&req, cancel)?;
+            Ok(JobResult::done(
+                Arc::clone(&page),
+                format!("{} row(s)", page.total_count),
+            ))
+        });
+        Receipt::Running { job: id, origin }
     }
 
     /// The recursive size of one directory: answered from the cache when it has a **clean** row, a
@@ -5293,6 +5316,49 @@ mod tests {
         let again = session.page_dir(&req, origin).expect("cached listing");
         assert!(Arc::ptr_eq(again.done().expect("done"), page));
         session.close();
+        cleanup(&listing);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn page_dir_deferred_answers_running_then_done() {
+        let dir = temp_dir("pagedirdef");
+        let listing = dir.join("listed");
+        fs::create_dir_all(&listing).expect("listed dir");
+        fs::write(listing.join("only.txt"), b"x").expect("one file");
+        let (mut session, _notes) = Session::open(
+            paths(&dir),
+            ZenConfig::default(),
+            Arc::new(Unsupported::new()),
+            Limits::default(),
+        )
+        .expect("open");
+        let req = ListDir::first(FsPath::from_abs(
+            AbsPath::try_from(listing.as_path()).expect("absolute"),
+        ));
+        let origin = session.next_origin();
+        let receipt = session.page_dir_deferred(&req, origin).expect("listing");
+        let job = match receipt {
+            Receipt::Running { job, .. } => job,
+            Receipt::Done(_) => panic!("cold deferred listing must run as a job"),
+        };
+        let mut page = None;
+        for _ in 0..100 {
+            for event in session.poll() {
+                if let crate::events::EngineEvent::DirPageReady { page: ready, .. } = event {
+                    page = Some(ready);
+                }
+            }
+            if page.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(page.is_some(), "deferred listing produced a page");
+        let again = session.page_dir_deferred(&req, origin).expect("cached");
+        assert!(again.done().is_some(), "the second ask is cached");
+        session.close();
+        let _ = job;
         cleanup(&listing);
         cleanup(&dir);
     }

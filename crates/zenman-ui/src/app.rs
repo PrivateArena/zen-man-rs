@@ -32,6 +32,7 @@ use zenman_core::ops::rename::RenameReq;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::services::actions::ActionContext;
 use zenman_core::services::dirs::ListDir;
+use zenman_core::services::places::Places;
 use zenman_core::session::Origin;
 use zenman_core::session::{Receipt, Session, StartupNote};
 use zenman_core::store::config::{LayoutMode, PaneSlot, QuickLaunch, ThemeMode};
@@ -275,6 +276,14 @@ pub struct ZenApp {
     /// ([`Self::refresh_clip`]), so the four panes share one build and a cleared clipboard dims
     /// nothing the very next frame.
     clip: ClipView,
+    /// The left drawer's last full `Places` answer, with the instant it was taken.
+    ///
+    /// `Session::places()` stats user places, every bookmark, and every visible mount's free space.
+    /// That is too much work to repeat on every painted frame, and a spun-down external mount makes it
+    /// a per-frame freeze. TTL is short enough for hot-plug recovery, and mutations invalidate it.
+    places_cache: Option<(Instant, Places)>,
+    /// The root filesystem's last disk-space answer, with its age. Used by the dock's free-space line.
+    disk_space_cache: Option<(Instant, Option<(u64, u64)>)>,
     /// A row a reveal has promised to put on screen, waiting for the listing that holds it
     /// ([`Self::reveal_in_parent`]).
     reveal: Option<Reveal>,
@@ -419,6 +428,8 @@ impl ZenApp {
             last_frame: Instant::now(),
             icons_stale: true,
             clip: ClipView::default(),
+            places_cache: None,
+            disk_space_cache: None,
             reveal: None,
             file_picker: None,
             pending_pick: None,
@@ -467,6 +478,8 @@ impl ZenApp {
             last_frame: Instant::now(),
             icons_stale: true,
             clip: ClipView::default(),
+            places_cache: None,
+            disk_space_cache: None,
             reveal: None,
             file_picker: None,
             pending_pick: None,
@@ -498,6 +511,45 @@ impl ZenApp {
         for note in notes {
             self.notices.post(toast::Level::Warning, note.message());
         }
+    }
+
+    /// The left drawer's places list, rebuilt at most once every five seconds.
+    ///
+    /// Use this in paint paths. Direct `Session::places()` calls remain for picker snapshots and tests
+    /// that need a live answer.
+    pub fn places_cached(&mut self) -> Places {
+        let now = Instant::now();
+        if let Some((at, cached)) = &self.places_cache
+            && at.elapsed().as_secs() < 5
+        {
+            return cached.clone();
+        }
+        let fresh = self.session.places();
+        self.places_cache = Some((now, fresh.clone()));
+        fresh
+    }
+
+    /// Forget cached filesystem facts after a mutation that changes the drawer or root disk line.
+    pub fn invalidate_filesystem_caches(&mut self) {
+        self.places_cache = None;
+        self.disk_space_cache = None;
+    }
+
+    /// Root free/total bytes for the dock's disk line, cached briefly for the same reason as
+    /// [`Self::places_cached`].
+    pub fn root_disk_space_cached(&mut self) -> Option<(u64, u64)> {
+        let now = Instant::now();
+        if let Some((at, cached)) = &self.disk_space_cache
+            && at.elapsed().as_secs() < 10
+        {
+            return *cached;
+        }
+        let answer = zenman_core::path::AbsPath::from_path("/")
+            .ok()
+            .and_then(|root| self.session.env().disk_space(&root).ok())
+            .map(|space| (space.free, space.total));
+        self.disk_space_cache = Some((now, answer));
+        answer
     }
 
     /// Open a tab on `path` in `slot` and list it — the entry point step 8 exists for, and the
@@ -539,6 +591,16 @@ impl ZenApp {
     /// a `DirChanged` invalidates every tab that lists the changed directory, including the ones the
     /// user is not looking at (plan §4.3's correlation rule — a tab, not a pane, owns a listing).
     pub fn list_at(&mut self, slot: PaneSlot, ix: usize, append: bool, all: bool) {
+        self.list_at_inner(slot, ix, append, all, false);
+    }
+
+    /// [`Self::list_at`] for boot/session restore: cold host pages become jobs instead of blocking the
+    /// first frame. Cached pages still land synchronously, so a warm restore keeps its old feel.
+    pub fn list_at_deferred(&mut self, slot: PaneSlot, ix: usize) {
+        self.list_at_inner(slot, ix, false, false, true);
+    }
+
+    fn list_at_inner(&mut self, slot: PaneSlot, ix: usize, append: bool, all: bool, defer: bool) {
         let Some(tab) = self.model.tab_at_mut((slot, ix)) else {
             return;
         };
@@ -603,7 +665,11 @@ impl ZenApp {
             }
             return;
         }
-        let receipt = self.session.page_dir(&req, origin);
+        let receipt = if defer {
+            self.session.page_dir_deferred(&req, origin)
+        } else {
+            self.session.page_dir(&req, origin)
+        };
         match receipt {
             Ok(Receipt::Done(page)) => {
                 {
@@ -1487,6 +1553,17 @@ impl ZenApp {
                         pane.show(id);
                     }
                 }
+                // A restored hidden tab is lazy until the user actually asks for it. Listing the shown
+                // tab here keeps click/keyboard tab switching honest without making boot read every
+                // saved tab. Cached pages return immediately; cold ones become jobs.
+                if let Some(ix) = self
+                    .model
+                    .panes
+                    .get(&slot)
+                    .and_then(|pane| pane.tabs.iter().position(|tab| tab.id == id))
+                {
+                    self.list_at_deferred(slot, ix);
+                }
             }
             PaneCommand::BeginTabDrag(id) => {
                 self.tab_drag = Some(TabDrag { slot, id });
@@ -2289,7 +2366,7 @@ impl ZenApp {
             let Some((slot, ix)) = self.model.tab_index(id) else {
                 continue;
             };
-            self.list_at(slot, ix, false, false);
+            self.list_at_deferred(slot, ix);
         }
     }
 
@@ -2373,6 +2450,7 @@ impl ZenApp {
         };
         match written {
             Ok(written) => {
+                self.invalidate_filesystem_caches();
                 if before != entry.icon.as_str() {
                     // The same invalidation `save_action` posts: a name that has never been read
                     // needs a prime before anything can paint it, and `prime_user_icons` now walks
@@ -5833,6 +5911,7 @@ impl ZenApp {
         // the id is what the pane is asked for: the MRU ring and the selection follow the shown tab the
         // same way a strip click makes them.
         pane.activate(id);
+        self.list_at_deferred(slot, next);
     }
 
     /// The tab rows, in [`crate::state::Pane::recent_tabs`] order (`docs/tab-switcher-design.md` §6):

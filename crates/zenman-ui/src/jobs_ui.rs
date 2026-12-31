@@ -256,7 +256,7 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
             kind: _,
             origin,
             outcome,
-            payload: _,
+            payload,
             error,
         } => {
             // `by_origin` and `foreground` hold *copies* of the slot, so the terminal event must
@@ -284,7 +284,11 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
             }
             match outcome.status {
                 JobStatus::Done => {
-                    notices.push((toast::Level::Success, outcome.summary));
+                    // A directory page job already delivered its answer as `DirPageReady`; the summary
+                    // toast is noise, and a 24-tab restore would otherwise post 24 of them.
+                    if !matches!(payload, zenman_core::events::JobPayload::DirPage(_)) {
+                        notices.push((toast::Level::Success, outcome.summary));
+                    }
                 }
                 JobStatus::Partial => {
                     notices.push((toast::Level::Warning, outcome.summary));
@@ -307,6 +311,12 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                         notices.push((toast::Level::Error, text));
                     } else {
                         notices.push((toast::Level::Error, text));
+                    }
+                    if let Some(pane) = slot
+                        .and_then(|(pane, _)| pane)
+                        .and_then(|pane| model.panes.get_mut(&pane))
+                    {
+                        pane.loading.remove(&origin);
                     }
                 }
             }

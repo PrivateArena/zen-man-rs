@@ -802,19 +802,13 @@ impl ZenApp {
                 .panes
                 .get(slot)
                 .map_or(0, |pane| pane.tabs.len().min(pane.active));
-            // Only the tab that is on screen is read here, and it is the only synchronous read this
-            // path makes. The rest of the strip is queued for the next frame's `reload_stale`: Go did
-            // the same (`createTab(…, isLazy)`, `workspace.js:32-35`), and `list_at` opens an archive
-            // store inline — which, from inside the `run_native` creator, would put every container
-            // of the session between the launch and the first frame.
-            if order.get(shown).is_some() {
-                self.list_at(*slot, shown, false, false);
-            }
-            for id in order
-                .iter()
-                .filter(|id| Some(**id) != order.get(shown).copied())
-            {
-                self.model.queue_reload(*id);
+            // Boot restore must never wait on a cold mount. Load only the tab on screen, and load it
+            // through the deferred seam: cached pages land now, cold host pages become jobs. Hidden
+            // tabs are loaded when first shown, so a session on a spun-down or near-dead mount does
+            // not queue a readdir per stored tab.
+            let count = self.model.panes.get(slot).map_or(0, |pane| pane.tabs.len());
+            if shown < count {
+                self.list_at_deferred(*slot, shown);
             }
         }
         applied.dock = self.apply_session_dock(workspace, &slots);

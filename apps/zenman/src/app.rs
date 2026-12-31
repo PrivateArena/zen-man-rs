@@ -44,6 +44,10 @@ pub struct ShellApp {
     /// Set once the frame guard has turned a panic into a notice, so a panic that repeats every
     /// frame posts one toast, not one per frame (step 16b, plan §5.9 `crash_guard` row).
     frame_panicked: bool,
+    /// First `logic` pass has happened, for opt-in boot timing only.
+    first_logic_done: bool,
+    /// First `ui` pass has happened, for opt-in boot timing only.
+    first_ui_done: bool,
     /// The single-instance claim, held for the whole run (its drop releases the socket) and polled
     /// every frame for what a second invocation asked for — plan §5.9's per-frame drain, which is where
     /// a desktop "open this folder" on a running file manager has to land.
@@ -81,6 +85,7 @@ impl ShellApp {
         if let Some(warning) = &paths.warning {
             lines.push(format!("warning: {warning}"));
         }
+        crate::boot_timing::mark("window echo");
         // No separate echo of the `--session` path: the restore report printed below names the file it
         // applied (or refused), and two stdout lines about one file is one more than the reader needs.
         // The paths and the layout go to stdout too: they are the answer to "which file did it use?",
@@ -111,6 +116,7 @@ impl ShellApp {
             println!("boot note: {line}");
         }
         let mut shell = zenman_ui::app::ZenApp::with_persist(session, lines, persist);
+        crate::boot_timing::mark("settings restore");
         shell.post_startup_notes(notes);
         // Plan §7 step 8: the binary opens a **real tab**. With a target the desktop launched it at
         // (`zenman file:///tmp`, `zenman ~`) that target **is** the start tab — a folder manager opened
@@ -168,15 +174,19 @@ impl ShellApp {
                 shell.open_tab(slot, folder.clone());
             }
         }
+        crate::boot_timing::mark("session restore");
         // A split or quad run that came back with an empty pane gets the same seed Go's
         // `updateLayout` gives one, so no panel of the grid opens dead on the first frame.
         shell.fill_empty_panes();
+        crate::boot_timing::mark("empty panes");
         Self {
             shell,
             smoke_after,
             started: Instant::now(),
             close_sent: false,
             frame_panicked: false,
+            first_logic_done: false,
+            first_ui_done: false,
             instance,
         }
     }
@@ -274,6 +284,10 @@ impl eframe::App for ShellApp {
     /// `logic` runs every frame and may not draw: the shell polls its jobs there, and this is
     /// where the smoke timer is checked (`egui/crates/eframe/src/epi.rs:152-172`).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.first_logic_done {
+            self.first_logic_done = true;
+            crate::boot_timing::mark("first logic pass");
+        }
         self.guarded_logic(ctx);
         self.poll_instance(ctx);
         // The instance socket is not an input device: nothing written to it wakes this loop, so a second
@@ -302,6 +316,10 @@ impl eframe::App for ShellApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.first_ui_done {
+            self.first_ui_done = true;
+            crate::boot_timing::mark("first frame painted");
+        }
         if let Err(report) = crate::crash_guard::guard("UI paint", || {
             self.shell.ui(ui);
             Ok::<(), std::convert::Infallible>(())

@@ -32,6 +32,7 @@
 mod app;
 mod app_dirs;
 mod app_icon;
+mod boot_timing;
 mod config_boot;
 mod crash_guard;
 #[cfg(target_os = "linux")]
@@ -135,6 +136,10 @@ struct Cli {
     /// Force the legacy-GL profile (a driver bug workaround; not the glow renderer).
     #[arg(long)]
     gl: bool,
+
+    /// Print elapsed time for each boot phase (same as `ZENMAN_BOOT_TIMING=1`).
+    #[arg(long)]
+    boot_timing: bool,
 
     /// Run the golden/parity suite. Stub: `xtask snapshots` and the `egui_kittest` harness land in
     /// step 7, and `xtask parity` in step 15 (plan §7).
@@ -318,6 +323,8 @@ impl BootError {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    boot_timing::init(cli.boot_timing || std::env::var_os("ZENMAN_BOOT_TIMING").is_some());
+    boot_timing::mark("args");
 
     if let Some(stub) = cli.parity_stub() {
         println!("zenman: {stub}");
@@ -342,6 +349,7 @@ fn main() -> ExitCode {
     if let Some(warning) = &paths.warning {
         eprintln!("zenman: warning: {warning}");
     }
+    boot_timing::mark("paths");
 
     crash_guard::install_hook(&paths.data.join("crashes"));
 
@@ -437,10 +445,12 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
     for line in context.report_lines() {
         println!("{line}");
     }
+    boot_timing::mark("config");
     // The one read of the Go app's directory, and it is a read: the import itself is `--migrate-config`.
     if let Some(note) = config_boot::legacy_preview_note(paths) {
         println!("boot note: {note}");
     }
+    boot_timing::mark("legacy preview");
 
     // 2. one instance per data directory. The undo log and the SQLite index are shared files, so a
     // second window is a corruption bug rather than a convenience: hand the request to the first and
@@ -449,6 +459,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
     // "open this folder" on a running file manager has to arrive somewhere.
     let app_id = cli.app_id();
     let targets = cli.targets(paths.home().as_deref());
+    boot_timing::mark("targets");
     let wire: Vec<String> = targets.iter().map(FsPath::to_string).collect();
     let _instance = match single_instance::claim_or_focus(
         &app_id,
@@ -486,6 +497,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
     for folder in &targets {
         println!("zenman: opening {folder}");
     }
+    boot_timing::mark("instance");
 
     let mut ladder = gpu_startup::select_ladder(cli.safe_gpu, cli.gl, cli.disable_gpu);
     let sentinel = gpu_startup::Sentinel::new(&paths.gpu_dir());
@@ -549,6 +561,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
         winner.name
     );
     println!("{LAST_ADAPTER_COUNT_NOTE}{}", adapters.len());
+    boot_timing::mark("gpu probe");
 
     // 3. bless-pending: record the intent before the driver is touched, and remember the last profile
     // that made it through a whole run.
@@ -588,6 +601,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
     for note in &startup_notes {
         println!("startup note: {}", note.message());
     }
+    boot_timing::mark("engine session");
 
     let mut options = eframe::NativeOptions {
         viewport: viewport_builder(),
@@ -598,6 +612,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
         ..Default::default()
     };
     chosen.setup.apply(&mut options.wgpu_options.wgpu_setup);
+    boot_timing::mark("window start");
 
     let boot = format!(
         "gpu: {} / {} / {}",
@@ -609,6 +624,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
         APP_TITLE,
         options,
         Box::new(move |cc: &eframe::CreationContext<'_>| {
+            boot_timing::mark("eframe context");
             // Image loaders are part of plan §5.9's boot list; the SVG registry that needs them
             // landed with step 7 (`zenman_ui::icons`).
             egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -622,7 +638,7 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
             // shell's first tick asks for the same level again, which egui ignores (`zoom.rs`).
             cc.egui_ctx
                 .set_zoom_factor(zenman_ui::zoom::factor_of(session.config().zoom_percent));
-            Ok(Box::new(app::ShellApp::new(
+            let shell = app::ShellApp::new(
                 &app_paths,
                 boot,
                 smoke,
@@ -630,7 +646,9 @@ fn run_with_context(cli: &Cli, paths: &app_dirs::AppPaths) -> Result<u8, BootErr
                 &startup_notes,
                 targets,
                 _instance,
-            )))
+            );
+            boot_timing::mark("shell built");
+            Ok(Box::new(shell))
         }),
     ) {
         Ok(()) => {

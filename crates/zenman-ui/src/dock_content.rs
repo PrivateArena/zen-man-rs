@@ -465,10 +465,7 @@ pub fn show(app: &mut ZenApp, ui: &mut Ui) {
         // One read of the config per frame, not one per pane: the popup's rows and the disk line are
         // the same data in both, and `Session::workspaces` clones the whole config to answer.
         app.workspaces.refresh(app.session.workspaces());
-        let disk = zenman_core::path::AbsPath::from_path("/")
-            .ok()
-            .and_then(|root| app.session.env().disk_space(&root).ok())
-            .map(|space| (space.free, space.total));
+        let disk = app.root_disk_space_cached();
         // The frame's cut queue, shared by all four panes rather than rebuilt per pane. Read *before*
         // the handle borrows the model, because `cut_clip` is a method on the whole app.
         let cut = app.cut_clip();
