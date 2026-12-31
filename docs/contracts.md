@@ -178,7 +178,8 @@ Query (all optional):
 
 Response: `entries[]`, `path`, `name`, `cursor` (next index, `""` when `has_more:false`, `:276`), `has_more`, `loaded_so_far` (`== endIndex`), `total_count` (pre-pagination), and `files_count` **only** when a `folder_sizes` cache row exists (`:250-257`) — the root cause of the frontend's `(undefined files)`.
 
-`entries[]` fields: `name`, `path`, `is_dir`, `size`, `mod_time` (unix seconds), `mode` (see *fileMode strings*), `is_symlink` absent — symlinks are identified by the `L` mode glyph and report `is_dir:false` even for symlink-to-dir.
+`entries[]` fields: `name`, `path`, `is_dir`, `size`, `mod_time` (unix seconds), `mode` (see *fileMode strings*), `is_symlink` absent in the Go capture — symlinks are identified by the `L` mode glyph and report `is_dir:false` even for symlink-to-dir.
+The port intentionally corrects a symlink-to-dir row to `is_dir:true` while retaining `is_symlink:true`.
 
 Status codes: 200, 400 invalid path (`:89`), 404 (`:96`), 400 not-a-directory (`:100`), 500 flat-walk failure (`:182`), **500 for permission denied** (`:189`).
 

@@ -60,7 +60,7 @@ walkable repository:
 | `noread-dir/` (+ `inner.txt`) | dir | 0000 (capture) | — | directory without read permission: `/api/dir` ⇒ HTTP 500 `Failed to read directory` |
 | `noexec-dir/` (+ `inner.txt`) | dir | 0444 (capture) | — | directory without execute permission: **HTTP 200** with degraded entries — see `tests/golden/dir-perm-noexec.json` |
 | `link-to-file.txt → normal.txt` | symlink | 0777 | 10 | symlink to file: `is_dir:false`, `is_symlink:true`, `mode:"Lrwxrwxrwx"`, `size` = length of the target string (quirk 5) |
-| `link-to-dir → subdir` | symlink | 0777 | 6 | symlink to **directory** — reported `is_dir:false` although `open` follows it |
+| `link-to-dir → subdir` | symlink | 0777 | 6 | symlink to **directory** — the Go capture reports `is_dir:false`; the port reports `is_dir:true` with `is_symlink:true` |
 | `link-chain.txt → link-to-file.txt` | symlink | 0777 | 16 | symlink-to-symlink chain (`lstat` still reports a symlink) |
 | `broken-link → nowhere.txt` | symlink | 0777 | 11 | broken symlink: must appear in listings, must be openable-to-fail |
 | `hard1.txt`, `hard2.txt` | files (nlink 2) | 0644 | 12, 12 | hard link pair: identical inode; the copy path must not double-count |

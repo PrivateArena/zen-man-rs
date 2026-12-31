@@ -265,6 +265,38 @@ fn target_click_pos(harness: &Harness<'static, ZenApp>, name: &str) -> Pos2 {
 
 // -------------------------------------------------------------------------------------- the tests
 
+#[test]
+fn a_symlinked_directory_sorts_with_folders_and_keeps_its_link_icon() {
+    let harness = harness("sym-order-listing");
+    let tab = shown(&harness);
+    let names: Vec<&str> = tab
+        .entries
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "docs",
+            "link-to-dir",
+            "broken-link",
+            "link-to-file",
+            "plain.txt"
+        ],
+        "a linked directory joins the folder group"
+    );
+    let link = tab
+        .entries
+        .entries
+        .iter()
+        .find(|entry| entry.name == "link-to-dir")
+        .expect("linked directory row");
+    assert!(link.is_dir);
+    assert!(link.is_symlink);
+    assert_eq!(zenman_ui::icons::icon_for(link), "link");
+}
+
 /// The resolve pass, the cache's absent/present rule, and the dangling link: a link whose target does not exist still answers, because the target is what the link says.
 #[test]
 fn the_resolve_pass_caches_every_link_and_a_dangling_link_still_resolves() {

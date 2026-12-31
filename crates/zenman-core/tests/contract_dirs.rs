@@ -20,12 +20,13 @@
 //!   `is_symlink`, `mode`, `mod_time`, pagination, counts) — the "explicit skip, never a silent pass"
 //!   rule `cargo xtask fixture-tree` uses.
 //!
-//! # The two normalisations applied to a golden before comparison
+//! # The normalisations applied to a golden before comparison
 //!
 //! 1. `${FIXTURE_ROOT}` → the scratch root this run generated.
 //! 2. every entry gains `"files_count": null`: Go's `omitempty` on an `int64` is the `(undefined files)`
 //!    bug, and plan §2.4/§6.2 fix it by keeping the key with an `Option` value. The captures were taken
 //!    with an empty `folder_sizes` cache, so `null` is the honest counterpart of the key they omit.
+//! 3. symlink-to-dir rows gain `is_dir:true` and move into the dirs-first order, applying the port's intentional correction without rewriting the frozen Go capture.
 //!
 //! Unix-only: the tree needs symlinks, a FIFO and `0444`/`000` modes.
 
@@ -153,17 +154,43 @@ fn materialise(value: Value, root: &Path) -> Value {
     serde_json::from_str(&swapped).unwrap_or_else(|e| panic!("materialised golden is invalid: {e}"))
 }
 
-/// Apply both documented normalisations to a captured listing payload.
+/// Apply the documented normalisations and the port's symlink-to-directory correction.
 fn expected_listing(golden_name: &str, root: &Path) -> Value {
     let mut value = materialise(golden(golden_name), root);
+    let listing_path = value["path"].as_str().unwrap_or_default().to_string();
     let entries = value["entries"]
         .as_array_mut()
         .unwrap_or_else(|| panic!("{golden_name} has no entries array"));
+    let mut corrected_link = false;
     for entry in entries.iter_mut() {
         entry
             .as_object_mut()
             .unwrap_or_else(|| panic!("{golden_name} entry is not an object"))
             .insert("files_count".to_string(), Value::Null);
+        if entry["is_symlink"].as_bool().unwrap_or(false) {
+            let mut rel = entry["rel_path"].as_str().unwrap_or_default().to_string();
+            if rel.is_empty() {
+                rel = entry["name"].as_str().unwrap_or_default().to_string();
+            }
+            let target = Path::new(&listing_path).join(rel);
+            if std::fs::metadata(target).is_ok_and(|meta| meta.is_dir()) {
+                entry["is_dir"] = Value::Bool(true);
+                corrected_link = true;
+            }
+        }
+    }
+    if corrected_link {
+        // The captures use the default name sort; apply its dirs-first/name order after moving a link.
+        entries.sort_by(|a, b| {
+            let a_dir = a["is_dir"].as_bool().unwrap_or(false);
+            let b_dir = b["is_dir"].as_bool().unwrap_or(false);
+            let a_name = a["name"].as_str().unwrap_or_default();
+            let b_name = b["name"].as_str().unwrap_or_default();
+            b_dir
+                .cmp(&a_dir)
+                .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+                .then_with(|| a_name.cmp(b_name))
+        });
     }
     value
 }
@@ -333,7 +360,8 @@ fn substitute_directory_sizes(want: &Value, got: &Value) -> Value {
         .as_array()
         .expect("entries array in our payload");
     for (row, ours_row) in rows.iter_mut().zip(ours.iter()) {
-        if row["is_dir"].as_bool().unwrap_or(false) {
+        if row["is_dir"].as_bool().unwrap_or(false) && !row["is_symlink"].as_bool().unwrap_or(false)
+        {
             row["size"] = ours_row["size"].clone();
         }
     }

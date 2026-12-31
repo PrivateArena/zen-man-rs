@@ -186,16 +186,13 @@ fn d01_unknown_sizes_are_absent_never_zero() {
     );
 }
 
-/// Row "symlinked directories report `is_dir: true`" — **corrected by this sweep**: the value-type
-/// rule (`EntryKind::SymlinkToDir` ⇒ `is_dir: true`) holds only for entries built from a *resolved*
-/// target (`entry.rs` unit test); the raw `lstat` listing seam deliberately does not resolve, so a
-/// non-flat listing keeps Go's `is_dir: false` + `is_symlink: true` row, pinned by the golden
-/// fixtures (`services/dirs.rs::FsSource::lstat` doc). The ledger line now says exactly this.
+/// A symlinked directory is a directory for ordering and keeps its link bit and link metadata.
 #[test]
-fn d02_symlinked_directory_rows_keep_the_link_bit_at_the_listing_seam() {
+fn d02_symlinked_directory_rows_are_directories_and_keep_link_metadata() {
     let root = temp_dir("d02");
     let tree = root.join("tree");
     fs::create_dir_all(tree.join("target")).expect("target");
+    fs::write(tree.join("a.txt"), b"file").expect("file");
     std::os::unix::fs::symlink(tree.join("target"), tree.join("link"))
         .expect("symlink to a directory");
     let mut session = open_session(&root, "d02", false);
@@ -206,9 +203,12 @@ fn d02_symlinked_directory_rows_keep_the_link_bit_at_the_listing_seam() {
         .find(|e| e.name == "link")
         .expect("link listed");
     assert!(link.is_symlink, "the row says it is a link");
-    assert!(
-        !link.is_dir,
-        "the unresolved listing seam keeps Go's is_dir:false (golden-pinned)"
+    assert!(link.is_dir, "a link to a directory sorts as a directory");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["link", "target", "a.txt"],
+        "linked directories join the folder group"
     );
 }
 

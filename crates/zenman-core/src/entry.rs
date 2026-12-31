@@ -161,7 +161,7 @@ pub trait EntryLike: sealed::Sealed {
 pub struct DirEntryLike {
     /// The entry name (Go's `entry.Name()`).
     pub name: String,
-    /// The kind, with the link-to-directory case resolved by the builder.
+    /// The kind, including whether a symlink targets a directory.
     pub kind: EntryKind,
 }
 
@@ -353,10 +353,19 @@ impl EntryStat {
         Self::in_listing(path, rel_base, dirent, Some(info))
     }
 
-    /// The kind, preferring the stat (which knows whether a link was followed) over the dirent.
+    /// The kind, preferring the stat over the dirent while preserving a target-aware symlink-to-directory answer.
     #[must_use]
     pub fn kind(&self) -> EntryKind {
-        self.info.as_ref().map_or(self.dirent.kind, |i| i.kind)
+        let dirent = self.dirent.kind;
+        if dirent.is_symlink_to_dir()
+            || self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.kind.is_symlink_to_dir())
+        {
+            return EntryKind::SymlinkDir;
+        }
+        self.info.as_ref().map_or(dirent, |info| info.kind)
     }
 
     /// The `rel_path` this stat will produce.
@@ -1016,6 +1025,27 @@ mod tests {
             EntryBuilder::new(Cow::Owned(FsPath::ROOT.clone()), &FsPath::ROOT, &to_file).build();
         assert!(!row.is_dir);
         assert!(row.is_symlink);
+        assert_eq!(row.mode, "Lrwxrwxrwx");
+    }
+
+    #[test]
+    fn listing_stat_combines_link_target_kind_with_link_metadata() {
+        let stat = EntryStat::in_listing(
+            FsPath::ROOT.clone(),
+            FsPath::ROOT.clone(),
+            DirEntryLike::new("link", EntryKind::SymlinkDir),
+            Some(InfoEntry::new(
+                "link",
+                EntryKind::Symlink,
+                6,
+                Some(1),
+                Some(0o120_777),
+            )),
+        );
+        let row = EntryBuilder::from_stat(&stat).build();
+        assert!(row.is_dir);
+        assert!(row.is_symlink);
+        assert_eq!(row.size, 6);
         assert_eq!(row.mode, "Lrwxrwxrwx");
     }
 

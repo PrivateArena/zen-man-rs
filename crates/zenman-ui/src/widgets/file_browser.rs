@@ -31,13 +31,11 @@
 //! directory row as "list it", and a row the target cannot answer for is inert. This is a deliberate
 //! deviation from the pane's click semantics: **do not "fix" it to match them.**
 //!
-//! A row is *entered* when `is_dir` is true — **or** when it is a symlink with no extension
-//! (`is_walkable`): `lstat` reports a link to a directory as `is_dir: false`
-//! (`zenman_core::services::dirs`'s `FsSource::lstat` is Go's `entry.Info()`, link metadata, not the
-//! target's), and a name with no extension can never be a pick, so the only honest reading is "walk".
-//! If the link does not land on a directory the page read refuses and the error line says so — the
-//! rule self-heals. To a picker an archive's row is a file, so archives stay inert here (entering a
-//! store is the pane's `FsPath::enter`, never this body's).
+//! A row is *entered* when `is_dir` is true — **or** when it is a symlink with no extension (`is_walkable`).
+//! Listing entries now mark a link to a directory as `is_dir: true`, so it uses the normal directory path.
+//! The extension-less fallback remains for other link rows.
+//! If the link does not land on a directory the page read refuses and the error line says so — the rule self-heals.
+//! To a picker an archive's row is a file, so archives stay inert here (entering a store is the pane's `FsPath::enter`, never this body's).
 //!
 //! # Data: one synchronous page at a time
 //!
@@ -196,9 +194,9 @@ impl PickerTarget {
     /// refuses is a *file* row the target cannot take — the wrong extension in `Files`/`Save`, and
     /// every file in `Folder`.
     ///
-    /// A symlink to a directory is `is_dir: false` here (`lstat` — the module doc), so it answers
-    /// `false` like the file it looks like; `is_walkable` is the second door the body consults,
-    /// and a row either accepted *or* walkable is live.
+    /// A symlink to a directory is `is_dir: true` and is accepted as a directory.
+    /// `is_walkable` remains the fallback for other extension-less links, and a row either accepted
+    /// *or* walkable is live.
     #[must_use]
     pub fn accepts(&self, entry: &FileEntry) -> bool {
         if entry.is_dir {
@@ -1123,10 +1121,9 @@ fn row_name(entries: &[FileEntry], up: bool, ix: usize) -> Option<&str> {
     entries.get(entry_ix).map(|entry| entry.name.as_str())
 }
 
-/// The symlink that walks like a folder: `lstat` reports a link to a directory as `is_dir: false`
-/// (`zenman_core::services::dirs`'s `FsSource`), and a link whose *name* carries no extension can
-/// never be a pick for any target — so the only useful reading is "walk", and the page read is the
-/// arbiter (a link to a plain file refuses, the error line says so, the listing stays).
+/// The extension-less symlink fallback for rows whose target kind is not known as a directory.
+/// A symlink to a directory now has `is_dir: true` and uses the normal directory path.
+/// This fallback remains for other links, with the page read as the arbiter.
 #[must_use]
 fn is_walkable(entry: &FileEntry) -> bool {
     entry.is_symlink && !entry.is_dir && entry.name.rsplit_once('.').is_none()

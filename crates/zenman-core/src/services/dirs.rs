@@ -50,13 +50,12 @@ use crate::store::sizes::{F_FROM_CACHE, F_PARTIAL, F_SUBTREE_KNOWN, SizeKey, Siz
 /// (`api/dir.go:235-247`, `dir-perm-noexec.json`) — which the caller turns into a name-only row
 /// rather than failing the whole listing.
 pub trait FsSource: Send + Sync {
-    /// Read one directory: name + kind from the readdir type, in no particular order (the listing
-    /// sorts afterwards, exactly like Go).
+    /// Read one directory: name + kind from the readdir type, with symlink targets resolved for the listing.
+    /// The listing sorts afterwards, exactly like Go.
     fn read_dir(&self, path: &AbsPath) -> Result<Vec<DirEntryLike>, CoreError>;
 
-    /// `lstat` one path. This is Go's `fs.DirEntry.Info()`: **link metadata, not the target's**, which
-    /// is why `link-to-dir` is `is_dir: false` on the wire (the follow policy plan §6.2 introduces is
-    /// a step-9 option, off for parity).
+    /// `lstat` one path, preserving the link's own metadata rather than the target's.
+    /// The listing combines this with the target-aware dirent kind when building its wire row.
     fn lstat(&self, path: &Path) -> Result<InfoEntry, CoreError>;
 }
 
@@ -78,7 +77,12 @@ impl FsSource for OsDirRead {
             // such information; an unknown type degrades to a file, the same answer Go's `Type()` gives
             // for an entry it could not classify.
             let kind = match entry.file_type() {
-                Ok(file_type) => EntryKind::from_file_type(&file_type, false),
+                Ok(file_type) => {
+                    // Follow only symlinks here; a broken target remains a symlink row instead of failing the listing.
+                    let target_is_dir = file_type.is_symlink()
+                        && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir());
+                    EntryKind::from_file_type(&file_type, target_is_dir)
+                }
                 Err(_) => EntryKind::File,
             };
             out.push(DirEntryLike::new(entry.file_name().to_string_lossy(), kind));
@@ -871,8 +875,8 @@ impl DirService {
         flat: bool,
         size: Option<SizeRecord>,
     ) -> FileEntry {
-        // Go re-stats the page window unconditionally for the mode (`api/dir.go:236-247`), which is
-        // also what makes the degraded row possible; `FsSource::lstat` keeps it off the link's target.
+        // Go re-stats the page window unconditionally for the mode and preserves degraded rows.
+        // `EntryStat` combines the target-aware dirent with the link metadata.
         let info = self.stat_at(host, &row.rel).ok();
         let entry_path = listing
             .join_rel(&row.rel)
@@ -1668,7 +1672,7 @@ fn retire_size_frame(
 
 impl Row {
     fn is_dir(&self) -> bool {
-        self.dirent.kind().is_dir()
+        self.dirent.kind().is_navigable_dir()
     }
 }
 
