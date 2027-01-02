@@ -3216,12 +3216,12 @@ impl ZenApp {
                 Some(job) if job.bytes_total.is_some() => panels::status_bar::StatusInfo::Copying {
                     done: job.bytes_done,
                     total: job.bytes_total,
-                    files: false,
+                    items: false,
                 },
                 Some(job) => panels::status_bar::StatusInfo::Copying {
                     done: job.files_done,
                     total: job.files_total,
-                    files: true,
+                    items: true,
                 },
                 None => match live {
                     Some(job) if !job.spinner => panels::status_bar::StatusInfo::Running {

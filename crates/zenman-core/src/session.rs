@@ -1907,25 +1907,21 @@ impl Session {
         let req = req.clone();
         self.inner.jobs.attach(spec, move |cancel, progress| {
             // Transfer Center plan §3.1/§5-M0: the cheap scan comes first, so the bar has honest
-            // totals before the walk. The unit is one entry (plan §3.1): every entry below the top
-            // plus each top-level source itself — one rename is one unit, which is why a pure
-            // same-device rename cut never walks at all (`needs_counting`).
+            // totals before the walk. The unit is one report of the executor's own vocabulary
+            // (`transfer`'s unit convention): a same-device rename cut counts one unit per
+            // source without walking anything, and only verbs that descend per entry pay the
+            // readdir sweep.
             progress.set_phase(JobPhase::Counting);
             let host: Vec<AbsPath> = guarded.allowed.iter().map(|a| a.source.clone()).collect();
-            let top = u64::try_from(host.len()).unwrap_or(u64::MAX);
-            let counted = if transfer::needs_counting(&host, &req.dest, req.mode) {
-                // A `Cancelled` here propagates before any totals are set: the job ends
-                // Cancelled with no half-set-total surprise (plan §5-M0).
-                transfer::count_sources(&host, cancel)?
-            } else {
-                transfer::Counts::default()
-            };
+            // A `Cancelled` here propagates before any totals are set: the job ends
+            // Cancelled with no half-set-total surprise (plan §5-M0).
+            let units = transfer::count_units(&host, &req.dest, req.mode, &req.policy, cancel)?;
             // M0: bytes total from the size cache is a follow-up (`SizeService::lookup_many` can
             // prove a subtree with `F_SUBTREE_KNOWN`, but wiring that batched lookup through this
             // worker is the next milestone's job); `fraction()` prefers bytes and falls back to
             // the file ratio, so the bar works from counts alone meanwhile.
             let total_bytes: Option<u64> = None;
-            progress.set_totals(total_bytes, Some(counted.units_for(top)));
+            progress.set_totals(total_bytes, Some(units));
             if let Some(need) = total_bytes {
                 // The stub's `0/0` is a platform with no meter and Windows' refusal a platform
                 // that will not answer; neither may refuse the paste (plan §3.5: the refusal is

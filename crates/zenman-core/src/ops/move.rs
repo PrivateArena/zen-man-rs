@@ -187,6 +187,9 @@ pub fn move_item(
     let decision = policy.decide(src_is_dir, target)?;
     let target = match decision {
         ConflictDecision::Skip => {
+            // The skipped entry is handled: report the unit the counter counted, as the copy
+            // engine does for the same answer.
+            progress.advance(0, 1, &name_of(target));
             return Ok(MoveStats {
                 dest: Some(target.clone()),
                 skipped: vec![target.clone()],
@@ -224,7 +227,12 @@ pub fn move_item(
             // sitting there is a merge, whatever the errno said (`ENOTEMPTY` on the same device, `EXDEV`
             // across).
             if src_is_dir && is_dir(&target) {
-                return merge_dir_into(src, &target, policy, fs, cancel, progress);
+                let merged = merge_dir_into(src, &target, policy, fs, cancel, progress)?;
+                // The merge renamed each child into place and each child reported its own unit;
+                // the destination folder itself is the unit the counter counted as one entry,
+                // complete only now — the report the `Ok` arm above gives the same entry.
+                progress.advance(0, 1, &name_of(&target));
+                return Ok(merged);
             }
             if !is_cross_device(&rename_err) {
                 return Err(rename_err);

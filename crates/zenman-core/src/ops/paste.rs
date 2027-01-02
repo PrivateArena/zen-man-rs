@@ -469,7 +469,7 @@ pub fn paste(
     let queue = queue_index(req);
 
     if req.mode == PasteMode::Link {
-        let items = link_items(&queue, guard, req.policy.clone(), &mut report)?;
+        let items = link_items(&queue, guard, req.policy.clone(), progress, &mut report)?;
         if !items.is_empty() {
             block_on(env.paste_link(&items))??;
         }
@@ -497,6 +497,10 @@ pub fn paste(
             // any executor sees a path pair the executor would (rightly) refuse.
             match req.policy {
                 ConflictPolicy::SkipExisting => {
+                    // A handled skip is still a handled entry: the counted unit for this top
+                    // source must complete too, or the bar stalls exactly where an honest
+                    // no-op landed.
+                    progress.advance(0, 1, &name_of(&target));
                     report.outcomes.push(PasteOutcome::Skipped {
                         source,
                         target,
@@ -648,6 +652,7 @@ fn link_items(
     queue: &HashMap<AbsPath, FsPath>,
     guard: &SourceGuard,
     policy: ConflictPolicy,
+    progress: &dyn ProgressSink,
     report: &mut PasteReport,
 ) -> Result<Vec<LinkItem>, CoreError> {
     let mut items = Vec::new();
@@ -670,6 +675,7 @@ fn link_items(
         let same_place = allowed.target == allowed.source;
         let target = match policy.decide(false, &allowed.target)? {
             crate::ops::ConflictDecision::Skip => {
+                progress.advance(0, 1, &name_of(&allowed.target));
                 report.outcomes.push(PasteOutcome::Skipped {
                     source,
                     target: allowed.target.clone(),
@@ -688,6 +694,7 @@ fn link_items(
         // and its own stat, and a symlink named after its own target is a loop. The rescue made
         // `target == source` reachable here, so refuse the shape outright.
         if target == allowed.source {
+            progress.advance(0, 1, &name_of(&allowed.target));
             report.outcomes.push(PasteOutcome::Skipped {
                 source,
                 target: allowed.target.clone(),
@@ -714,6 +721,9 @@ fn link_items(
                 target: item.link.clone(),
             });
         }
+        // The batch answer was `Ok`, so this item stands placed: report its unit, which is the
+        // one the count promised per top-level source.
+        progress.advance(0, 1, &name_of(&item.link));
     }
     report.files += items.len() as u64;
     Ok(items)

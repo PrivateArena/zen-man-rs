@@ -328,7 +328,12 @@ fn copy_tree_preserves_bytes_mode_mtime_and_links() {
         "every file reported progress, saw {}",
         rec.seen()
     );
-    assert_eq!(rec.totals(), (3004, 3), "two files plus the recreated link");
+    assert_eq!(
+        rec.totals(),
+        (3004, 5),
+        "two files, the recreated link, and the two folders created — the same units the count \
+         promises for this copy"
+    );
     let _ = remove_tree(&root);
 }
 

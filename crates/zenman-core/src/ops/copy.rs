@@ -185,6 +185,9 @@ pub fn copy_tree(
         let meta = std::fs::metadata(s.as_path()).map_err(|e| io_err(&s, e))?;
         create_dir_merged(&d, &meta, &mut deferred)?;
         stats.dirs += 1;
+        // A directory is a unit the counter counted (the module's unit convention): the walk
+        // owes it a report the moment its creation is done, exactly as a placed file gets one.
+        progress.advance(0, 1, &name_of(&d));
         // An unreadable directory is this item's failure and nothing else's: the error propagates to the
         // caller, which records it against this source and continues with the others (plan §6.1: the
         // failure is *attributed*, never swallowed as it was by Go's `return err` out of the whole paste).
@@ -199,6 +202,7 @@ pub fn copy_tree(
             // reported nothing.
             let sub_dst = match policy.decide(kind.is_dir(), &sub_dst)? {
                 ConflictDecision::Skip => {
+                    progress.advance(0, 1, &name_of(&sub_dst));
                     stats.skipped.push(sub_dst);
                     continue;
                 }
@@ -259,6 +263,7 @@ pub fn copy_item(
     let mut stats = CopyStats::default();
     let target = match policy.decide(meta.is_dir(), target)? {
         ConflictDecision::Skip => {
+            progress.advance(0, 1, &name_of(target));
             stats.skipped.push(target.clone());
             stats.dest = Some(target.clone());
             return Ok(stats);

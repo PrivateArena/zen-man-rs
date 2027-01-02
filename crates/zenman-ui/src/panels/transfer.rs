@@ -64,7 +64,7 @@ pub struct TransferPanel {
     pub files_total: Option<u64>,
     /// Bytes done so far.
     pub bytes_done: u64,
-    /// Known byte total — `None` all of M0 (the totals land as counts; the bar runs on files).
+    /// Known byte total — `None` all of M0 (the totals land as counts; the bar runs on items).
     pub bytes_total: Option<u64>,
     /// Still running.
     pub live: bool,
@@ -91,14 +91,14 @@ impl TransferPanel {
         }
     }
 
-    /// The figures line: `1,204 of 15,902 files · 3.2 GB of 40 GB`, each pair omitted when its
+    /// The figures line: `1,204 of 15,902 items · 3.2 GB of 40 GB`, each pair omitted when its
     /// total is unknown — the honest absence, not a `0 of 0` (plan D11's rule).
     #[must_use]
     pub fn figures(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(total) = self.files_total {
             parts.push(format!(
-                "{} of {} files",
+                "{} of {} items",
                 thousands(self.files_done),
                 thousands(total)
             ));
@@ -436,10 +436,10 @@ mod tests {
             summary: None,
             error: None,
         };
-        assert_eq!(panel.figures(), "1,204 of 15,902 files");
+        assert_eq!(panel.figures(), "1,204 of 15,902 items");
         panel.bytes_total = Some(40_000_000_000);
         panel.bytes_done = 3_200_000_000;
-        assert_eq!(panel.figures(), "1,204 of 15,902 files · 3.2 GB of 40.0 GB");
+        assert_eq!(panel.figures(), "1,204 of 15,902 items · 3.2 GB of 40.0 GB");
         panel.files_total = None;
         assert_eq!(panel.figures(), "3.2 GB of 40.0 GB");
         panel.bytes_total = None;
