@@ -185,7 +185,6 @@ pub fn move_item(
     })?;
     let src_is_dir = meta.is_dir();
     let decision = policy.decide(src_is_dir, target)?;
-    let merge = decision == ConflictDecision::Merge;
     let target = match decision {
         ConflictDecision::Skip => {
             return Ok(MoveStats {
@@ -197,12 +196,6 @@ pub fn move_item(
         ConflictDecision::Rename(new) => new,
         ConflictDecision::Merge | ConflictDecision::Proceed => target.clone(),
     };
-    // A directory onto an existing directory is Go's merge (`api/ops.go:730-735`), decided before the
-    // rename is even tried: `rename(2)` answers `ENOTEMPTY` and the fallback would then have to re-derive
-    // the same answer from a different errno.
-    if merge {
-        return merge_dir_into(src, &target, policy, fs, cancel, progress);
-    }
     if !src_is_dir && policy == ConflictPolicy::Overwrite {
         // `rename(2)` replaces a regular destination anyway; removing first is what makes the *directory*
         // destination case (`ENOTEMPTY`) fail loudly instead of falling through to a merge.
@@ -210,6 +203,13 @@ pub fn move_item(
             fs.remove(&target)?;
         }
     }
+    // A directory onto an existing directory is *not* special-cased here: Go reached its merge only
+    // after `os.Rename` failed (`api/ops.go:712-735`), and that order is the fast path. POSIX
+    // `rename(2)` replaces an **empty** destination directory atomically, so a cut onto a blank
+    // same-named folder is one metadata operation however many children the source holds — a
+    // 10-million-file folder is 10-million syscalls (and the journal traffic behind them) not paid.
+    // A non-empty destination answers `ENOTEMPTY`, Windows refuses to replace a directory at all, and
+    // the `Err` arm re-derives both into [`merge_dir_into`], whatever the merge decision was.
     match fs.rename(src, &target) {
         Ok(()) => {
             progress.advance(0, 1, &name_of(&target));

@@ -728,6 +728,40 @@ fn merge_dir_onto_dir_merges_and_names_the_conflict() {
     let _ = remove_tree(&root);
 }
 
+/// A cut onto a **blank** same-named folder is one rename, not one per child: Go tried `os.Rename`
+/// first (`api/ops.go:712-716`) and POSIX replaces an empty destination directory atomically, so the
+/// merge walk is only for a destination that actually holds something. A 10-million-file source pasted
+/// onto an empty target must not pay 10 million renames, nor the metadata journal traffic behind them.
+#[test]
+fn a_cut_onto_a_blank_same_named_folder_is_one_rename() {
+    let root = temp_dir("merge-empty");
+    let src = mkdir(&root.join("src"));
+    write(&root.join("src/a.txt"), b"a");
+    write(&root.join("src/nested/b.txt"), b"b");
+    let dest = mkdir(&root.join("dest"));
+    mkdir(&root.join("dest/src")); // the blank folder of the field report
+    let token = cancel();
+
+    let stats = move_ops::move_item(
+        &src,
+        &dest.join("src").expect("joined"),
+        ConflictPolicy::Overwrite,
+        &OsMoveFs,
+        &token,
+        &Recorder::new(),
+    )
+    .expect("the replacement succeeds");
+    assert!(
+        stats.renamed,
+        "the whole tree went over the rename path: {stats:?}"
+    );
+    assert_eq!(stats.bytes, 0, "no byte of file content was written");
+    assert!(exists(&root.join("dest/src/a.txt")));
+    assert!(exists(&root.join("dest/src/nested/b.txt")));
+    assert!(!exists(&root.join("src")), "the source shell is gone");
+    let _ = remove_tree(&root);
+}
+
 /// The three answers of the shell's conflict card, on the pairing Go always merged (ledger #19). Each
 /// one must be readable off the disk afterwards: the destination keeps its own bytes unless the user
 /// said replace, the source keeps its own bytes unless the user said replace, and nothing is
@@ -840,7 +874,10 @@ fn a_blocked_merge_moves_the_rest_and_names_the_leftovers() {
     write(&root.join("src/b/y.txt"), b"y");
     let dest = mkdir(&root.join("dest"));
     mkdir(&root.join("dest/src/a"));
-    // The destination's own `a` will not accept anything into it.
+    // The destination's own `a` will not accept anything into it. It has to hold a file: a *blank*
+    // `a` would be replaced by one rename of `src/a` — Go's own rename-first answer — and nothing
+    // would be refused.
+    write(&root.join("dest/src/a/keep.txt"), b"K");
     set_mode(&root.join("dest/src/a"), 0o500);
     if fs::write(root.join("dest/src/a/probe.txt"), b"p").is_ok() {
         // Running as root, or on a filesystem that ignores modes: nothing here can be refused, so say
