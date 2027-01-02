@@ -362,7 +362,14 @@ fn rename_one(
         crate::ops::ConflictDecision::Rename(new) => {
             apply(fs, source, &new, cancel).map(|()| Some(new))
         }
-        _ => apply(fs, source, &target, cancel).map(|()| Some(target)),
+        // `Merge` can only come from `Overwrite` (ledger #19) and takes the same road as `Proceed`:
+        // `move_item` re-decides it with the same policy. What the port no longer does is merge a folder
+        // rename under the *default* policy — that answer is the `AlreadyExists` above, which is Go's own
+        // refusal for a taken name (`api/ops.go:710-721`, `err-paste-move-collision.json`) rather than a
+        // silent splice of two trees.
+        crate::ops::ConflictDecision::Proceed | crate::ops::ConflictDecision::Merge => {
+            apply(fs, source, &target, cancel).map(|()| Some(target))
+        }
     }
 }
 

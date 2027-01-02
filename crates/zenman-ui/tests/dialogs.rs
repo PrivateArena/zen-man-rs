@@ -830,6 +830,206 @@ fn a_colliding_paste_answered_rename_keeps_both_files() {
     );
 }
 
+// ------------------------------------------------------------------ bulk folder moves
+
+/// A folder with a lot of subfolders and files in it: the shape a real application bundle has, and the
+/// shape a half-finished move needs to show itself. Empty bodies — the *walk* is what is under test.
+fn build_folder(root: &Path, branches: usize, levels: usize, per_dir: usize) {
+    for b in 0..branches {
+        let mut cur = root.join(format!("branch{b:02}"));
+        std::fs::create_dir_all(&cur).expect("branch");
+        std::fs::write(cur.join("top.txt"), b"").expect("branch file");
+        for d in 0..levels {
+            cur = cur.join(format!("lvl{d}"));
+            std::fs::create_dir_all(&cur).expect("level");
+            for f in 0..per_dir {
+                std::fs::write(cur.join(format!("file{f}.dat")), b"").expect("leaf");
+            }
+        }
+    }
+}
+
+/// Every path beneath `dir`, relative to it, sorted — so two trees can be compared for equality.
+fn tree_paths(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(open) = stack.pop() {
+        for entry in std::fs::read_dir(&open).expect("readable") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            if entry.file_type().expect("type").is_dir() {
+                stack.push(path.clone());
+            }
+            if let Ok(rel) = path.strip_prefix(dir) {
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `src/pkg` — a folder with a lot in it — queued as `op`, with the pane showing `dst`, which
+/// `build_dst` gets to fill first.
+fn folder_scene(
+    tag: &str,
+    op: ClipOp,
+    build_dst: impl FnOnce(&Path),
+) -> (Harness<'static, ZenApp>, PathBuf, PathBuf) {
+    let root = clean(tag);
+    let src = root.join("src");
+    let dst = root.join("dst");
+    build_folder(&src.join("pkg"), 6, 3, 2);
+    std::fs::create_dir_all(&dst).expect("dst");
+    build_dst(&dst);
+    let session = common::session(tag);
+    session
+        .clipboard_store(&ClipboardStore {
+            op,
+            sources: vec![fs_path(&src.join("pkg"))],
+            scope: ClipScope::Selected,
+        })
+        .expect("the clipboard takes the folder");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&dst));
+    (build_harness(app, egui::vec2(1200.0, 800.0)), src, dst)
+}
+
+/// The user's gesture end to end: cut a folder with subfolders, paste it into the other directory.
+/// Every entry arrives, and the source keeps none of them.
+#[test]
+fn a_cut_folder_moves_every_entry_of_it() {
+    let (mut harness, src, dst) = folder_scene("dlg-fold-cut", ClipOp::Cut, |_| {});
+    let before = tree_paths(&src.join("pkg"));
+    assert!(
+        before.len() > 40,
+        "the fixture is a folder with a lot in it: {before:?}"
+    );
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    assert!(
+        !dialog_open(&harness),
+        "nothing is in the way, so nothing is asked"
+    );
+    common::settle_until(&mut harness, "the move finishes", |_| {
+        !src.join("pkg").exists()
+    });
+    assert_eq!(
+        tree_paths(&dst.join("pkg")),
+        before,
+        "the destination holds every file and folder that moved"
+    );
+}
+
+/// The destination already holds part of the folder — the state an interrupted move leaves behind. The
+/// card asks, and `Overwrite` is the answer that finishes the job: merged, and the source gone.
+#[test]
+fn a_colliding_folder_paste_answers_overwrite_by_finishing_the_move() {
+    let (mut harness, src, dst) = folder_scene("dlg-fold-over", ClipOp::Cut, |dst| {
+        build_folder(&dst.join("pkg"), 2, 3, 2);
+        std::fs::write(dst.join("pkg/branch00/top.txt"), b"what was already there").expect("bytes");
+    });
+    let before = tree_paths(&src.join("pkg"));
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    assert!(
+        dialog_open(&harness),
+        "a folder in the way is asked about before anything is merged"
+    );
+    assert!(
+        src.join("pkg").is_dir(),
+        "and opening the question moved nothing"
+    );
+    click(&mut harness, "Overwrite");
+    common::settle_until(&mut harness, "the merge finishes", |_| {
+        !src.join("pkg").exists()
+    });
+    let after = tree_paths(&dst.join("pkg"));
+    for missing in &before {
+        assert!(after.contains(missing), "the merge left {missing} out");
+    }
+    assert_eq!(
+        std::fs::read(dst.join("pkg/branch00/top.txt")).expect("readable"),
+        b"",
+        "and the file whose name matched was replaced"
+    );
+}
+
+/// `Skip` on a folder collision touches neither tree. Go could not give this answer: it merged a folder
+/// pairing whatever the user replied, which is why a cut that met an existing folder could not be
+/// stopped, only finished differently.
+#[test]
+fn a_colliding_folder_paste_answers_skip_by_touching_neither_tree() {
+    let (mut harness, src, dst) = folder_scene("dlg-fold-skip", ClipOp::Cut, |dst| {
+        std::fs::create_dir_all(dst.join("pkg")).expect("pkg");
+        std::fs::write(dst.join("pkg/kept.txt"), b"ORIGINAL").expect("kept");
+    });
+    let before = tree_paths(&src.join("pkg"));
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Skip");
+    settle(&mut harness);
+    assert_eq!(
+        tree_paths(&src.join("pkg")),
+        before,
+        "the source kept it all"
+    );
+    assert_eq!(
+        std::fs::read(dst.join("pkg/kept.txt")).expect("readable"),
+        b"ORIGINAL",
+        "and the destination kept its own bytes"
+    );
+    assert!(
+        !dst.join("pkg/branch00").exists(),
+        "not one entry of the folder arrived"
+    );
+}
+
+/// `Rename` on a folder collision means two folders, not one merged one.
+#[test]
+fn a_colliding_folder_paste_answers_rename_by_keeping_two_folders() {
+    let (mut harness, src, dst) = folder_scene("dlg-fold-rename", ClipOp::Copy, |dst| {
+        std::fs::create_dir_all(dst.join("pkg")).expect("pkg");
+        std::fs::write(dst.join("pkg/kept.txt"), b"ORIGINAL").expect("kept");
+    });
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Rename");
+    // The whole entry count, not one path: the walk's order is its own business, and the shell of
+    // `pkg (1)` appears long before it is full.
+    let wanted = tree_paths(&src.join("pkg")).len();
+    common::settle_until(&mut harness, "the second folder is complete", |_| {
+        tree_paths(&dst.join("pkg (1)")).len() == wanted
+    });
+    assert!(dst.join("pkg").is_dir(), "the folder that was there stayed");
+    assert!(
+        std::fs::read(dst.join("pkg (1)/branch00/top.txt")).is_ok(),
+        "and the incoming one came in beside it, with its own tree inside"
+    );
+}
+
+/// The pre-flight is asked of the engine, not of a listing: a destination no pane has ever read still
+/// names what is in the way. The version this replaced could answer only for a directory some tab had
+/// loaded, and for the first page of it.
+#[test]
+fn the_collision_pre_flight_answers_for_a_directory_no_pane_has_listed() {
+    let root = clean("dlg-paste-cold");
+    let dest = root.join("never-listed");
+    build_folder(&dest.join("pkg"), 1, 1, 1);
+    let session = common::session("dlg-paste-cold");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&root));
+    let dest_abs = AbsPath::try_from(dest.as_path()).expect("absolute");
+    let hits = app.paste_conflicts(&dest_abs, &[fs_path(&dest.join("pkg"))]);
+    assert_eq!(
+        hits.iter().map(|hit| hit.name.as_str()).collect::<Vec<_>>(),
+        vec!["pkg"],
+        "a cold destination still answers its taken name"
+    );
+    assert!(
+        hits.first().is_some_and(|hit| hit.is_dir),
+        "and it says what kind of thing is in the way"
+    );
+}
+
 #[test]
 fn a_paste_with_no_collision_runs_without_a_question() {
     let root = clean("dlg-paste-clean");

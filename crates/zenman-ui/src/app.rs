@@ -27,7 +27,7 @@ use zenman_core::ops::clipboard::{ClipOp, ClipScope, ClipboardStore};
 use zenman_core::ops::create_file::CreateFileReq;
 use zenman_core::ops::delete::{DeleteMode, DeleteReq, SizeHint};
 use zenman_core::ops::mkdir::MkdirReq;
-use zenman_core::ops::paste::{PasteMode, PasteReq};
+use zenman_core::ops::paste::{Collision, PasteMode, PasteReq};
 use zenman_core::ops::rename::RenameReq;
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::services::actions::ActionContext;
@@ -4892,14 +4892,58 @@ impl ZenApp {
     /// Go's paste conflict (`context-menu.js:306` / `:379`) was a two-way *merge* `confirm`; the port
     /// asks the three-way question core can actually answer, in Go's wording, and re-runs the paste
     /// with the chosen [`ConflictPolicy`] instead of the silent `DEFAULT` skip.
+    ///
+    /// The question names what is in the way, because the three answers do different things to a
+    /// **folder** than they do to a file: `Overwrite` folds two folders together and replaces only the
+    /// files that share a name, while `Skip` and `Rename` keep the two folders apart. Go's card could not
+    /// say that, because merging was the one answer it had (`api/ops.go:257-262`).
     fn open_paste_conflict_confirm(
         &mut self,
         slot: PaneSlot,
         dest: AbsPath,
         mode: Option<PasteMode>,
         sources: Vec<FsPath>,
-        conflicts: Vec<String>,
+        conflicts: Vec<Collision>,
     ) {
+        let folders: Vec<&str> = conflicts
+            .iter()
+            .filter(|c| c.is_dir)
+            .map(|c| c.name.as_str())
+            .collect();
+        let files: Vec<&str> = conflicts
+            .iter()
+            .filter(|c| !c.is_dir)
+            .map(|c| c.name.as_str())
+            .collect();
+        let named = |list: &[&str]| {
+            let all = list.join(", ");
+            match list.len() {
+                1 => format!("Folder \"{all}\" is already there."),
+                _ => format!("{} folders are already there: {all}.", list.len()),
+            }
+        };
+        let question = match (folders.is_empty(), files.is_empty()) {
+            (false, true) => named(&folders),
+            (true, false) => format!(
+                "Entry(s) \"{}\" already exist at the destination.",
+                files.join(", ")
+            ),
+            _ => format!(
+                "{} Folder(s) \"{}\" already exist at the destination.",
+                named(&folders),
+                files.join(", ")
+            ),
+        };
+        let detail = if folders.is_empty() {
+            vec!["Skip keeps what is there. Rename keeps both. Overwrite replaces it.".to_string()]
+        } else {
+            vec![
+                format!("Into: {}", dest.to_string_lossy()),
+                "Skip leaves both folders alone. Rename keeps them apart as \"name (1)\". \
+                  Overwrite merges the folders and replaces the files whose names match."
+                    .to_string(),
+            ]
+        };
         let confirm = Confirm::new(
             DialogKind::PasteConflict {
                 slot,
@@ -4908,11 +4952,8 @@ impl ZenApp {
                 sources,
             },
             "Resolve conflict",
-            format!(
-                "Entry(s) \"{}\" already exist at the destination.",
-                conflicts.join(", ")
-            ),
-            vec!["Skip keeps what is there. Rename keeps both. Overwrite replaces it.".to_string()],
+            question,
+            detail,
             vec![
                 ConfirmButton::new("Skip", Choice::Skip),
                 ConfirmButton::new("Rename", Choice::Rename),
@@ -5378,57 +5419,16 @@ impl ZenApp {
     // ------------------------------------------------------------------------------- paste (10c)
 
     /// Which of `sources` already has a name at `dest` — the pre-flight the plan's §7 row 10 asks for
-    /// before anything is written.
+    /// before anything is written, now asked of the engine rather than of a listing.
     ///
-    /// It is a *read*, not a new core API: [`Session::list_dir`] is the synchronous listing call the
-    /// address bar already uses, and the destination's first page is what a paste lands next to. A
-    /// proper `Session::paste_preflight(&PasteReq) -> Vec<Conflict>` would be better still (it could
-    /// see past the page, and would not repeat `plan`'s name arithmetic); what it would need is
-    /// recorded in the plan log. On a read failure this answers "no conflicts", which is honest: the
-    /// engine's guard is the authority, and `SkipExisting` — the policy the no-conflict path passes —
-    /// cannot destroy anything.
+    /// It used to read a pane's loaded page or [`Session::page_dir`], which made the question depend on
+    /// what happened to be cached: a cold destination, a destination past the first page, or a folder the
+    /// user had just half-filled with an earlier interrupted paste all answered "no conflicts", and the
+    /// paste then merged or skipped silently. [`Session::paste_collisions`] stats the destination once per
+    /// queued name and cannot miss, which is what makes the card's promise true.
     #[must_use]
-    pub fn paste_conflicts(&self, dest: &AbsPath, sources: &[FsPath]) -> Vec<String> {
-        let Some(existing) = self.listing_names_of(dest) else {
-            return Vec::new();
-        };
-        let mut out: Vec<String> = Vec::new();
-        for path in sources {
-            // The name a paste answers at `dest`: the basename for a host path, the member's own
-            // name for an archive path — which is exactly where `Session::paste` re-roots it.
-            let name = path.last_segment().unwrap_or_default().to_string();
-            if existing.contains(&name) && !out.contains(&name) {
-                out.push(name);
-            }
-        }
-        out
-    }
-
-    /// The names in `dest`, from whichever listing already exists: a pane showing it (the paste-into-the-
-    /// current-directory case, and the cross-pane drop), or `DirService`'s cache answered synchronously by
-    /// [`Session::page_dir`] (plan §4.1's "cached ⇒ usually `Done`"). `None` when neither has it — a cold
-    /// destination, which the pre-flight honestly cannot answer.
-    #[must_use]
-    fn listing_names_of(&self, dest: &AbsPath) -> Option<Vec<String>> {
-        let path = FsPath::from_abs(dest.clone());
-        let names = |page: &zenman_core::entry::DirPage| {
-            page.entries
-                .iter()
-                .map(|entry| entry.name.clone())
-                .collect::<Vec<_>>()
-        };
-        for pane in self.model.panes.values() {
-            if let Some(tab) = pane.active_tab()
-                && tab.path == path
-            {
-                return Some(names(&tab.entries));
-            }
-        }
-        let origin = self.session.next_origin();
-        match self.session.page_dir(&ListDir::first(path), origin) {
-            Ok(Receipt::Done(page)) => Some(names(&page)),
-            _ => None,
-        }
+    pub fn paste_conflicts(&self, dest: &AbsPath, sources: &[FsPath]) -> Vec<Collision> {
+        self.session.paste_collisions(dest, sources)
     }
 
     /// <kbd>Ctrl+V</kbd> / <kbd>Alt+V</kbd> / <kbd>Ctrl+Alt+V</kbd>, with the collision pre-flight in

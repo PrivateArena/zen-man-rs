@@ -218,9 +218,10 @@ impl ProgressSink for NoopProgress {
 /// The plan's `Ask | Merge | Rename` mapping onto the one policy enum the write path already has.
 ///
 /// `Ask` is the UI's business, not the engine's: by the time a request reaches here the dialog has
-/// answered, and the answer *is* a policy. `Merge` is what a directory-onto-directory does under every
-/// policy ([`ConflictDecision::Merge`]), so it needs no variant of its own — which is why there is no
-/// second extract enum in this crate.
+/// answered, and the answer *is* a policy. Directory members always merge — `create_dir_all` below, Go's
+/// `MkdirAll` (`api/ops.go:683`) — so extraction needs no `Merge` variant of its own, which is why there
+/// is no second extract enum in this crate. (The paste path is stricter: `ConflictDecision::Merge` is
+/// `Overwrite`'s answer alone, ledger #19, and this file passes `src_is_dir = false` to `decide`.)
 #[must_use]
 pub const fn policy_of(ask_rename: bool) -> ConflictPolicy {
     if ask_rename {
@@ -370,8 +371,8 @@ pub fn extract_all(
     for item in items {
         cancel.check()?;
         if item.is_dir {
-            // A directory onto a directory is a merge under every policy, exactly as in the paste path
-            // (`ConflictDecision::Merge`, `api/ops.go:683` `MkdirAll`).
+            // An existing directory is merged into, never refused: extraction creates the shell with
+            // `create_dir_all` and lets the *file* members answer the policy (`api/ops.go:683`).
             std::fs::create_dir_all(item.target.as_path()).map_err(core_io)?;
             report.dirs += 1;
             continue;

@@ -238,6 +238,14 @@ pub fn revert(
                     cancel,
                     progress,
                 )?;
+                if let Some(stranded) = stats.skipped.first() {
+                    // The name the item came from has been filled in again since the paste. Before
+                    // ledger #19 this pairing would have been *merged* by the undo — two trees spliced
+                    // together behind an Undo button; the honest answer now is to refuse.
+                    return Err(CoreError::AlreadyExists {
+                        path: stranded.to_string_lossy(),
+                    });
+                }
                 if stats.renamed || stats.dest.is_some() {
                     report.restored.push((placed, src.clone()));
                 }
@@ -259,7 +267,7 @@ pub fn revert(
                     // that had half succeeded.
                     continue;
                 }
-                move_item(
+                let stats = move_item(
                     &current,
                     src,
                     ConflictPolicy::SkipExisting,
@@ -267,6 +275,13 @@ pub fn revert(
                     cancel,
                     progress,
                 )?;
+                if let Some(stranded) = stats.skipped.first() {
+                    // As in the paste-move branch: the old name is occupied, and a rename cannot be
+                    // undone into somebody else's folder.
+                    return Err(CoreError::AlreadyExists {
+                        path: stranded.to_string_lossy(),
+                    });
+                }
                 report.restored.push((current, src.clone()));
                 progress.advance(0, 1, name);
             }

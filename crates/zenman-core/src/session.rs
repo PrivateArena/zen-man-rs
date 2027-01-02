@@ -1994,6 +1994,18 @@ impl Session {
         self.paste(&req, origin)
     }
 
+    /// Which of `sources` would land on a name `dest` already holds — the question the shell's conflict
+    /// card asks *before* [`Self::paste`] runs, so a folder pairing is answered rather than discovered
+    /// halfway through ([`crate::ops::paste::collisions`]).
+    ///
+    /// This is one `stat` per queued name, never a listing: the answer must not depend on what a pane
+    /// happens to have cached or on where a page boundary fell, because the collision it is meant to
+    /// catch is a destination that already holds part of the folder being moved.
+    #[must_use]
+    pub fn paste_collisions(&self, dest: &AbsPath, sources: &[FsPath]) -> Vec<paste::Collision> {
+        paste::collisions(dest, sources)
+    }
+
     // --------------------------------------------------------------------------------- paste out of an archive
 
     /// Paste a queue of archive **members** by extracting them into `req.dest` — the sibling of the

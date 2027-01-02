@@ -81,6 +81,7 @@ pub enum ConflictPolicy {
     SkipExisting,
     /// Clobber the existing destination. For a **directory onto a directory** this is a merge, not a
     /// delete — see [`ConflictDecision::Merge`] — because Go merged too (`api/ops.go:683` `MkdirAll`).
+    /// It is the only policy that merges: the other two keep the existing folder whole.
     Overwrite,
     /// Keep both: place the item under a fresh name (`name (1)`, `name (2)`, …).
     Rename,
@@ -92,8 +93,15 @@ impl ConflictPolicy {
     pub const DEFAULT: Self = Self::SkipExisting;
 
     /// Decide what happens to one candidate destination. `src_is_dir` is the *source's* kind, which is
-    /// what makes a directory onto a directory a [`ConflictDecision::Merge`] rather than a collision:
-    /// that pairing is the one Go never treated as a conflict on either the copy or the move path.
+    /// what makes a directory onto a directory a [`ConflictDecision::Merge`] rather than a collision —
+    /// and the merge is the answer of [`ConflictPolicy::Overwrite`] **only**.
+    ///
+    /// Go merged a directory onto a directory whatever the client answered (`api/ops.go:730-735`,
+    /// `:683`), which is why a cut that met an existing folder could be neither skipped nor renamed out
+    /// of a half-merged pair; the deviation is ledger row 19 of `docs/contracts.md`. The three answers
+    /// now match the words the shell prints on its conflict card: *Skip* keeps what is there and writes
+    /// nothing, *Rename* keeps both by naming the incoming folder `name (1)`, *Overwrite* folds the two
+    /// trees together.
     ///
     /// `Err` only for the case no policy can answer — [`ConflictPolicy::Rename`] finding no free name
     /// within [`MAX_RENAME_ATTEMPTS`].
@@ -107,10 +115,8 @@ impl ConflictPolicy {
             // error, with the OS's own errno, if the parent is unwritable.
             return Ok(ConflictDecision::Proceed);
         };
-        if src_is_dir && meta.is_dir() {
-            return Ok(ConflictDecision::Merge);
-        }
         match self {
+            Self::Overwrite if src_is_dir && meta.is_dir() => Ok(ConflictDecision::Merge),
             Self::SkipExisting => Ok(ConflictDecision::Skip),
             Self::Overwrite => Ok(ConflictDecision::Proceed),
             Self::Rename => Ok(ConflictDecision::Rename(unique_target(target)?)),

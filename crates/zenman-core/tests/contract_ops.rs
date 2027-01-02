@@ -657,9 +657,13 @@ fn the_guard_refuses_a_paste_into_itself_and_reports_a_partial() {
     let _ = remove_tree(&root);
 }
 
-/// Dir onto dir: Go merged (`copyDir`'s `MkdirAll`, `mergeDirViaRename`) while its `status:"conflict"`
-/// answer was an HTTP 200 with a magic string (ledger #8). Here the merge happens and the collision is a
-/// typed field of the report.
+/// Dir onto dir under [`ConflictPolicy::Overwrite`]: Go merged (`copyDir`'s `MkdirAll`,
+/// `mergeDirViaRename`) while its `status:"conflict"` answer was an HTTP 200 with a magic string
+/// (ledger #8). Here the merge happens and the collision is a typed field of the report.
+///
+/// It is also the only policy that merges, which is ledger row 19: Go merged whatever the client
+/// answered, so the "skip" and "rename" answers to a folder collision both ended up with one merged
+/// tree and a source that had already lost entries.
 #[test]
 fn merge_dir_onto_dir_merges_and_names_the_conflict() {
     let root = temp_dir("merge");
@@ -708,10 +712,9 @@ fn merge_dir_onto_dir_merges_and_names_the_conflict() {
     write(&root.join("pkg/x.txt"), b"x");
     let into = mkdir(&root.join("into"));
     mkdir(&root.join("into/pkg"));
-    let (job, _o) = started(
-        &mut session,
-        &paste_req(vec![pkg], into.clone(), PasteMode::Copy),
-    );
+    let mut req = paste_req(vec![pkg], into.clone(), PasteMode::Copy);
+    req.policy = ConflictPolicy::Overwrite;
+    let (job, _o) = started(&mut session, &req);
     let (report, _ev) = wait_paste(&mut session, job);
     assert_eq!(
         report.conflicts,
@@ -725,39 +728,377 @@ fn merge_dir_onto_dir_merges_and_names_the_conflict() {
     let _ = remove_tree(&root);
 }
 
-/// A merge that *cannot* finish is an error naming the leftovers, not Go's silent success with the source
-/// still on disk (`api/ops.go:745-750`).
+/// The three answers of the shell's conflict card, on the pairing Go always merged (ledger #19). Each
+/// one must be readable off the disk afterwards: the destination keeps its own bytes unless the user
+/// said replace, the source keeps its own bytes unless the user said replace, and nothing is
+/// half-merged.
 #[test]
-fn a_blocked_merge_reports_the_leftovers() {
+fn a_folder_collision_answers_each_policy_the_way_the_card_words_it() {
+    // Skip: the card says "Skip keeps what is there", so neither tree is touched at all.
+    let root = temp_dir("fold-skip");
+    let src = mkdir(&root.join("src"));
+    write(&root.join("src/new.txt"), b"incoming");
+    let dest = mkdir(&root.join("dest"));
+    write(&root.join("dest/src/kept.txt"), b"ORIGINAL");
+    let report = run_paste(
+        std::slice::from_ref(&src),
+        &dest,
+        PasteMode::Cut,
+        ConflictPolicy::SkipExisting,
+    );
+    assert_eq!(
+        report.summary(),
+        "0 placed, 1 skipped, 0 failed",
+        "a skipped folder is reported as skipped, not as a failure of its contents"
+    );
+    assert_eq!(
+        read(&root.join("dest/src/kept.txt")),
+        b"ORIGINAL",
+        "the destination was not written to"
+    );
+    assert!(
+        !exists(&root.join("dest/src/new.txt")),
+        "not one entry of the source arrived"
+    );
+    assert!(
+        exists(&root.join("src/new.txt")),
+        "and the source is where it always was"
+    );
+    let _ = remove_tree(&root);
+
+    // Rename: "keep both" means a second name, not a merge.
+    let root = temp_dir("fold-rename");
+    let src = mkdir(&root.join("src"));
+    write(&root.join("src/new.txt"), b"incoming");
+    let dest = mkdir(&root.join("dest"));
+    write(&root.join("dest/src/kept.txt"), b"ORIGINAL");
+    let report = run_paste(
+        std::slice::from_ref(&src),
+        &dest,
+        PasteMode::Copy,
+        ConflictPolicy::Rename,
+    );
+    assert!(
+        report.placed_any(),
+        "the copy landed: {:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        read(&root.join("dest/src/kept.txt")),
+        b"ORIGINAL",
+        "the folder that was there kept its bytes"
+    );
+    assert!(
+        !exists(&root.join("dest/src/new.txt")),
+        "and it did not gain a file behind the user's back"
+    );
+    assert!(
+        exists(&root.join("dest/src (1)/new.txt")),
+        "the incoming folder landed next to it under its own name"
+    );
+    assert!(
+        exists(&root.join("src/new.txt")),
+        "a copy leaves its source"
+    );
+    let _ = remove_tree(&root);
+
+    // Overwrite: the merge, and the file inside it that shares a name is the one that goes.
+    let root = temp_dir("fold-over");
+    let src = mkdir(&root.join("src"));
+    write(&root.join("src/same.txt"), b"incoming");
+    let dest = mkdir(&root.join("dest"));
+    write(&root.join("dest/src/kept.txt"), b"ORIGINAL");
+    let report = run_paste(
+        std::slice::from_ref(&src),
+        &dest,
+        PasteMode::Cut,
+        ConflictPolicy::Overwrite,
+    );
+    assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
+    assert_eq!(
+        read(&root.join("dest/src/same.txt")),
+        b"incoming",
+        "the colliding file was replaced"
+    );
+    assert_eq!(
+        read(&root.join("dest/src/kept.txt")),
+        b"ORIGINAL",
+        "and its neighbour survived"
+    );
+    assert!(!exists(&root.join("src")), "the merge emptied its source");
+    let _ = remove_tree(&root);
+}
+
+/// A merge in which one child *cannot* move is that child's failure and nobody else's: every sibling
+/// that could move does, the shell that still holds something stays, and the walk never deletes what it
+/// could not write. Stopping at the first refusal is what used to leave half a folder on each side.
+#[test]
+fn a_blocked_merge_moves_the_rest_and_names_the_leftovers() {
     let root = temp_dir("merge-blocked");
     let src = mkdir(&root.join("src"));
-    write(&root.join("src/same.txt"), b"new content");
+    write(&root.join("src/a/x.txt"), b"x");
+    write(&root.join("src/b/y.txt"), b"y");
     let dest = mkdir(&root.join("dest"));
-    write(&root.join("dest/src/same.txt"), b"ORIGINAL");
-    let token = cancel();
+    mkdir(&root.join("dest/src/a"));
+    // The destination's own `a` will not accept anything into it.
+    set_mode(&root.join("dest/src/a"), 0o500);
+    if fs::write(root.join("dest/src/a/probe.txt"), b"p").is_ok() {
+        // Running as root, or on a filesystem that ignores modes: nothing here can be refused, so say
+        // so rather than pass a test that asserted nothing.
+        println!("SKIPPED: this process writes into a 0500 directory");
+        set_mode(&root.join("dest/src/a"), 0o755);
+        let _ = remove_tree(&root);
+        return;
+    }
 
     let err = move_ops::move_item(
         &src,
         &dest.join("src").expect("joined"),
-        ConflictPolicy::SkipExisting,
+        ConflictPolicy::Overwrite,
         &OsMoveFs,
-        &token,
+        &cancel(),
         &Recorder::new(),
     )
-    .expect_err("a file collision inside a merge is not silently skipped by a *move*");
+    .expect_err("a child that could not move is not a successful move");
     assert!(
-        matches!(&err, CoreError::Conflict { conflicts, .. } if conflicts == &vec!["same.txt".to_string()]),
-        "the report names what is still in the source: {err:?}"
+        matches!(
+            err,
+            CoreError::Io { .. } | CoreError::PermissionDenied { .. }
+        ),
+        "the refusal is the errno the walk got: {err:?}"
+    );
+    assert!(
+        exists(&root.join("dest/src/b/y.txt")),
+        "the sibling that could move, moved"
+    );
+    assert!(!exists(&root.join("src/b")), "and its source shell went");
+    assert!(
+        exists(&root.join("src/a/x.txt")),
+        "the refused child is still where it was"
     );
     assert_eq!(
-        read(&root.join("dest/src/same.txt")),
-        b"ORIGINAL",
-        "the existing file was not clobbered"
+        read(&root.join("dest/src/b/y.txt")),
+        b"y",
+        "and what landed is the real bytes"
+    );
+    set_mode(&root.join("dest/src/a"), 0o755);
+    let _ = remove_tree(&root);
+}
+
+// --------------------------------------------------------------------------------- bulk folder moves
+
+/// A direct host paste — the executor a `JobKind::Paste` runs, without the job thread or the log.
+fn run_paste(
+    sources: &[AbsPath],
+    dest: &AbsPath,
+    mode: PasteMode,
+    policy: ConflictPolicy,
+) -> PasteReport {
+    let guarded = guard::guard_sources(sources, dest).expect("the guard takes the selection");
+    let req = PasteReq {
+        sources: sources.iter().cloned().map(FsPath::from_abs).collect(),
+        dest: dest.clone(),
+        mode,
+        policy,
+    };
+    paste::paste(
+        default_env().as_ref(),
+        &OsMoveFs,
+        &req,
+        &guarded,
+        &cancel(),
+        &Recorder::new(),
+    )
+    .expect("the walk runs; a per-source answer belongs in the report")
+}
+
+/// `(files, directories)` beneath `dir`, counted through the links a move is expected to carry.
+fn count_tree(dir: &Path) -> (usize, usize) {
+    let (mut files, mut dirs) = (0usize, 0usize);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(open) = stack.pop() {
+        for entry in fs::read_dir(&open).unwrap_or_else(|e| panic!("read {}: {e}", open.display()))
+        {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_dir() {
+                dirs += 1;
+                stack.push(entry.path());
+            } else {
+                files += 1;
+            }
+        }
+    }
+    (files, dirs)
+}
+
+/// A tree with the shape of an unpacked application bundle: many branches of nested folders, each
+/// holding files. Empty bodies — the *walk* is what is under test, not the disk bandwidth.
+fn build_tree(root: &Path, branches: usize, levels: usize, per_dir: usize) {
+    build_tree_range(root, 0..branches, levels, per_dir);
+}
+
+/// The same, for a branch range — which is how a destination gets to hold a *partial* copy of a tree,
+/// the state an interrupted move leaves behind.
+fn build_tree_range(root: &Path, branches: std::ops::Range<usize>, levels: usize, per_dir: usize) {
+    for b in branches {
+        let mut cur = root.join(format!("branch{b:03}"));
+        for d in 0..levels {
+            cur = cur.join(format!("lvl{d}"));
+            for f in 0..per_dir {
+                write(&cur.join(format!("file{f:02}.dat")), b"");
+            }
+        }
+    }
+}
+
+/// A cut of a large folder into a destination that already holds a *partial* copy of it — the state an
+/// interrupted move leaves a user in — completes the destination and empties the source, on one device
+/// and across a device boundary alike.
+#[test]
+fn a_cut_paste_finishes_a_folder_that_is_already_partly_there() {
+    for cross_device in [false, true] {
+        let tag = if cross_device { "xdev" } else { "same" };
+        let root = temp_dir(&format!("finish-{tag}"));
+        let src = root.join("big");
+        build_tree(&src, 24, 4, 3);
+        let whole = count_tree(&src);
+        assert!(
+            whole.0 > 200,
+            "the fixture is a folder with a lot in it: {whole:?}"
+        );
+        // The destination already holds the first third of it, as an interrupted walk would.
+        let dest = mkdir(&root.join("dst"));
+        let into = root.join("dst/big");
+        build_tree_range(&into, 0..8, 4, 3);
+
+        if cross_device {
+            // Every rename answers `EXDEV`, which is what a move to another partition is.
+            move_ops::move_item(
+                &abs(&src),
+                &dest.join("big").expect("joined"),
+                ConflictPolicy::Overwrite,
+                &CrossDevice,
+                &cancel(),
+                &Recorder::new(),
+            )
+            .expect("the fallback finishes the merge");
+        } else {
+            let report = run_paste(
+                &[abs(&src)],
+                &dest,
+                PasteMode::Cut,
+                ConflictPolicy::Overwrite,
+            );
+            assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
+        };
+
+        assert_eq!(
+            count_tree(&into),
+            whole,
+            "{tag}: the destination holds every file and folder of the source"
+        );
+        assert!(
+            !exists(&src),
+            "{tag}: and the source is gone entirely, not half of it"
+        );
+        let _ = remove_tree(&root);
+    }
+}
+
+/// Plan §5.3's rule at the scale where it actually costs something: a cross-device move writes the
+/// **whole** destination before it removes a single source entry, so one unreadable file deep in a
+/// 240-file tree costs a retry instead of splitting the folder across the boundary.
+#[test]
+fn a_cross_device_move_writes_everything_before_it_deletes_anything() {
+    let root = temp_dir("exdev-split");
+    let src = root.join("big");
+    build_tree(&src, 20, 4, 3);
+    let whole = count_tree(&src);
+    let bad = root.join("big/branch010/lvl0/file00.dat");
+    set_mode(&bad, 0o000);
+    if fs::read(&bad).is_ok() {
+        println!("SKIPPED: this process can read a 0000 file");
+        set_mode(&bad, 0o644);
+        let _ = remove_tree(&root);
+        return;
+    }
+    let dest = mkdir(&root.join("dst"));
+
+    let err = move_ops::move_item(
+        &abs(&src),
+        &dest.join("big").expect("joined"),
+        ConflictPolicy::SkipExisting,
+        &CrossDevice,
+        &cancel(),
+        &Recorder::new(),
+    )
+    .expect_err("the unreadable file stops the copy");
+    assert!(
+        matches!(
+            err,
+            CoreError::Io { .. } | CoreError::PermissionDenied { .. }
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(
+        count_tree(&src),
+        whole,
+        "the source lost nothing: the walk had not deleted a single entry"
     );
     assert!(
-        exists(&root.join("src/same.txt")),
-        "and the source is intact"
+        !exists(&root.join("dst/big")),
+        "and the destination it was building is not left lying half-finished"
     );
+    set_mode(&bad, 0o644);
+    let _ = remove_tree(&root);
+}
+
+/// A move is not a copy of what a link points at. The rename path moved links correctly and the
+/// cross-device fallback did not: `copy_file` follows its argument, which turns 1 000 toolchain links
+/// into 1 000 file copies — and fails outright on the dangling ones.
+#[test]
+fn a_cross_device_move_carries_links_and_modes() {
+    let root = temp_dir("exdev-link");
+    let src = mkdir(&root.join("tree"));
+    write(&root.join("tree/lib/real.txt"), b"payload");
+    set_mode(&root.join("tree/lib/real.txt"), 0o640);
+    std::os::unix::fs::symlink("lib/real.txt", root.join("tree/rel.pc")).expect("relative link");
+    std::os::unix::fs::symlink(root.join("nowhere"), root.join("tree/dangling"))
+        .expect("dangling link");
+    std::os::unix::fs::symlink("lib", root.join("tree/todir")).expect("directory link");
+    let dest = mkdir(&root.join("dst"));
+
+    let stats = move_ops::move_item(
+        &src,
+        &dest.join("tree").expect("joined"),
+        ConflictPolicy::SkipExisting,
+        &CrossDevice,
+        &cancel(),
+        &Recorder::new(),
+    )
+    .expect("a tree full of links crosses");
+    assert_eq!(stats.files, 4, "three links and one file: {stats:?}");
+    for name in ["rel.pc", "dangling", "todir"] {
+        let landed = root.join(format!("dst/tree/{name}"));
+        let meta = fs::symlink_metadata(&landed)
+            .unwrap_or_else(|e| panic!("{} crossed as itself: {e}", landed.display()));
+        assert!(
+            meta.file_type().is_symlink(),
+            "{} came out a regular file",
+            landed.display()
+        );
+    }
+    assert_eq!(
+        fs::read_link(root.join("dst/tree/rel.pc")).expect("link text"),
+        Path::new("lib/real.txt"),
+        "and the link text is the same text, not a resolved path"
+    );
+    assert_eq!(
+        mode_of(&root.join("dst/tree/lib/real.txt")),
+        0o640,
+        "the mode of the file it points at crossed too"
+    );
+    assert!(!exists(&root.join("tree")), "the source tree is gone");
     let _ = remove_tree(&root);
 }
 
@@ -3139,5 +3480,160 @@ fn every_write_op_notes_the_index_and_invalidates_the_directories_it_changed() {
         "an `open` notes nothing, because nothing changed"
     );
     // (The fifth op, `chmod`, and the paste are both covered above; `open` is the one that owes nothing.)
+    let _ = remove_tree(&root);
+}
+
+// ------------------------------------------------------------------------------------ what Undo may name
+
+/// A folder moved across a device boundary onto an existing **file**. `rename(2)` answers `EXDEV` there
+/// before it answers the type mismatch, so the fallback runs, and its rollback must take away only what
+/// it created: the whole-tree teardown used to remove the destination whether or not something had been
+/// there first.
+#[test]
+fn a_cross_device_move_onto_a_file_rolls_back_only_its_own_work() {
+    let root = temp_dir("exdev-file");
+    let src = root.join("big");
+    build_tree(&src, 4, 3, 2);
+    let dest = mkdir(&root.join("dst"));
+    write(&root.join("dst/big"), b"AN UNRELATED FILE THE USER OWNED");
+
+    let err = move_ops::move_item(
+        &abs(&src),
+        &dest.join("big").expect("joined"),
+        ConflictPolicy::Overwrite,
+        &CrossDevice,
+        &cancel(),
+        &Recorder::new(),
+    )
+    .expect_err("a folder cannot land on a file");
+    assert!(
+        matches!(err, CoreError::AlreadyExists { .. } | CoreError::Io { .. }),
+        "the refusal says why: {err:?}"
+    );
+    assert_eq!(
+        read(&root.join("dst/big")),
+        b"AN UNRELATED FILE THE USER OWNED",
+        "an entry that predates the walk is not the walk's garbage to take away"
+    );
+    assert!(
+        exists(&root.join("big/branch000")),
+        "and the source is where it was, whole"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// The ZMLG frame carries sources, a destination and a name — never a target list
+/// (`docs/contracts.md`), which is why `history::revert` recomputes the placed path as
+/// `dest.join(base(source))`. A placement the walk moved off that recomputed name must therefore stay
+/// out of the record: a *renamed* one, and a *merged* one, whose `dest/name` was the user's folder with
+/// the user's files in it. Naming either would let Undo delete the wrong tree.
+#[test]
+fn an_undo_record_leaves_out_a_placement_a_revert_could_not_find() {
+    // Rename: the copy landed at `dst/pkg (1)`; `dst/pkg` was there first.
+    let root = temp_dir("undo-rename");
+    let mut session = open_session(&root);
+    let src = mkdir(&root.join("src"));
+    write(&root.join("src/pkg/new.txt"), b"incoming");
+    let dest = mkdir(&root.join("dst"));
+    write(&root.join("dst/pkg/kept.txt"), b"ORIGINAL");
+    let mut req = paste_req(
+        vec![src.join("pkg").expect("joined")],
+        dest.clone(),
+        PasteMode::Copy,
+    );
+    req.policy = ConflictPolicy::Rename;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert!(
+        exists(&root.join("dst/pkg (1)/new.txt")),
+        "the incoming folder landed under its second name"
+    );
+    assert!(
+        report.log_id.is_none(),
+        "and the paste left no record a revert could act on: {:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        read(&root.join("dst/pkg/kept.txt")),
+        b"ORIGINAL",
+        "the folder the user already had is untouched, before and after"
+    );
+    let _ = remove_tree(&root);
+
+    // Merge: `Overwrite` folded the two folders together, and `dst/pkg` still holds a file that never
+    // came from this paste. Reverting it would delete that file.
+    let root = temp_dir("undo-merge");
+    let mut session = open_session(&root);
+    let src = mkdir(&root.join("src"));
+    write(&root.join("src/pkg/new.txt"), b"incoming");
+    let dest = mkdir(&root.join("dst"));
+    write(&root.join("dst/pkg/kept.txt"), b"ORIGINAL");
+    let mut req = paste_req(
+        vec![src.join("pkg").expect("joined")],
+        dest.clone(),
+        PasteMode::Copy,
+    );
+    req.policy = ConflictPolicy::Overwrite;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(
+        report.conflicts,
+        vec!["pkg".to_string()],
+        "the merge is named in the report"
+    );
+    assert!(exists(&root.join("dst/pkg/new.txt")), "and it did merge");
+    assert!(
+        report.log_id.is_none(),
+        "so there is nothing for Undo to be offered: {:?}",
+        report.log_id
+    );
+    assert_eq!(
+        read(&root.join("dst/pkg/kept.txt")),
+        b"ORIGINAL",
+        "the file that predates the paste survived it"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// A rename answers a taken *folder* the way Go's `moveItem` answered a taken name: refused, not merged
+/// (ledger #19 — Go merged a folder pairing whatever the client answered).
+#[test]
+fn a_folder_rename_answers_a_taken_folder() {
+    let root = temp_dir("rename-folder");
+    let session = open_session(&root);
+    let src = mkdir(&root.join("tree/src"));
+    write(&root.join("tree/src/inner.txt"), b"incoming");
+    write(&root.join("tree/dst/inner.txt"), b"ORIGINAL");
+
+    let report = session
+        .rename(&RenameReq::one(src.clone(), "dst"), session.next_origin())
+        .expect("the request itself is well formed");
+    assert!(
+        matches!(&report.outcomes[0], RenameOutcome::Failed { error, .. }
+            if error.kind() == "already_exists"),
+        "{:?}",
+        report.outcomes
+    );
+    assert!(
+        exists(&root.join("tree/src/inner.txt")),
+        "the folder did not move"
+    );
+    let mut entries: Vec<String> = fs::read_dir(root.join("tree/dst"))
+        .expect("readable")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["inner.txt".to_string()],
+        "nothing was merged into the folder that was there"
+    );
+    assert_eq!(
+        read(&root.join("tree/dst/inner.txt")),
+        b"ORIGINAL",
+        "byte for byte"
+    );
+    assert!(report.log_id.is_none(), "nothing renamed, nothing recorded");
     let _ = remove_tree(&root);
 }

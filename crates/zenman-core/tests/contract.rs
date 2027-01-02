@@ -22,7 +22,7 @@ use zenman_core::jobs::JobId;
 use zenman_core::limits::Limits;
 use zenman_core::ops::ConflictPolicy;
 use zenman_core::ops::delete::{DeleteMode, DeleteReq};
-use zenman_core::ops::paste::{PasteMode, PasteReport, PasteReq};
+use zenman_core::ops::paste::{PasteMode, PasteOutcome, PasteReport, PasteReq, SkipReason};
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::platform::default_env;
 use zenman_core::session::{Receipt, Session, SessionPaths};
@@ -275,7 +275,9 @@ fn d04_errors_are_typed_and_the_session_survives_them() {
 }
 
 /// Row "paste conflict is an enum variant, not `status:\"conflict\"`": a directory-onto-directory
-/// copy surfaces through the typed `conflicts` field.
+/// pairing surfaces as typed values in the report — `conflicts` for the merge the user agreed to, a
+/// `Skipped` outcome for the one they refused. Go answered both the same way: an HTTP 200 with the
+/// magic string, and a merge whatever the client replied (`docs/contracts.md` rows 8 and 19).
 #[test]
 fn d05_paste_conflict_is_a_typed_field() {
     let root = temp_dir("d05");
@@ -297,9 +299,47 @@ fn d05_paste_conflict_is_a_typed_field() {
     let (report, _ev) = pump(&mut session, job, |p| p.paste().cloned());
     let report: PasteReport = report.expect("paste finished");
     assert!(
+        report.conflicts.is_empty(),
+        "the default policy does not merge a folder the destination already holds: {:?}",
+        report.conflicts
+    );
+    assert!(
+        matches!(
+            &report.outcomes[..],
+            [PasteOutcome::Skipped {
+                reason: SkipReason::Existing,
+                ..
+            }]
+        ),
+        "and says so as a value, not as a failure: {:?}",
+        report.outcomes
+    );
+    assert!(
+        !root.join("dest/d1/inner/f.txt").exists(),
+        "nothing was written for the refused pairing"
+    );
+
+    // Answered `Overwrite`, the same pairing merges and names itself in `conflicts`.
+    let origin = session.next_origin();
+    let job = running(session.paste(
+        &PasteReq {
+            sources: vec![FsPath::from_abs(abs(&root.join("tree/d1")))],
+            dest: abs(&root.join("dest")),
+            mode: PasteMode::Copy,
+            policy: ConflictPolicy::Overwrite,
+        },
+        origin,
+    ));
+    let (report, _ev) = pump(&mut session, job, |p| p.paste().cloned());
+    let report: PasteReport = report.expect("paste finished");
+    assert!(
         report.conflicts.iter().any(|c| c == "d1"),
         "dir-onto-dir must name the conflict: {:?}",
         report.conflicts
+    );
+    assert!(
+        root.join("dest/d1/inner/f.txt").exists(),
+        "and the answer that merges, merges"
     );
 }
 

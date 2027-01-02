@@ -48,6 +48,11 @@ pub struct CopyStats {
     pub links: u64,
     /// Destinations that already existed and the policy left alone (plan F12 — never silent again).
     pub skipped: Vec<AbsPath>,
+    /// Source nodes the walk would not write — a FIFO, socket or device node, which has no bytes to
+    /// copy and no portable on-disk form. A *copy* leaves them out and says nothing more; a *move*
+    /// refuses to delete a tree whose copy dropped one of them, which is the only reason this is a
+    /// report field rather than a silently-empty vec.
+    pub unsupported: Vec<AbsPath>,
 }
 
 impl CopyStats {
@@ -58,6 +63,7 @@ impl CopyStats {
         self.dirs += other.dirs;
         self.links += other.links;
         self.skipped.extend(other.skipped.iter().cloned());
+        self.unsupported.extend(other.unsupported.iter().cloned());
     }
 
     /// `true` when nothing was written (every candidate was skipped).
@@ -188,7 +194,7 @@ pub fn copy_tree(
             };
             if kind.is_symlink() {
                 if symlinks {
-                    copy_link(&sub_src, &sub_dst, cancel, progress, &mut stats)?;
+                    copy_link_item(&sub_src, &sub_dst, cancel, progress, &mut stats)?;
                 } else if std::fs::metadata(sub_src.as_path()).is_ok_and(|m| m.is_dir()) {
                     stack.push((sub_src.clone(), sub_dst.clone(), depth + 1));
                 } else {
@@ -198,6 +204,11 @@ pub fn copy_tree(
                 stack.push((sub_src, sub_dst, depth + 1));
             } else if kind.is_file() {
                 copy_file_item(&sub_src, &sub_dst, cancel, progress, &mut stats)?;
+            } else {
+                // Neither a directory, a regular file nor a link: reading it could block forever, and
+                // no job thread may block on a pipe (plan F1). Named in the report, because the move
+                // fallback has to know that its copy is not the whole tree before it deletes anything.
+                stats.unsupported.push(sub_src);
             }
         }
     }
@@ -294,7 +305,20 @@ fn copy_file_item(
     Ok(())
 }
 
-fn copy_link(
+/// Recreate `src`'s link at `dst`, pointing at the *same* target text.
+///
+/// The primitive a tree walk needs, and the one a cross-device move needs for a link it must not read:
+/// the target is never resolved, so a dangling link copies as faithfully as a live one.
+///
+/// # Errors
+/// [`CoreError::Io`] from either end.
+pub fn recreate_link(src: &AbsPath, dst: &AbsPath) -> Result<(), CoreError> {
+    let link_target = std::fs::read_link(src.as_path()).map_err(|e| io_err(src, e))?;
+    make_link(Path::new(&link_target), dst.as_path()).map_err(|e| io_err(dst, e))?;
+    Ok(())
+}
+
+fn copy_link_item(
     src: &AbsPath,
     dst: &AbsPath,
     cancel: &crate::jobs::CancelToken,
@@ -302,8 +326,7 @@ fn copy_link(
     stats: &mut CopyStats,
 ) -> Result<(), CoreError> {
     cancel.check()?;
-    let link_target = std::fs::read_link(src.as_path()).map_err(|e| io_err(src, e))?;
-    make_link(Path::new(&link_target), dst.as_path()).map_err(|e| io_err(dst, e))?;
+    recreate_link(src, dst)?;
     stats.links += 1;
     progress.advance(0, 1, &name_of(dst));
     Ok(())

@@ -188,6 +188,57 @@ pub enum SkipReason {
     Existing,
 }
 
+/// One queued name that a paste would land on a name the destination already holds — the pre-flight
+/// answer behind the shell's conflict card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collision {
+    /// The basename, which is the name the paste answers at.
+    pub name: String,
+    /// What is in the way. A directory means [`ConflictPolicy::Overwrite`] *merges* the pair while the
+    /// other two answers keep them apart; a file means one file replaces another. The card has to say
+    /// which of the two the user is answering for — Go could not, because it merged either way
+    /// (`api/ops.go:257-262`, ledger #8/#19).
+    pub is_dir: bool,
+}
+
+/// Which of the queued sources already has a name at `dest`.
+///
+/// One [`std::fs::symlink_metadata`] per source and nothing else: no directory listing is read, so no
+/// page cap, no cache tier and no cold-start blind spot sits between the question and its answer. At the
+/// scale this file is about — a folder whose destination already holds a partial copy of it — a pre-flight
+/// that could not see the name is a pre-flight that destroys a tree.
+///
+/// The kind is the *link's own* kind, not what it points at, because that is what [`ConflictPolicy`] can
+/// act on: a symlink to a directory is not a merge candidate.
+///
+/// An unreadable destination answers "no collisions", which is the same answer the guard gives: the check
+/// that can fail loudly is the one the write itself makes, and the policy it fails into is the safe one.
+#[must_use]
+pub fn collisions(dest: &AbsPath, sources: &[FsPath]) -> Vec<Collision> {
+    let mut out: Vec<Collision> = Vec::new();
+    for source in sources {
+        // The name a paste answers at: the basename for a host path, the member's own name for an
+        // archive path — which is where `Session::paste_members` re-roots it.
+        let Some(name) = source.last_segment() else {
+            continue;
+        };
+        if out.iter().any(|seen| seen.name == name) {
+            continue;
+        }
+        let Ok(target) = dest.join(name) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(target.as_path()) else {
+            continue;
+        };
+        out.push(Collision {
+            name: name.to_string(),
+            is_dir: meta.is_dir(),
+        });
+    }
+    out
+}
+
 /// Everything one paste did.
 #[derive(Clone, Debug)]
 pub struct PasteReport {
@@ -283,6 +334,13 @@ impl PasteReport {
     /// extract paste — which is what lets `history::revert` recompute the placed name from the source's
     /// last segment under `dest` and delete exactly what was extracted.
     ///
+    /// That recomputation is the whole vocabulary this frame can carry — sources, a destination, a name,
+    /// never a target list (`docs/contracts.md`) — so a placement the walk moved *off* the recomputed
+    /// name is left out of the record: one renamed by [`ConflictPolicy::Rename`] to `name (1)`, and one
+    /// that merged into a folder the destination already held. Naming either would make Undo delete the
+    /// user's own pre-existing entry of that name, which is a worse failure than an undo that is not
+    /// offered. [`Self::recomputable`] is the test, and it is the reason [`Self::conflicts`] exists.
+    ///
     /// `None` when nothing landed: Go appended a record for a paste that placed nothing (it appended
     /// *before* checking `lastErr` in the link handler, `api/ops.go:913`), which is an undo entry for work
     /// that never ran.
@@ -291,6 +349,7 @@ impl PasteReport {
         let sources: Vec<String> = self
             .placed()
             .into_iter()
+            .filter(|(source, target)| self.recomputable(source, target))
             .map(|(source, _)| source.to_string())
             .collect();
         if sources.is_empty() {
@@ -302,6 +361,24 @@ impl PasteReport {
             self.dest.to_string_lossy(),
             "",
         ))
+    }
+
+    /// `true` when a revert could find `target` again from the fields this record carries, which is what
+    /// makes it safe to name `source` in it.
+    fn recomputable(&self, source: &FsPath, target: &AbsPath) -> bool {
+        let Some(name) = source.last_segment() else {
+            return false;
+        };
+        // A merged folder: `dest/name` was the user's before the paste, and deleting it would delete
+        // what was already inside it.
+        if self.conflicts.iter().any(|merged| merged == name) {
+            return false;
+        }
+        let under_dest = target.parent().is_some_and(|parent| parent == self.dest);
+        let kept_its_name = target
+            .file_name()
+            .is_some_and(|file| file == std::ffi::OsStr::new(name));
+        under_dest && kept_its_name
     }
 }
 
@@ -400,7 +477,8 @@ pub fn paste(
             });
             continue;
         }
-        if dir_onto_dir(&allowed.source, &allowed.target) {
+        if dir_onto_dir(&allowed.source, &allowed.target) && req.policy == ConflictPolicy::Overwrite
+        {
             report.conflicts.push(name_of(&allowed.source));
         }
         let outcome = if req.mode == PasteMode::Cut {
@@ -487,9 +565,14 @@ fn name_of(path: &AbsPath) -> String {
 }
 
 /// Go's conflict rule (`api/ops.go:257-262`): `os.Stat` on both sides, and both must be directories.
+///
+/// The destination side is the *link's own* kind, because that is what [`ConflictPolicy::decide`] can
+/// merge into: a symlink to a directory is not a merge candidate, and naming one as a merge would put a
+/// record in [`PasteReport::conflicts`] for a pairing that will not be described by the log.
 fn dir_onto_dir(src: &AbsPath, dst: &AbsPath) -> bool {
-    std::fs::metadata(src.as_path())
-        .is_ok_and(|m| m.is_dir() && std::fs::metadata(dst.as_path()).is_ok_and(|d| d.is_dir()))
+    std::fs::symlink_metadata(src.as_path()).is_ok_and(|m| {
+        m.is_dir() && std::fs::symlink_metadata(dst.as_path()).is_ok_and(|d| d.is_dir())
+    })
 }
 
 /// Flatten the two stats shapes into the four numbers the report keeps.

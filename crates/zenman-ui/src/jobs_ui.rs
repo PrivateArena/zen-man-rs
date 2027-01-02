@@ -286,7 +286,17 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                 JobStatus::Done => {
                     // A directory page job already delivered its answer as `DirPageReady`; the summary
                     // toast is noise, and a 24-tab restore would otherwise post 24 of them.
-                    if !matches!(payload, zenman_core::events::JobPayload::DirPage(_)) {
+                    //
+                    // A paste that did not do all it was asked keeps quiet here too: core sends the same
+                    // sentence again as a `Warn` notice that names the destination, and a green
+                    // "1 placed, 0 skipped, 1 failed" stacked over the amber one reads as a success with
+                    // a footnote. The amber notice is the one that should be on screen.
+                    let half_done = matches!(
+                        &payload,
+                        zenman_core::events::JobPayload::Paste(report) if report.incomplete()
+                    );
+                    if !matches!(payload, zenman_core::events::JobPayload::DirPage(_)) && !half_done
+                    {
                         notices.push((toast::Level::Success, outcome.summary));
                     }
                 }
