@@ -103,7 +103,7 @@ pub fn start(
             nested,
             sources,
             dest: dest.clone(),
-            policy,
+            policy: policy.clone(),
         }
     };
     req.policy = policy;

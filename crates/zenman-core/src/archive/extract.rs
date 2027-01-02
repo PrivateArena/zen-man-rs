@@ -619,7 +619,7 @@ impl ExtractService {
         let host = req.host.clone();
         let nested = req.nested.clone();
         let dest = req.dest.clone();
-        let policy = req.policy;
+        let policy = req.policy.clone();
         let limits = Arc::clone(self.store.limits());
         let permits = Arc::clone(&self.permits);
         let manifest = Arc::clone(&manifest);

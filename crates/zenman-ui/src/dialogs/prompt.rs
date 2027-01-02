@@ -50,12 +50,20 @@ pub struct Prompt {
     pub validate: Validation,
     /// Names that already exist at the destination — the inline "taken" case.
     pub taken: Vec<String>,
+    /// The refusal shown for a taken name, with `{name}` standing for what was typed; `None` keeps
+    /// the generic `"name" already exists`. The paste-rename card spells the same refusal in the
+    /// folder's own terms ("is already in this folder"), which is why the field exists at all.
+    pub taken_error: Option<String>,
     /// The refusal currently on screen.
     pub error: Option<String>,
     /// Until the first frame, the field holds the keyboard.
     pub fresh: bool,
     /// How many leading characters get selected on open (the base name, extension excluded).
     pub select: Option<usize>,
+    /// The buffer the live `taken` probe was last run on, so an open prompt costs no stat per
+    /// frame — only a changed buffer re-asks the engine (docs/size-cache-design.md's "an open
+    /// card costs the store nothing per frame", applied to the destination).
+    pub taken_probe: String,
 }
 
 impl Prompt {
@@ -77,9 +85,11 @@ impl Prompt {
             ok_label: ok_label.into(),
             validate,
             taken: Vec::new(),
+            taken_error: None,
             error: None,
             fresh: true,
             select: None,
+            taken_probe: String::new(),
         }
     }
 
@@ -106,7 +116,10 @@ impl Prompt {
                     return Some(e.user_message());
                 }
                 if self.taken.iter().any(|name| name == text) {
-                    return Some(format!("\"{text}\" already exists"));
+                    return Some(match &self.taken_error {
+                        Some(wording) => wording.replace("{name}", text),
+                        None => format!("\"{text}\" already exists"),
+                    });
                 }
                 None
             }

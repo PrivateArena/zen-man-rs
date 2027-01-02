@@ -186,6 +186,10 @@ pub enum SkipReason {
     /// The destination name was occupied and the policy was [`ConflictPolicy::SkipExisting`] — Go's silent
     /// `copyFile` skip (ledger #9), now reported.
     Existing,
+    /// The source **is** the destination's own entry (a same-place paste, brief C) and the policy was
+    /// [`ConflictPolicy::SkipExisting`]: nothing was written because the entry already sits exactly
+    /// where it was asked to land.
+    SamePlace,
 }
 
 /// One queued name that a paste would land on a name the destination already holds — the pre-flight
@@ -322,7 +326,14 @@ impl PasteReport {
         let placed = self.placed().len();
         let skipped = self.skipped().len();
         let failed = self.failed().len();
-        format!("{placed} placed, {skipped} skipped, {failed} failed")
+        let text = format!("{placed} placed, {skipped} skipped, {failed} failed");
+        // Guard-refused rows are neither placed, skipped nor failed, and a reader who was promised
+        // "N selected" is owed the difference — silently dropping them was the card's old sin.
+        if self.rejected.is_empty() {
+            text
+        } else {
+            format!("{text}; {} refused", self.rejected.len())
+        }
     }
 
     /// The Go-parity log entry: `(action, placed sources, dest, "")` — the field roles of
@@ -334,9 +345,10 @@ impl PasteReport {
     /// extract paste — which is what lets `history::revert` recompute the placed name from the source's
     /// last segment under `dest` and delete exactly what was extracted.
     ///
-    /// That recomputation is the whole vocabulary this frame can carry — sources, a destination, a name,
-    /// never a target list (`docs/contracts.md`) — so a placement the walk moved *off* the recomputed
-    /// name is left out of the record: one renamed by [`ConflictPolicy::Rename`] to `name (1)`, and one
+    /// That recomputation is the whole vocabulary this frame can carry — sources, a destination, a
+    /// name, never a target list (`docs/contracts.md`) — so a placement the walk moved *off* the
+    /// recomputed name is left out of the record: one renamed by [`ConflictPolicy::Rename`] to
+    /// `name-1`, and one
     /// that merged into a folder the destination already held. Naming either would make Undo delete the
     /// user's own pre-existing entry of that name, which is a worse failure than an undo that is not
     /// offered. [`Self::recomputable`] is the test, and it is the reason [`Self::conflicts`] exists.
@@ -422,8 +434,9 @@ impl std::cmp::PartialEq for PasteReport {
 /// container. `Session::paste` never routes members this far — it sends them to the extract path.
 ///
 /// `Err` means the paste did not start: an empty selection, a wholly refused one
-/// ([`CoreError::DestInsideSource`]), an unsupported link platform, or cancellation. Per-source failures
-/// are in the report.
+/// ([`CoreError::DestInsideSource`], or [`CoreError::SamePlace`] when every refusal was the source
+/// sitting in the destination already), an unsupported link platform, or cancellation. Per-source
+/// failures are in the report.
 ///
 /// # Errors
 /// See above; every inner failure — including a member source, which is unreadable from this executor
@@ -456,7 +469,7 @@ pub fn paste(
     let queue = queue_index(req);
 
     if req.mode == PasteMode::Link {
-        let items = link_items(&queue, guard, req.policy, &mut report)?;
+        let items = link_items(&queue, guard, req.policy.clone(), &mut report)?;
         if !items.is_empty() {
             block_on(env.paste_link(&items))??;
         }
@@ -477,15 +490,52 @@ pub fn paste(
             });
             continue;
         }
-        if dir_onto_dir(&allowed.source, &allowed.target) && req.policy == ConflictPolicy::Overwrite
-        {
+        let mut target = allowed.target.clone();
+        if target == allowed.source {
+            // A rescued same-place row (`SourceGuard::take_same_place_rescues` left `target == source`):
+            // the answer comes from the policy against the name the destination already holds, before
+            // any executor sees a path pair the executor would (rightly) refuse.
+            match req.policy {
+                ConflictPolicy::SkipExisting => {
+                    report.outcomes.push(PasteOutcome::Skipped {
+                        source,
+                        target,
+                        reason: SkipReason::SamePlace,
+                    });
+                    continue;
+                }
+                ConflictPolicy::Rename | ConflictPolicy::RenameTo(_) => {
+                    let src_is_dir = std::fs::symlink_metadata(allowed.source.as_path())
+                        .is_ok_and(|meta| meta.is_dir());
+                    match req.policy.decide(src_is_dir, &allowed.target) {
+                        // The taken name is the source itself, so `decide` answers with the fresh one
+                        // (or the typed one); the placement lands there.
+                        Ok(crate::ops::ConflictDecision::Rename(fresh)) => target = fresh,
+                        // The name went free mid-race: the original target is the honest answer.
+                        Ok(_) => {}
+                        Err(e) => {
+                            report.outcomes.push(PasteOutcome::Failed {
+                                source,
+                                target,
+                                error: Arc::new(e),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                // Overwrite never rescues (`take_same_place_rescues`); a hand-built guard row that
+                // says otherwise still meets the executor's own self-copy refusal below.
+                ConflictPolicy::Overwrite => {}
+            }
+        }
+        if dir_onto_dir(&allowed.source, &target) && req.policy == ConflictPolicy::Overwrite {
             report.conflicts.push(name_of(&allowed.source));
         }
         let outcome = if req.mode == PasteMode::Cut {
             move_item(
                 &allowed.source,
-                &allowed.target,
-                req.policy,
+                &target,
+                req.policy.clone(),
                 fs,
                 cancel,
                 progress,
@@ -494,8 +544,8 @@ pub fn paste(
         } else {
             copy_item(
                 &allowed.source,
-                &allowed.target,
-                req.policy,
+                &target,
+                req.policy.clone(),
                 symlinks,
                 cancel,
                 progress,
@@ -506,7 +556,7 @@ pub fn paste(
             Err(ref e) if matches!(e, CoreError::Cancelled) => return Err(CoreError::Cancelled),
             Err(e) => report.outcomes.push(PasteOutcome::Failed {
                 source,
-                target: allowed.target.clone(),
+                target: target.clone(),
                 error: Arc::new(e),
             }),
             Ok((dest, (bytes, files, dirs, skipped))) => {
@@ -521,7 +571,7 @@ pub fn paste(
                 } else {
                     report.outcomes.push(PasteOutcome::Placed {
                         source,
-                        target: dest.unwrap_or_else(|| allowed.target.clone()),
+                        target: dest.unwrap_or(target),
                     });
                 }
             }
@@ -614,18 +664,37 @@ fn link_items(
             });
             continue;
         }
+        // A rescued same-place row (`target == source`): `decide` already answers it — Skip for
+        // `SkipExisting`, the fresh/typed name for the rename policies — only the *skip reason* must
+        // say "already here", not "name occupied".
+        let same_place = allowed.target == allowed.source;
         let target = match policy.decide(false, &allowed.target)? {
             crate::ops::ConflictDecision::Skip => {
                 report.outcomes.push(PasteOutcome::Skipped {
                     source,
                     target: allowed.target.clone(),
-                    reason: SkipReason::Existing,
+                    reason: if same_place {
+                        SkipReason::SamePlace
+                    } else {
+                        SkipReason::Existing
+                    },
                 });
                 continue;
             }
             crate::ops::ConflictDecision::Rename(new) => new,
             _ => allowed.target.clone(),
         };
+        // Defensive: `decide` answers `Proceed` for a name whose holder vanished between the guard
+        // and its own stat, and a symlink named after its own target is a loop. The rescue made
+        // `target == source` reachable here, so refuse the shape outright.
+        if target == allowed.source {
+            report.outcomes.push(PasteOutcome::Skipped {
+                source,
+                target: allowed.target.clone(),
+                reason: SkipReason::SamePlace,
+            });
+            continue;
+        }
         items.push(LinkItem {
             link: target,
             target: allowed.source.clone(),

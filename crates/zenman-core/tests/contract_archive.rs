@@ -544,12 +544,12 @@ fn extract_collision_follows_the_policy() {
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
-                .is_some_and(|n| n.to_string_lossy().contains(" (1)"))
+                .is_some_and(|n| n.to_string_lossy().contains("-1"))
         })
         .collect();
     assert!(
         !renamed.is_empty(),
-        "the rename policy produced a `name (1)` copy: {:?}",
+        "the rename policy produced a `name-1` copy: {:?}",
         fs::read_dir(&out).map(|d| d.count())
     );
     assert_eq!(
@@ -823,7 +823,7 @@ fn a_member_paste_honours_the_conflict_policy() {
         ConflictPolicy::Rename,
     );
     assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
-    let renamed = dest.join("top (1).txt");
+    let renamed = dest.join("top-1.txt");
     assert!(
         renamed.is_file(),
         "the rename policy kept both: {:?}",

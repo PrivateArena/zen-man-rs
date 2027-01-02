@@ -15,6 +15,7 @@
 //! * [`guard_sources`] — the containment table: which sources may land where, and which are refused.
 
 use crate::error::{CoreError, PathReject};
+use crate::ops::ConflictPolicy;
 use crate::path::{AbsPath, FsPath, contains_dot_component, validate_dest_name};
 use crate::platform::Env;
 
@@ -59,6 +60,39 @@ impl SourceGuard {
     #[must_use]
     pub fn targets(&self) -> Vec<AbsPath> {
         self.allowed.iter().map(|a| a.target.clone()).collect()
+    }
+
+    /// Hand the [`SourceReject::SamePath`] refusals back as allowed rows when `policy` can answer them.
+    ///
+    /// `target == source` is not a geometric impossibility (unlike true containment): a *skip* leaves
+    /// the entry exactly where it is and a *rename* — auto or user-typed — places it beside itself,
+    /// so those rows belong in `allowed` with `target` still equal to `source`, which is the marker
+    /// [`crate::ops::paste::paste`] reads. [`ConflictPolicy::Overwrite`] rescues nothing: clobbering a
+    /// thing into itself has no answer to give.
+    ///
+    /// Called only from the host paste route ([`crate::Session::paste`]); every other guard caller
+    /// keeps the plain refuse-and-report semantics of [`guard_sources`].
+    pub fn take_same_place_rescues(&mut self, policy: ConflictPolicy) {
+        if !matches!(
+            policy,
+            ConflictPolicy::SkipExisting | ConflictPolicy::Rename | ConflictPolicy::RenameTo(_)
+        ) {
+            return;
+        }
+        let mut i = 0;
+        while i < self.rejected.len() {
+            if self.rejected[i].1 == SourceReject::SamePath {
+                let (source, _) = self.rejected.remove(i);
+                // The target is *still* the source — that identity is what the paste resolves the
+                // policy against; append order (vs. the pre-existing rows) follows rescue order.
+                self.allowed.push(AllowedSource {
+                    target: source.clone(),
+                    source,
+                });
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
@@ -110,13 +144,19 @@ pub fn guard_sources(sources: &[AbsPath], dest: &AbsPath) -> Result<SourceGuard,
 ///
 /// `Ok(())` when at least one source may proceed — Go then silently did the partial paste. When *every*
 /// source was refused, the operation is a no-op the user did not ask for, so it fails with the first
-/// refusal ([`CoreError::DestInsideSource`], naming the target that would have landed inside it); the
-/// full table stays available on the guard for a caller that wants to report the partial case.
+/// refusal: a [`SourceReject::SamePath`] first row yields [`CoreError::SamePlace`] (the entry is already
+/// *here*, which Skip/Rename could answer), any other yields [`CoreError::DestInsideSource`], naming the
+/// target that would have landed inside its source; the full table stays available on the guard for a
+/// caller that wants to report the partial case.
 pub fn ensure_guarded(guard: &SourceGuard, dest: &AbsPath) -> Result<(), CoreError> {
     if !guard.allowed.is_empty() {
         return Ok(());
     }
     match guard.rejected.first() {
+        // The same-place refusal is its own honest error: this entry is *here*, not inside anything.
+        Some((source, SourceReject::SamePath)) => Err(CoreError::SamePlace {
+            path: source.to_string_lossy(),
+        }),
         Some((source, _)) => Err(CoreError::DestInsideSource {
             src: source.to_string_lossy(),
             // Re-derived the same way `guard_sources` built it, so the message cannot name a path the
@@ -384,6 +424,47 @@ mod tests {
             vec![(abs("/tree/a"), SourceReject::SamePath)]
         );
         assert!(guard.allowed.is_empty());
+        // An all-same-place guard fails as `SamePlace`, not as a containment lie.
+        let err = ensure_guarded(&guard, &abs("/tree")).expect_err("nothing may proceed");
+        assert_eq!(err.kind(), "same_place");
+        assert_eq!(err.status_code(), 400);
+        assert!(err.is_expected());
+        assert!(
+            !err.user_message().contains("own source"),
+            "{} must not claim containment",
+            err.user_message()
+        );
+    }
+
+    #[test]
+    fn same_place_rescues_move_rows_back_into_allowed_except_overwrite() {
+        // The rescue is the host paste route's answer to "already here": Skip/Rename/RenameTo get
+        // their row back (target still == source); Overwrite does not.
+        for policy in [
+            ConflictPolicy::SkipExisting,
+            ConflictPolicy::Rename,
+            ConflictPolicy::RenameTo("fresh".to_string()),
+        ] {
+            let mut guard = guard_sources(&[abs("/tree/a")], &abs("/tree")).expect("guard");
+            guard.take_same_place_rescues(policy.clone());
+            assert_eq!(
+                guard.allowed,
+                vec![AllowedSource {
+                    source: abs("/tree/a"),
+                    target: abs("/tree/a"),
+                }],
+                "`{policy:?}` rescues the same-place row"
+            );
+            assert!(guard.rejected.is_empty());
+            assert!(ensure_guarded(&guard, &abs("/tree")).is_ok());
+        }
+        let mut guard = guard_sources(&[abs("/tree/a")], &abs("/tree")).expect("guard");
+        guard.take_same_place_rescues(ConflictPolicy::Overwrite);
+        assert!(guard.allowed.is_empty(), "Overwrite rescues nothing");
+        // True containment is never rescued, whichever the policy.
+        let mut deep = guard_sources(&[abs("/tree/a")], &abs("/tree/a/b")).expect("guard");
+        deep.take_same_place_rescues(ConflictPolicy::Rename);
+        assert!(deep.allowed.is_empty(), "containment stays refused");
     }
 
     #[test]

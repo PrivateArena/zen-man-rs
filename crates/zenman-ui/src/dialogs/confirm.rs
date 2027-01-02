@@ -32,7 +32,11 @@ pub enum Choice {
     Overwrite,
     /// Paste conflict: keep what is there (`ConflictPolicy::SkipExisting`).
     Skip,
-    /// Paste conflict: keep both (`ConflictPolicy::Rename`).
+    /// Paste conflict: smart rename — keep both under the name the engine picks (`name-1`,
+    /// `ConflictPolicy::Rename`).
+    AutoRename,
+    /// Paste conflict: keep both under **a name the user types** — routes through the paste-rename
+    /// prompt and then [`ConflictPolicy::RenameTo`](zenman_core::ops::ConflictPolicy::RenameTo).
     Rename,
     /// Delete Found's *second* yes: destroy the bytes instead of trashing them
     /// ([`DeleteMode::Permanent`](zenman_core::ops::delete::DeleteMode::Permanent)). Its own variant

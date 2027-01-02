@@ -270,7 +270,7 @@ pub fn merge_dir_into(
         let name = entry.file_name().to_string_lossy().into_owned();
         let sub_src = src_dir.join(&name)?;
         let sub_dst = dst_dir.join(&name)?;
-        match move_item(&sub_src, &sub_dst, policy, fs, cancel, progress) {
+        match move_item(&sub_src, &sub_dst, policy.clone(), fs, cancel, progress) {
             Ok(moved) => {
                 stats.bytes += moved.bytes;
                 stats.files += moved.files;

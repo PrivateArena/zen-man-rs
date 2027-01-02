@@ -146,6 +146,18 @@ pub enum CoreError {
         dest: String,
     },
 
+    /// The paste destination already **is** the source's folder (`cp dir dir`, a cut pasted back where
+    /// it came from). Unlike [`CoreError::DestInsideSource`] this is not a geometric impossibility:
+    /// *skip* leaves the entry alone and *rename* places it beside itself, so only the *overwrite*
+    /// answer has nothing to mean here — which is the one answer this error surfaces for.
+    #[error(
+        "'{path}' is already in this folder — Skip leaves it alone, Rename gives it a new name"
+    )]
+    SamePlace {
+        /// The entry that is already sitting in the destination.
+        path: String,
+    },
+
     /// Paste/extract collision. Go answered **200** with `{"status":"conflict","conflicts":[…]}`
     /// (`api/ops.go`, `paste-conflict.json`); plan §6.2 makes it typed, so the 200 is kept only as
     /// legacy metadata in [`CoreError::status_code`].
@@ -293,6 +305,7 @@ impl CoreError {
             Self::BadRegex { .. } => "bad_regex",
             Self::Empty { .. } => "empty",
             Self::DestInsideSource { .. } => "dest_inside_source",
+            Self::SamePlace { .. } => "same_place",
             Self::Conflict { .. } => "conflict",
             Self::NotADir { .. } => "not_a_directory",
             Self::AlreadyExists { .. } => "already_exists",
@@ -372,6 +385,9 @@ impl CoreError {
             // rode the error return to a 500, which was never the intent of the message.
             Self::Empty { .. } => 400,
             Self::DestInsideSource { .. } => 400,
+            // Same request-shape class as its containment neighbour: a refusal of the user's own
+            // answer, not a machine failure.
+            Self::SamePlace { .. } => 400,
             Self::Conflict { .. } => 200,
             Self::NotADir { .. } => 400,
             Self::AlreadyExists { .. } => 500,
@@ -418,6 +434,7 @@ impl CoreError {
             // that says something about the data on disk and demands an answer.
             Self::Empty { .. }
             | Self::DestInsideSource { .. }
+            | Self::SamePlace { .. }
             | Self::Cancelled
             | Self::IndexNotReady
             | Self::ArchiveModified { .. }
@@ -817,6 +834,18 @@ mod tests {
 
     #[test]
     fn dest_inside_source_is_not_a_conflict() {
+        let e = CoreError::SamePlace {
+            path: "/tree/a".into(),
+        };
+        assert_eq!(e.kind(), "same_place");
+        assert_eq!(e.status_code(), 400);
+        assert!(e.is_expected());
+        assert!(
+            !e.user_message().contains("own source"),
+            "the same-place answer must not lie about containment: {}",
+            e.user_message()
+        );
+
         let e = CoreError::DestInsideSource {
             src: "/tree/a".into(),
             dest: "/tree/a/b".into(),

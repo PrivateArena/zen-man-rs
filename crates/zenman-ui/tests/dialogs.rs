@@ -11,7 +11,7 @@
 //! * the three prompts that already had a home: `NewFolder` → `Session::mkdir` and its file twin
 //!   `NewFile` → `Session::create_file`, the `Chmod` menu row →
 //!   `Session::chmod`, `PermanentDelete` → `Session::delete` behind plan **D6**'s answer;
-//! * the paste-conflict question, asked *before* anything is written, and each of its three answers.
+//! * the paste-conflict question, asked *before* anything is written, and each of its answers.
 //!
 //! The safety property is asserted as an on-disk fact, not as a toast: a cancelled confirm leaves the
 //! file where it was.
@@ -28,7 +28,7 @@ use zenman_core::ops::clipboard::{ClipOp, ClipScope, ClipboardStore};
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::store::config::{LayoutMode, PaneSlot};
 use zenman_ui::app::ZenApp;
-use zenman_ui::dialogs::{Dialog, Prompt};
+use zenman_ui::dialogs::{Confirm, Dialog, Prompt};
 use zenman_ui::keymap::{Chord, Command};
 use zenman_ui::state::{Tab, panes_for};
 use zenman_ui::widgets::toast;
@@ -745,7 +745,7 @@ fn permanent_delete_cancelled_leaves_the_bytes_on_disk() {
 
 // -------------------------------------------------------------------------- paste conflicts
 
-/// `src/dup.txt` onto `dst/dup.txt`, then each of the three answers.
+/// `src/dup.txt` onto `dst/dup.txt`, then the card's answers, one per test.
 fn conflict_scene(tag: &str) -> (Harness<'static, ZenApp>, PathBuf, PathBuf) {
     let root = clean(tag);
     let src = root.join("src");
@@ -810,10 +810,10 @@ fn a_colliding_paste_answered_skip_keeps_the_destination_bytes() {
 }
 
 #[test]
-fn a_colliding_paste_answered_rename_keeps_both_files() {
+fn a_colliding_paste_answered_smart_rename_keeps_both_files() {
     let (mut harness, _src, dst) = conflict_scene("dlg-paste-rename");
     dispatch(&mut harness, PaneSlot::Left, Command::Paste);
-    click(&mut harness, "Rename");
+    click(&mut harness, "Smart rename");
     common::settle_until(&mut harness, "the second copy appears", |_| {
         std::fs::read(dst.join("dup.txt")).is_ok_and(|bytes| bytes == b"existing bytes\n")
             && std::fs::read_dir(&dst).is_ok_and(|entries| entries.count() > 1)
@@ -983,26 +983,264 @@ fn a_colliding_folder_paste_answers_skip_by_touching_neither_tree() {
     );
 }
 
-/// `Rename` on a folder collision means two folders, not one merged one.
+/// `Smart rename` on a folder collision means two folders, not one merged one.
 #[test]
-fn a_colliding_folder_paste_answers_rename_by_keeping_two_folders() {
+fn a_colliding_folder_paste_answers_smart_rename_by_keeping_two_folders() {
     let (mut harness, src, dst) = folder_scene("dlg-fold-rename", ClipOp::Copy, |dst| {
         std::fs::create_dir_all(dst.join("pkg")).expect("pkg");
         std::fs::write(dst.join("pkg/kept.txt"), b"ORIGINAL").expect("kept");
     });
     dispatch(&mut harness, PaneSlot::Left, Command::Paste);
-    click(&mut harness, "Rename");
+    click(&mut harness, "Smart rename");
     // The whole entry count, not one path: the walk's order is its own business, and the shell of
-    // `pkg (1)` appears long before it is full.
+    // `pkg-1` appears long before it is full.
     let wanted = tree_paths(&src.join("pkg")).len();
     common::settle_until(&mut harness, "the second folder is complete", |_| {
-        tree_paths(&dst.join("pkg (1)")).len() == wanted
+        tree_paths(&dst.join("pkg-1")).len() == wanted
     });
     assert!(dst.join("pkg").is_dir(), "the folder that was there stayed");
     assert!(
-        std::fs::read(dst.join("pkg (1)/branch00/top.txt")).is_ok(),
+        std::fs::read(dst.join("pkg-1/branch00/top.txt")).is_ok(),
         "and the incoming one came in beside it, with its own tree inside"
     );
+}
+
+// ---------------------------------------------------------------- same-place paste conflicts
+
+/// `wd/test` queued with `op` while the pane shows `wd` itself — the same-place paste, where the
+/// card must say "here" and the Overwrite answer has nothing to mean.
+fn same_place_scene(tag: &str, op: ClipOp) -> (Harness<'static, ZenApp>, PathBuf) {
+    let wd = clean(tag);
+    std::fs::create_dir_all(wd.join("test")).expect("test");
+    std::fs::write(wd.join("test/inner.txt"), b"inside\n").expect("inner");
+    let session = common::session(tag);
+    session
+        .clipboard_store(&ClipboardStore {
+            op,
+            sources: vec![fs_path(&wd.join("test"))],
+            scope: ClipScope::Selected,
+        })
+        .expect("the clipboard takes the folder");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&wd));
+    (build_harness(app, egui::vec2(1200.0, 800.0)), wd)
+}
+
+/// The open confirm — its question and buttons, read off the state, not the screen.
+fn confirm_of(harness: &Harness<'static, ZenApp>) -> Confirm {
+    match harness.state().dialogs.active() {
+        Some(Dialog::Confirm(confirm)) => confirm.clone(),
+        other => panic!("expected a confirm, found {other:?}"),
+    }
+}
+
+fn confirm_labels(harness: &Harness<'static, ZenApp>) -> Vec<String> {
+    confirm_of(harness)
+        .buttons
+        .iter()
+        .map(|button| button.label.clone())
+        .collect()
+}
+
+fn toast_texts(harness: &Harness<'static, ZenApp>) -> Vec<String> {
+    harness
+        .state()
+        .notices
+        .queued()
+        .iter()
+        .map(|notice| notice.text.clone())
+        .collect()
+}
+
+fn error_toasts(harness: &Harness<'static, ZenApp>) -> Vec<String> {
+    harness
+        .state()
+        .notices
+        .queued()
+        .iter()
+        .filter(|notice| notice.level == toast::Level::Error)
+        .map(|notice| notice.text.clone())
+        .collect()
+}
+
+#[test]
+fn a_same_place_paste_asks_a_here_question_and_offers_no_overwrite() {
+    let (mut harness, wd) = same_place_scene("dlg-here-card", ClipOp::Cut);
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    assert!(
+        dialog_open(&harness),
+        "pasting a folder into its own folder is asked about"
+    );
+    let card = confirm_of(&harness);
+    assert!(
+        card.question.contains("already here"),
+        "the entry is *here*, not merely there: {:?}",
+        card.question
+    );
+    assert_eq!(
+        card.buttons
+            .iter()
+            .map(|button| button.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Skip", "Smart rename", "Rename…", "Cancel"],
+        "the same-place card has no Overwrite button: there is nothing to overwrite"
+    );
+    assert!(
+        wd.join("test").is_dir(),
+        "and opening the question moved nothing"
+    );
+}
+
+#[test]
+fn a_same_place_paste_answered_skip_leaves_the_folder_and_says_it_was_here() {
+    let (mut harness, wd) = same_place_scene("dlg-here-skip", ClipOp::Cut);
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Skip");
+    // Core's count line stays silent about *why*; the shell's SamePlace sentence may not.
+    common::settle_until(&mut harness, "the honest skip line arrives", |h| {
+        toast_texts(h)
+            .iter()
+            .any(|text| text.contains("already here"))
+    });
+    assert!(!dialog_open(&harness), "the question was answered");
+    assert!(
+        wd.join("test").is_dir() && wd.join("test/inner.txt").is_file(),
+        "Skip leaves the folder exactly where it is"
+    );
+    let errors = error_toasts(&harness);
+    assert!(
+        errors.is_empty(),
+        "a same-place skip is an outcome, not an error: {errors:?}"
+    );
+}
+
+#[test]
+fn a_same_place_cut_answered_smart_rename_lands_beside_itself() {
+    let (mut harness, wd) = same_place_scene("dlg-here-rename-cut", ClipOp::Cut);
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Smart rename");
+    common::settle_until(&mut harness, "test-1 exists and test is gone", |_| {
+        wd.join("test-1").is_dir() && !wd.join("test").exists()
+    });
+    assert_eq!(
+        std::fs::read(wd.join("test-1/inner.txt")).expect("readable"),
+        b"inside\n",
+        "the tree arrived with its folder — a cut renamed in place"
+    );
+}
+
+#[test]
+fn a_same_place_copy_answered_smart_rename_keeps_the_original_too() {
+    let (mut harness, wd) = same_place_scene("dlg-here-rename-copy", ClipOp::Copy);
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Smart rename");
+    common::settle_until(&mut harness, "the duplicate appears", |_| {
+        wd.join("test-1").is_dir()
+    });
+    assert!(wd.join("test").is_dir(), "a copy keeps what it copied");
+    assert!(wd.join("test-1").is_dir());
+}
+
+/// A real collision — the destination holds its own `pkg`: the card's `Rename…` opens the name
+/// dialog prefilled with the first free suffixed name, and the typed name is what lands.
+#[test]
+fn the_conflict_rename_answer_asks_a_name_and_pastes_under_it() {
+    let (mut harness, src, dst) = folder_scene("dlg-rename-flow", ClipOp::Cut, |dst| {
+        std::fs::create_dir_all(dst.join("pkg")).expect("pkg");
+    });
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Rename…");
+    let opened = prompt(&harness);
+    assert_eq!(opened.title, "Rename and paste");
+    assert_eq!(opened.ok_label, "Paste");
+    assert_eq!(
+        opened.buffer, "pkg-1",
+        "prefilled with the first free suffixed name the engine can offer"
+    );
+    edit_prompt(&mut harness, "renamed-folder");
+    click(&mut harness, "Paste");
+    common::settle_until(
+        &mut harness,
+        "the folder lands under the typed name",
+        |_| dst.join("renamed-folder").is_dir(),
+    );
+    assert!(
+        std::fs::read(dst.join("renamed-folder/branch00/top.txt")).is_ok(),
+        "the whole tree went under the typed name"
+    );
+    assert!(!src.join("pkg").exists(), "a cut carries its source away");
+    assert!(
+        !dst.join("pkg-1").exists(),
+        "the prefill is an offer, not a second result"
+    );
+}
+
+#[test]
+fn the_conflict_rename_prompt_refuses_a_name_the_folder_already_holds() {
+    let (mut harness, src, dst) = folder_scene("dlg-rename-dupe", ClipOp::Cut, |dst| {
+        std::fs::create_dir_all(dst.join("pkg")).expect("pkg");
+    });
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    click(&mut harness, "Rename…");
+    edit_prompt(&mut harness, "pkg");
+    click(&mut harness, "Paste");
+    assert!(
+        dialog_open(&harness),
+        "a taken name does not close the prompt: it stays with the refusal"
+    );
+    assert!(
+        prompt(&harness)
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("is already in this folder"),
+        "the refusal names the folder's own reason: {:?}",
+        prompt(&harness).error
+    );
+    assert!(
+        src.join("pkg").is_dir() && dst.join("pkg").is_dir(),
+        "and nothing was pasted while the dialog is open"
+    );
+    assert!(
+        !dst.join("pkg-1").exists(),
+        "nor was anything renamed behind it"
+    );
+}
+
+#[test]
+fn several_collisions_hide_the_typed_rename_and_smart_rename_covers_them_all() {
+    let root = clean("dlg-multi-dupe");
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    for name in ["a", "b"] {
+        std::fs::write(src.join(name), b"incoming\n").expect("src file");
+        std::fs::write(dst.join(name), b"existing\n").expect("dst file");
+    }
+    let session = common::session("dlg-multi-dupe");
+    session
+        .clipboard_store(&ClipboardStore {
+            op: ClipOp::Copy,
+            sources: vec![fs_path(&src.join("a")), fs_path(&src.join("b"))],
+            scope: ClipScope::Selected,
+        })
+        .expect("the clipboard takes both files");
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&dst));
+    let mut harness = build_harness(app, egui::vec2(1200.0, 800.0));
+    dispatch(&mut harness, PaneSlot::Left, Command::Paste);
+    let labels = confirm_labels(&harness);
+    assert!(
+        !labels.iter().any(|label| label.starts_with("Rename")),
+        "one typed name cannot answer two collisions: {labels:?}"
+    );
+    click(&mut harness, "Smart rename");
+    common::settle_until(&mut harness, "both duplicates arrive", |_| {
+        dst.join("a-1").is_file() && dst.join("b-1").is_file()
+    });
 }
 
 /// The pre-flight is asked of the engine, not of a listing: a destination no pane has ever read still

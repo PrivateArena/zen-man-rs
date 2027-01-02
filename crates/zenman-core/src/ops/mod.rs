@@ -78,7 +78,7 @@ use crate::path::AbsPath;
 /// [`r#move::move_item`] — the reason the policy is not a boolean on the copy helper: Go's `copyFile`
 /// silently skipped an existing destination (`api/ops.go:648-651`, ledger #9) while `moveItem` errored
 /// (`api/ops.go:716-720`, ledger #10), and a paste that mixed the two reported both as success.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConflictPolicy {
     /// Leave the existing destination alone and report the item as skipped. Go's `copyFile`, made loud
     /// (plan F12): the skip is a value in the report, never an absent entry.
@@ -87,8 +87,13 @@ pub enum ConflictPolicy {
     /// delete — see [`ConflictDecision::Merge`] — because Go merged too (`api/ops.go:683` `MkdirAll`).
     /// It is the only policy that merges: the other two keep the existing folder whole.
     Overwrite,
-    /// Keep both: place the item under a fresh name (`name (1)`, `name (2)`, …).
+    /// Keep both: place the item under a fresh name (`name-1`, `name-2`, …) chosen by
+    /// [`unique_target`].
     Rename,
+    /// Keep both under the **name the user typed** (brief C's fourth answer: the conflict card's
+    /// custom-rename field). [`ConflictPolicy::decide`] re-validates it against the race — a taken or
+    /// illegal name is an error the caller shows, never a silent clobber.
+    RenameTo(String),
 }
 
 impl ConflictPolicy {
@@ -102,17 +107,23 @@ impl ConflictPolicy {
     ///
     /// Go merged a directory onto a directory whatever the client answered (`api/ops.go:730-735`,
     /// `:683`), which is why a cut that met an existing folder could be neither skipped nor renamed out
-    /// of a half-merged pair; the deviation is ledger row 19 of `docs/contracts.md`. The three answers
+    /// of a half-merged pair; the deviation is ledger row 19 of `docs/contracts.md`. The four answers
     /// now match the words the shell prints on its conflict card: *Skip* keeps what is there and writes
-    /// nothing, *Rename* keeps both by naming the incoming folder `name (1)`, *Overwrite* folds the two
-    /// trees together.
+    /// nothing, *Rename* keeps both by naming the incoming folder `name-1`, *RenameTo* keeps both under
+    /// the typed name, *Overwrite* folds the two trees together.
     ///
-    /// `Err` only for the case no policy can answer — [`ConflictPolicy::Rename`] finding no free name
-    /// within [`MAX_RENAME_ATTEMPTS`].
+    /// `Err` for the two cases no policy can answer: [`ConflictPolicy::Rename`] finding no free name
+    /// within [`MAX_RENAME_ATTEMPTS`], and [`ConflictPolicy::RenameTo`] finding the typed name itself
+    /// taken (a race the UI could not have validated against) — [`CoreError::Conflict`] naming it.
     ///
     /// # Errors
-    /// [`CoreError::CapacityExceeded`] when every generated name is taken.
-    pub fn decide(self, src_is_dir: bool, target: &AbsPath) -> Result<ConflictDecision, CoreError> {
+    /// [`CoreError::CapacityExceeded`] when every generated name is taken, [`CoreError::Conflict`] when
+    /// the typed name is taken, whatever [`AbsPath::join`] reports for an illegal typed name.
+    pub fn decide(
+        &self,
+        src_is_dir: bool,
+        target: &AbsPath,
+    ) -> Result<ConflictDecision, CoreError> {
         let existing = std::fs::symlink_metadata(target.as_path());
         let Ok(meta) = existing else {
             // Nothing there (or nothing knowable there): a later `create`/`rename` produces the real
@@ -124,6 +135,24 @@ impl ConflictPolicy {
             Self::SkipExisting => Ok(ConflictDecision::Skip),
             Self::Overwrite => Ok(ConflictDecision::Proceed),
             Self::Rename => Ok(ConflictDecision::Rename(unique_target(target)?)),
+            Self::RenameTo(name) => {
+                let dir = target.parent().ok_or_else(|| CoreError::InvalidPath {
+                    raw: target.to_string_lossy(),
+                    reason: crate::error::PathReject::Empty,
+                })?;
+                // `join` is the name validator: a slash or a `..` component fails there, in core,
+                // whatever the UI's own field check said.
+                let candidate = dir.join(name.as_str())?;
+                if std::fs::symlink_metadata(candidate.as_path()).is_ok() {
+                    // Race-safe: the UI validated, the engine re-checks, and a name that got taken
+                    // in between comes back as the conflict the card can re-answer.
+                    return Err(CoreError::Conflict {
+                        conflicts: vec![name.clone()],
+                        dest: dir.to_string_lossy(),
+                    });
+                }
+                Ok(ConflictDecision::Rename(candidate))
+            }
         }
     }
 }
@@ -137,14 +166,24 @@ pub enum ConflictDecision {
     Merge,
     /// The destination is taken and the policy is [`ConflictPolicy::SkipExisting`].
     Skip,
-    /// The destination is taken and the policy is [`ConflictPolicy::Rename`]; the payload is the new path.
+    /// The destination is taken and the policy is [`ConflictPolicy::Rename`]/[`ConflictPolicy::RenameTo`];
+    /// the payload is the new path.
     Rename(AbsPath),
 }
 
-/// How many `name (n)` candidates [`unique_target`] tries before giving up.
+/// How many `name-n` candidates [`unique_target`] tries before giving up.
 pub const MAX_RENAME_ATTEMPTS: usize = 1000;
 
-/// The first free sibling of `taken`: `a.txt` → `a (1).txt`, `.hidden` → `.hidden (1)`.
+/// Split a name the way the rename scheme suffixes: the split point is the last `.` that is not the
+/// first character, so a dotfile keeps its whole name as the stem.
+fn rename_split(name: &str) -> (&str, &str) {
+    match name.rfind('.').filter(|i| *i > 0) {
+        Some(i) => name.split_at(i),
+        None => (name, ""),
+    }
+}
+
+/// The first free sibling of `taken`: `a.txt` → `a-1.txt`, `.hidden` → `.hidden-1`.
 ///
 /// The split point is the last `.` that is not the first character, so a dotfile keeps its whole name as
 /// the stem (Go had no equivalent — it had no rename policy at all).
@@ -160,13 +199,9 @@ pub fn unique_target(taken: &AbsPath) -> Result<AbsPath, CoreError> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dot = name.rfind('.').filter(|i| *i > 0);
-    let (stem, ext) = match dot {
-        Some(i) => name.split_at(i),
-        None => (name.as_str(), ""),
-    };
+    let (stem, ext) = rename_split(&name);
     for n in 1..=MAX_RENAME_ATTEMPTS {
-        let candidate = dir.join(&format!("{stem} ({n}){ext}"))?;
+        let candidate = dir.join(&format!("{stem}-{n}{ext}"))?;
         if std::fs::symlink_metadata(candidate.as_path()).is_err() {
             return Ok(candidate);
         }
@@ -175,6 +210,28 @@ pub fn unique_target(taken: &AbsPath) -> Result<AbsPath, CoreError> {
         what: "rename-policy attempts",
         limit: MAX_RENAME_ATTEMPTS,
     })
+}
+
+/// The first free `name-N` sibling in `dir` for the whole name `stem_with_ext` — suffixed **even when
+/// `name` itself is free**, which is what makes it the prefill helper the rename dialog shows before
+/// the user types (the dialog offers a *new* name; the bare name is not an offer).
+///
+/// The probe loop mirrors [`unique_target`]'s candidate builder. `None` after [`MAX_RENAME_ATTEMPTS`]
+/// taken candidates (or for a name no candidate could be joined under).
+#[must_use]
+pub fn first_suffixed_free(dir: &AbsPath, stem_with_ext: &str) -> Option<String> {
+    let (stem, ext) = rename_split(stem_with_ext);
+    for n in 1..=MAX_RENAME_ATTEMPTS {
+        let Ok(candidate) = dir.join(&format!("{stem}-{n}{ext}")) else {
+            return None;
+        };
+        if std::fs::symlink_metadata(candidate.as_path()).is_err() {
+            return candidate
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 /// The progress channel an `ops` walk reports into.

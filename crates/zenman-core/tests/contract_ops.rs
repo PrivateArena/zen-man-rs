@@ -43,7 +43,7 @@ use zenman_core::ops::r#move::{MoveFs, OsMoveFs};
 use zenman_core::ops::paste::{
     self, PasteMode, PasteOutcome, PasteReport, PasteReq, SkipReason, TRACK_ENTRIES_CAP,
 };
-use zenman_core::ops::{ConflictPolicy, ProgressSink};
+use zenman_core::ops::{ConflictPolicy, ProgressSink, first_suffixed_free, unique_target};
 use zenman_core::path::{AbsPath, FsPath};
 use zenman_core::platform::default_env;
 use zenman_core::session::{Origin, Receipt, Session, SessionPaths};
@@ -559,7 +559,7 @@ fn each_collision_policy_answers_a_taken_name() {
             sources: vec![FsPath::from_abs(source.clone())],
             dest,
             mode: PasteMode::Copy,
-            policy,
+            policy: policy.clone(),
         };
         let (job, _o) = started(&mut session, &req);
         let (report, _ev) = wait_paste(&mut session, job);
@@ -583,7 +583,7 @@ fn each_collision_policy_answers_a_taken_name() {
             }
             ConflictPolicy::Rename => {
                 assert_eq!(read(&taken), b"ORIGINAL", "nothing was clobbered");
-                let renamed = root.join(format!("dest-{n}/f (1).txt"));
+                let renamed = root.join(format!("dest-{n}/f-1.txt"));
                 assert_eq!(read(&renamed), b"fresh", "and both names now exist");
                 assert_eq!(
                     report.outcomes[0],
@@ -594,6 +594,8 @@ fn each_collision_policy_answers_a_taken_name() {
                     "the report names the path that was actually used"
                 );
             }
+            // The typed answer has its own suite below; this table never feeds it here.
+            ConflictPolicy::RenameTo(_) => unreachable!("not in the loop table"),
         }
     }
     let _ = remove_tree(&root);
@@ -654,6 +656,380 @@ fn the_guard_refuses_a_paste_into_itself_and_reports_a_partial() {
         "the rest of the selection still pasted"
     );
     assert!(exists(&root.join("project/build/loose.txt")));
+    let _ = remove_tree(&root);
+}
+
+// ---------------------------------------------------------------- same-place paste (brief C)
+
+/// Pasting a selection back into the folder it came from is not a containment error — the entry is
+/// already *here*, and Skip/Rename can both answer it. A cut answered `SkipExisting` reports an
+/// honest skip: no error, no write, no record.
+#[test]
+fn a_same_place_cut_skip_is_an_honest_skip_not_an_error() {
+    let root = temp_dir("same-place-cut-skip");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let (job, _o) = started(
+        &mut session,
+        &paste_req(vec![test.clone()], here.clone(), PasteMode::Cut),
+    );
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(
+        report.summary(),
+        "0 placed, 1 skipped, 0 failed",
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        report.outcomes[0],
+        PasteOutcome::Skipped {
+            source: FsPath::from_abs(test.clone()),
+            target: test.clone(),
+            reason: SkipReason::SamePlace,
+        },
+        "the skip names itself as the same-place one"
+    );
+    assert!(
+        report.rejected.is_empty(),
+        "the row was rescued into the walk, not refused: {:?}",
+        report.rejected
+    );
+    assert!(report.log_id.is_none(), "nothing landed, nothing recorded");
+    assert_eq!(
+        read(&root.join("here/test/inside.txt")),
+        b"i",
+        "the source tree is untouched"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// The copy half of the same answer: a `SkipExisting` paste of a folder into its own parent leaves
+/// both trees exactly as they were and says so per source.
+#[test]
+fn a_same_place_copy_skip_touches_neither_tree() {
+    let root = temp_dir("same-place-copy-skip");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let (job, _o) = started(
+        &mut session,
+        &paste_req(vec![test.clone()], here.clone(), PasteMode::Copy),
+    );
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "0 placed, 1 skipped, 0 failed");
+    assert!(matches!(
+        report.outcomes[0],
+        PasteOutcome::Skipped {
+            reason: SkipReason::SamePlace,
+            ..
+        }
+    ));
+    assert!(report.log_id.is_none());
+    assert_eq!(read(&root.join("here/test/inside.txt")), b"i");
+    assert!(
+        !exists(&root.join("here/test-1")),
+        "a skip invents no second tree"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// `Rename` on a same-place cut is a rename-in-place: the folder lands at `test-1` beside the name
+/// it already had. And because a revert could never recompute that name from `(source, dest)`, the
+/// placement stays **out of the undo log** (the `recomputable` rule of `PasteReport::log_entry`).
+#[test]
+fn a_same_place_cut_rename_is_a_rename_in_place_and_stays_out_of_the_log() {
+    let root = temp_dir("same-place-cut-rename");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let mut req = paste_req(vec![test.clone()], here.clone(), PasteMode::Cut);
+    req.policy = ConflictPolicy::Rename;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
+    assert_eq!(
+        report.placed()[0].1,
+        &here.join("test-1").expect("joined"),
+        "the report names the path that was actually used"
+    );
+    assert!(!exists(&root.join("here/test")), "the cut moved it");
+    assert_eq!(read(&root.join("here/test-1/inside.txt")), b"i");
+    assert!(
+        report.log_id.is_none(),
+        "a same-place rename placement logs nothing: {:?}",
+        report.outcomes
+    );
+    let _ = remove_tree(&root);
+}
+
+/// The branch the guard used to be the only thing standing in front of: `move_item`'s Overwrite
+/// pre-delete removes the destination before renaming a **file**, and here the destination *is* the
+/// source. Only `Overwrite` reaches that branch, and `Overwrite` never rescues — a same-place file
+/// cut answered `Rename` proves it by keeping its bytes at `f-1.txt`.
+#[test]
+fn a_same_place_file_cut_rename_never_pre_deletes_its_source() {
+    let root = temp_dir("same-place-file-rename");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let f = write(&root.join("here/f.txt"), b"payload");
+    let mut req = paste_req(vec![f.clone()], here.clone(), PasteMode::Cut);
+    req.policy = ConflictPolicy::Rename;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
+    assert_eq!(read(&root.join("here/f-1.txt")), b"payload");
+    assert!(
+        !exists(&root.join("here/f.txt")),
+        "it is a move, not a copy"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// The copy half: both trees survive — `test` where it was, `test-1` as the fresh placement.
+#[test]
+fn a_same_place_copy_rename_keeps_both_names() {
+    let root = temp_dir("same-place-copy-rename");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let mut req = paste_req(vec![test.clone()], here.clone(), PasteMode::Copy);
+    req.policy = ConflictPolicy::Rename;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
+    assert_eq!(
+        read(&root.join("here/test/inside.txt")),
+        b"i",
+        "a copy leaves its source"
+    );
+    assert_eq!(read(&root.join("here/test-1/inside.txt")), b"i");
+    let _ = remove_tree(&root);
+}
+
+/// `Overwrite` is the one answer with nothing to mean here — and the only one that still refuses.
+/// The refusal is the new `SamePlace` kind, not the containment lie ("inside its own source" was
+/// false: the paths were equal).
+#[test]
+fn a_same_place_overwrite_is_a_typed_same_place_refusal() {
+    let root = temp_dir("same-place-overwrite");
+    let session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let mut req = paste_req(vec![test.clone()], here.clone(), PasteMode::Cut);
+    req.policy = ConflictPolicy::Overwrite;
+    let origin = session.next_origin();
+    let err = session
+        .paste(&req, origin)
+        .expect_err("overwriting a thing into itself is refused");
+    assert!(
+        matches!(&err, CoreError::SamePlace { path } if *path == test.to_string_lossy()),
+        "typed, naming the entry that is already here: {err:?}"
+    );
+    assert_eq!(err.kind(), "same_place");
+    assert_eq!(err.status_code(), 400);
+    assert!(err.is_expected());
+    assert!(
+        !err.user_message().contains("own source"),
+        "it is not *inside* anything: {}",
+        err.user_message()
+    );
+    assert!(session.jobs().is_empty(), "a refused paste spawns no job");
+    assert_eq!(
+        read(&root.join("here/test/inside.txt")),
+        b"i",
+        "and nothing was touched"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// The typed answer (`RenameTo`): land as the name the user wrote — or, when that name is taken
+/// too, a per-source `Conflict` naming it (the engine re-checks what the UI validated).
+#[test]
+fn a_same_place_paste_honours_a_typed_rename_and_refuses_a_taken_one() {
+    let root = temp_dir("same-place-renameto");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let mut req = paste_req(vec![test.clone()], here.clone(), PasteMode::Cut);
+    req.policy = ConflictPolicy::RenameTo("renamed".to_string());
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "1 placed, 0 skipped, 0 failed");
+    assert_eq!(
+        report.placed()[0].1,
+        &here.join("renamed").expect("joined"),
+        "the typed name is honoured"
+    );
+    assert!(!exists(&root.join("here/test")));
+    assert_eq!(read(&root.join("here/renamed/inside.txt")), b"i");
+
+    // The race case: the typed name was taken after the UI validated (or the UI was never asked).
+    let other = mkdir(&root.join("here/other"));
+    write(&root.join("here/other/inner.txt"), b"j");
+    write(&root.join("here/taken"), b"mine");
+    let mut req = paste_req(vec![other.clone()], here.clone(), PasteMode::Cut);
+    req.policy = ConflictPolicy::RenameTo("taken".to_string());
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "0 placed, 0 skipped, 1 failed");
+    let (failed_source, err) = report.failed()[0];
+    assert_eq!(failed_source, &FsPath::from_abs(other.clone()));
+    assert_eq!(err.kind(), "conflict");
+    assert!(
+        matches!(err, CoreError::Conflict { conflicts, .. } if conflicts == &["taken".to_string()]),
+        "the error names the taken candidate: {err:?}"
+    );
+    assert!(
+        exists(&root.join("here/other")),
+        "the refusal wrote nothing: the source stays whole"
+    );
+    assert_eq!(
+        read(&root.join("here/taken")),
+        b"mine",
+        "and so does the occupant"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// A selection that is half same-place and half movable is an ordinary partial paste: the movable
+/// one lands, the same-place one becomes `name-1`, nothing errors.
+#[test]
+fn a_mixed_selection_lands_the_movable_one_and_renames_the_same_place_one() {
+    let root = temp_dir("same-place-mixed");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = mkdir(&root.join("here/test"));
+    write(&root.join("here/test/inside.txt"), b"i");
+    let loose = write(&root.join("loose.txt"), b"y");
+    let mut req = paste_req(
+        vec![test.clone(), loose.clone()],
+        here.clone(),
+        PasteMode::Cut,
+    );
+    req.policy = ConflictPolicy::Rename;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert!(report.failed().is_empty(), "{:?}", report.outcomes);
+    assert_eq!(report.summary(), "2 placed, 0 skipped, 0 failed");
+    assert_eq!(read(&root.join("here/test-1/inside.txt")), b"i");
+    assert_eq!(
+        read(&root.join("here/loose.txt")),
+        b"y",
+        "the movable one kept its name"
+    );
+    assert!(!exists(&root.join("loose.txt")), "the cut moved it");
+    assert!(
+        !exists(&root.join("here/test")),
+        "and renamed the other in place"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// `Link` runs the same policy check, so the same rules hold: `SkipExisting` skips with the honest
+/// reason, `Rename` links beside the source instead of onto it.
+#[test]
+fn a_same_place_link_paste_skips_or_links_beside_the_source() {
+    let root = temp_dir("same-place-link");
+    let mut session = open_session(&root);
+    let here = mkdir(&root.join("here"));
+    let test = write(&root.join("here/test"), b"t");
+    let (job, _o) = started(
+        &mut session,
+        &paste_req(vec![test.clone()], here.clone(), PasteMode::Link),
+    );
+    let (report, _ev) = wait_paste(&mut session, job);
+    assert_eq!(report.summary(), "0 placed, 1 skipped, 0 failed");
+    assert!(matches!(
+        report.outcomes[0],
+        PasteOutcome::Skipped {
+            reason: SkipReason::SamePlace,
+            ..
+        }
+    ));
+
+    let mut req = paste_req(vec![test.clone()], here.clone(), PasteMode::Link);
+    req.policy = ConflictPolicy::Rename;
+    let (job, _o) = started(&mut session, &req);
+    let (report, _ev) = wait_paste(&mut session, job);
+    if !report.placed_any() {
+        println!(
+            "SKIPPED: this platform refuses symlinks: {:?}",
+            report.outcomes
+        );
+        let _ = remove_tree(&root);
+        return;
+    }
+    let link = here.join("test-1").expect("joined");
+    assert_eq!(report.placed()[0].1, &link);
+    assert!(
+        fs::symlink_metadata(link.as_path())
+            .expect("the link exists")
+            .file_type()
+            .is_symlink(),
+        "the link landed beside the source, not on top of it"
+    );
+    assert_eq!(
+        read(&root.join("here/test")),
+        b"t",
+        "and the source is untouched"
+    );
+    let _ = remove_tree(&root);
+}
+
+/// The scheme itself, probed through both public seams: `name-N` before the extension, a dotfile
+/// keeping its whole name as the stem, a nameless-of-extension entry taking the suffix whole.
+#[test]
+fn the_rename_scheme_is_dash_n_for_both_probes() {
+    let root = temp_dir("rename-scheme");
+    let dir = mkdir(&root.join("d"));
+    let joined = |name: &str| dir.join(name).expect("joined");
+    // `a.txt` taken, `a-1.txt` free → `a-1.txt`; taken too → `a-2.txt`.
+    write(&root.join("d/a.txt"), b"");
+    assert_eq!(
+        unique_target(&joined("a.txt")).expect("a free name"),
+        joined("a-1.txt")
+    );
+    write(&root.join("d/a-1.txt"), b"");
+    assert_eq!(
+        unique_target(&joined("a.txt")).expect("the next one"),
+        joined("a-2.txt")
+    );
+    // A dotfile keeps its whole name: `.hidden` → `.hidden-1`.
+    write(&root.join("d/.hidden"), b"");
+    assert_eq!(
+        unique_target(&joined(".hidden")).expect("a free name"),
+        joined(".hidden-1")
+    );
+    // A directory with no extension: `test` → `test-1`.
+    mkdir(&root.join("d/test"));
+    assert_eq!(
+        unique_target(&joined("test")).expect("a free name"),
+        joined("test-1")
+    );
+    // The prefill probe answers suffixed even when the bare name is free, and steps over taken
+    // candidates exactly like `unique_target`.
+    assert_eq!(
+        first_suffixed_free(&dir, "fresh.txt").as_deref(),
+        Some("fresh-1.txt"),
+        "suffixed even though `fresh.txt` itself is free"
+    );
+    write(&root.join("d/fresh-1.txt"), b"");
+    assert_eq!(
+        first_suffixed_free(&dir, "fresh.txt").as_deref(),
+        Some("fresh-2.txt")
+    );
+    assert_eq!(
+        first_suffixed_free(&dir, ".hidden").as_deref(),
+        Some(".hidden-1"),
+        "the dotfile rule is the same one"
+    );
     let _ = remove_tree(&root);
 }
 
@@ -827,7 +1203,7 @@ fn a_folder_collision_answers_each_policy_the_way_the_card_words_it() {
         "and it did not gain a file behind the user's back"
     );
     assert!(
-        exists(&root.join("dest/src (1)/new.txt")),
+        exists(&root.join("dest/src-1/new.txt")),
         "the incoming folder landed next to it under its own name"
     );
     assert!(
@@ -2062,7 +2438,7 @@ fn rename_answers_a_taken_name_by_policy() {
     assert_eq!(read(&root.join("tree/new-name.txt")), b"payload");
     assert!(!exists(&root.join("tree/old-name.txt")));
 
-    // Rename: both survive, under `name (1).txt`.
+    // Rename: both survive, under `name-1.txt`.
     let third = write(&root.join("tree/third.txt"), b"third");
     let mut req = RenameReq::one(third.clone(), "new-name.txt");
     req.policy = ConflictPolicy::Rename;
@@ -2074,7 +2450,7 @@ fn rename_answers_a_taken_name_by_policy() {
         to.file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .as_deref(),
-        Some("new-name (1).txt")
+        Some("new-name-1.txt")
     );
     assert!(
         exists(&root.join("tree/new-name.txt")),
@@ -2092,7 +2468,7 @@ fn rename_answers_a_taken_name_by_policy() {
         "sources are the *old* paths"
     );
     assert_eq!(record.dest, "", "Go logged no dest for a rename");
-    assert_eq!(record.name, "new-name (1).txt");
+    assert_eq!(record.name, "new-name-1.txt");
     assert!(record.is_reversible(), "`rename` is one of the five");
     let _ = remove_tree(&root);
 }
@@ -3566,7 +3942,7 @@ fn a_cross_device_move_onto_a_file_rolls_back_only_its_own_work() {
 /// the user's files in it. Naming either would let Undo delete the wrong tree.
 #[test]
 fn an_undo_record_leaves_out_a_placement_a_revert_could_not_find() {
-    // Rename: the copy landed at `dst/pkg (1)`; `dst/pkg` was there first.
+    // Rename: the copy landed at `dst/pkg-1`; `dst/pkg` was there first.
     let root = temp_dir("undo-rename");
     let mut session = open_session(&root);
     let src = mkdir(&root.join("src"));
@@ -3582,7 +3958,7 @@ fn an_undo_record_leaves_out_a_placement_a_revert_could_not_find() {
     let (job, _o) = started(&mut session, &req);
     let (report, _ev) = wait_paste(&mut session, job);
     assert!(
-        exists(&root.join("dst/pkg (1)/new.txt")),
+        exists(&root.join("dst/pkg-1/new.txt")),
         "the incoming folder landed under its second name"
     );
     assert!(

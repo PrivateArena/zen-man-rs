@@ -38,7 +38,7 @@
 //! * Go's `applyBatchRename` refused to apply *anything* while one row conflicted (`:139-144`). That is
 //!   kept as [`ConflictPolicy::SkipExisting`] behaviour — the conflicting rows are reported, never
 //!   silently dropped — and [`ConflictPolicy::Rename`] adds the **second pass** Go never had: the row gets
-//!   a `(2)`-style suffix computed against the same in-memory name set, so two rows racing for one name
+//!   a `-1`-style suffix computed against the same in-memory name set, so two rows racing for one name
 //!   rename to two names instead of the second clobbering the first (`os.Rename` would have, silently, on
 //!   POSIX).
 //! * the regex dialect is **this module's [`pattern`] engine**, not JavaScript's: there is no regex crate
@@ -503,7 +503,7 @@ fn counter_token(inner: &str, counter: i64) -> Option<String> {
 
 /// The rows a batch apply will submit: `(source, new name)`, in selection order, unchanged rows left out.
 ///
-/// With [`ConflictPolicy::Rename`] a conflicting row is given the first free `(2)`-style suffix computed
+/// With [`ConflictPolicy::Rename`] a conflicting row is given the first free `-n`-style suffix computed
 /// against the *same* in-memory name set, which is what makes two rows racing for one name a
 /// deterministic pair rather than a clobber.
 #[must_use]
@@ -542,13 +542,13 @@ pub fn apply_request(
     (req, skipped)
 }
 
-/// `name (2)`, `name (3)`, … before the extension, against `taken` (and inserting the winner). The
+/// `name-1`, `name-2`, … before the extension, against `taken` (and inserting the winner). The
 /// in-memory twin of [`crate::ops::unique_target`], which cannot see the other rows of this batch.
 fn disambiguate(taken: &mut HashSet<String>, name: &str, is_dir: bool) -> String {
     let (stem, ext) = split_name(name, is_dir);
-    let mut n = 2_u32;
+    let mut n = 1_u32;
     let candidate = loop {
-        let candidate = format!("{stem} ({n}){ext}");
+        let candidate = format!("{stem}-{n}{ext}");
         if !taken.contains(&candidate) {
             break candidate;
         }
@@ -1638,7 +1638,7 @@ mod tests {
         assert!(skipped.is_empty());
         assert_eq!(
             req.target.names().join(","),
-            "bb.txt,bb (2).txt",
+            "bb.txt,bb-1.txt",
             "deterministic order, no clobber"
         );
         let (skip_req, skip_skipped) =

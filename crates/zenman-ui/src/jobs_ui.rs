@@ -350,6 +350,16 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                     {
                         notices.push((toast::Level::Success, outcome.summary));
                     }
+                    // Core's amber line counts what did not arrive ("0 placed, 1 skipped") but
+                    // cannot say why. When the skips are brief C's `SamePlace` ones — the entry
+                    // already sitting in the folder it was pasted into — add the honest sentence,
+                    // named off the report's own skipped-outcome reasons.
+                    if half_done
+                        && let zenman_core::events::JobPayload::Paste(report) = &payload
+                        && let Some(words) = same_place_words(report)
+                    {
+                        notices.push((toast::Level::Info, words));
+                    }
                 }
                 JobStatus::Partial => {
                     notices.push((toast::Level::Warning, outcome.summary));
@@ -461,6 +471,53 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
         }
     }
     notices
+}
+
+/// The honest sentence for a paste report whose skips were sources already sitting in the
+/// destination ([`SkipReason::SamePlace`](zenman_core::ops::paste::SkipReason::SamePlace)):
+/// "'test' is already here — nothing was pasted", or "… — it was left alone" when the same
+/// paste also placed others. `None` when nothing was skipped for that reason (the generic
+/// count line is then the whole story).
+fn same_place_words(report: &zenman_core::ops::paste::PasteReport) -> Option<String> {
+    use zenman_core::ops::paste::{PasteOutcome, SkipReason};
+    let names: Vec<String> = report
+        .outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            PasteOutcome::Skipped {
+                source,
+                reason: SkipReason::SamePlace,
+                ..
+            } => Some(
+                source
+                    .rel()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let listed = names
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (verb, pronoun) = if names.len() == 1 {
+        ("is", "it was")
+    } else {
+        ("are", "they were")
+    };
+    let tail = if report.placed_any() {
+        format!("{pronoun} left alone")
+    } else {
+        "nothing was pasted".to_string()
+    };
+    Some(format!("{listed} {verb} already here — {tail}"))
 }
 
 /// Ask the engine whether the loop must stay alive, and say for how long (plan F14).

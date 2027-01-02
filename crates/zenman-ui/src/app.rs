@@ -26,6 +26,7 @@ use zenman_core::ops::chmod::ChmodReq;
 use zenman_core::ops::clipboard::{ClipOp, ClipScope, ClipboardStore};
 use zenman_core::ops::create_file::CreateFileReq;
 use zenman_core::ops::delete::{DeleteMode, DeleteReq, SizeHint};
+use zenman_core::ops::first_suffixed_free;
 use zenman_core::ops::mkdir::MkdirReq;
 use zenman_core::ops::paste::{Collision, PasteMode, PasteReq};
 use zenman_core::ops::rename::RenameReq;
@@ -2015,6 +2016,9 @@ impl ZenApp {
         // engine, so the size answer and the extract progress are collected here).
         crate::dialogs::properties::tick(self);
         crate::dialogs::extract::tick(self);
+        // The paste-rename card's "is this name taken?" list, re-asked of the engine once per
+        // frame and before the draw pass that validates the field (the card may not stat).
+        self.refresh_paste_rename_taken();
         // Transfer Center M0: the paste panels poll the slots `JobsUi::tick` just refreshed, in
         // the same beat the extract panels poll theirs.
         crate::panels::transfer::tick(self, ctx);
@@ -4930,13 +4934,18 @@ impl ZenApp {
     }
 
     /// Go's paste conflict (`context-menu.js:306` / `:379`) was a two-way *merge* `confirm`; the port
-    /// asks the three-way question core can actually answer, in Go's wording, and re-runs the paste
+    /// asks the question core can actually answer, in Go's wording, and re-runs the paste
     /// with the chosen [`ConflictPolicy`] instead of the silent `DEFAULT` skip.
     ///
-    /// The question names what is in the way, because the three answers do different things to a
+    /// The question names what is in the way, because the answers do different things to a
     /// **folder** than they do to a file: `Overwrite` folds two folders together and replaces only the
-    /// files that share a name, while `Skip` and `Rename` keep the two folders apart. Go's card could not
+    /// files that share a name, while `Skip` and the renames keep the two folders apart. Go's card could not
     /// say that, because merging was the one answer it had (`api/ops.go:257-262`).
+    ///
+    /// A **same-place** collision — every queued source already sits in the destination — is asked
+    /// differently: the entry *is* what is there, so there is nothing to overwrite and the card says
+    /// "already here" without the Overwrite button (core answers Skip and the renames honestly;
+    /// brief C's `CoreError::SamePlace` is what an Overwrite answer would arrive as).
     fn open_paste_conflict_confirm(
         &mut self,
         slot: PaneSlot,
@@ -4945,6 +4954,12 @@ impl ZenApp {
         sources: Vec<FsPath>,
         conflicts: Vec<Collision>,
     ) {
+        let queued = self.paste_sources(&sources);
+        let same_place = !queued.is_empty()
+            && queued.iter().all(|src| {
+                src.parent()
+                    .is_some_and(|parent| parent == FsPath::from_abs(dest.clone()))
+            });
         let folders: Vec<&str> = conflicts
             .iter()
             .filter(|c| c.is_dir)
@@ -4955,19 +4970,32 @@ impl ZenApp {
             .filter(|c| !c.is_dir)
             .map(|c| c.name.as_str())
             .collect();
+        let here = if same_place { "here" } else { "there" };
         let named = |list: &[&str]| {
             let all = list.join(", ");
             match list.len() {
-                1 => format!("Folder \"{all}\" is already there."),
-                _ => format!("{} folders are already there: {all}.", list.len()),
+                1 => format!("Folder \"{all}\" is already {here}."),
+                _ => format!("{} folders are already {here}: {all}.", list.len()),
             }
         };
         let question = match (folders.is_empty(), files.is_empty()) {
             (false, true) => named(&folders),
-            (true, false) => format!(
-                "Entry(s) \"{}\" already exist at the destination.",
-                files.join(", ")
-            ),
+            (true, false) => match files.len() {
+                1 if same_place => format!("Entry \"{}\" is already here.", files[0]),
+                1 => format!("Entry \"{}\" already exists at the destination.", files[0]),
+                _ if same_place => {
+                    format!(
+                        "{} entries are already here: {}.",
+                        files.len(),
+                        files.join(", ")
+                    )
+                }
+                _ => format!(
+                    "{} entries already exist at the destination: {}.",
+                    files.len(),
+                    files.join(", ")
+                ),
+            },
             _ => format!(
                 "{} Folder(s) \"{}\" already exist at the destination.",
                 named(&folders),
@@ -4975,15 +5003,46 @@ impl ZenApp {
             ),
         };
         let detail = if folders.is_empty() {
-            vec!["Skip keeps what is there. Rename keeps both. Overwrite replaces it.".to_string()]
+            if same_place {
+                vec![
+                    "Skip leaves it exactly where it is. Smart rename places it beside itself as \"name-1\"."
+                        .to_string(),
+                ]
+            } else {
+                vec![
+                    "Skip keeps what is there. Smart rename keeps both as \"name-1\". Overwrite replaces it."
+                        .to_string(),
+                ]
+            }
+        } else if same_place {
+            vec![
+                format!("Into: {}", dest.to_string_lossy()),
+                "Skip leaves both folders alone. Smart rename keeps them apart as \"name-1\"."
+                    .to_string(),
+            ]
         } else {
             vec![
                 format!("Into: {}", dest.to_string_lossy()),
-                "Skip leaves both folders alone. Rename keeps them apart as \"name (1)\". \
+                "Skip leaves both folders alone. Smart rename keeps them apart as \"name-1\". \
                   Overwrite merges the folders and replaces the files whose names match."
                     .to_string(),
             ]
         };
+        let mut buttons = vec![
+            ConfirmButton::new("Skip", Choice::Skip),
+            ConfirmButton::new("Smart rename", Choice::AutoRename),
+        ];
+        // A typed rename answers one collision by naming it; with several the text could only
+        // serve one of them, so Smart rename (`name-1` for each) covers the set instead.
+        if conflicts.len() == 1 {
+            buttons.push(ConfirmButton::new("Rename…", Choice::Rename));
+        }
+        if !same_place {
+            // Clobbering an entry onto itself — the very folder that holds it — has nothing to
+            // mean, so the same-place card does not offer the button.
+            buttons.push(ConfirmButton::danger("Overwrite", Choice::Overwrite));
+        }
+        buttons.push(ConfirmButton::new("Cancel", Choice::Cancel));
         let confirm = Confirm::new(
             DialogKind::PasteConflict {
                 slot,
@@ -4994,14 +5053,88 @@ impl ZenApp {
             "Resolve conflict",
             question,
             detail,
-            vec![
-                ConfirmButton::new("Skip", Choice::Skip),
-                ConfirmButton::new("Rename", Choice::Rename),
-                ConfirmButton::danger("Overwrite", Choice::Overwrite),
-                ConfirmButton::new("Cancel", Choice::Cancel),
-            ],
+            buttons,
         );
         self.open_dialog(dialogs::Dialog::Confirm(confirm));
+    }
+
+    /// The paste's sources as the engine will see them: a drag names its own, a clipboard route
+    /// carries none and the live clipboard answers for it (the `run_paste_with` contract).
+    #[must_use]
+    fn paste_sources(&self, sources: &[FsPath]) -> Vec<FsPath> {
+        if sources.is_empty() {
+            self.session
+                .clipboard()
+                .map_or(Vec::new(), |clip| clip.paths())
+        } else {
+            sources.to_vec()
+        }
+    }
+
+    /// The conflict card's `Rename…` answer: the name dialog, prefilled with the first free
+    /// suffixed name the engine can offer ([`first_suffixed_free`]), holding the pending paste in
+    /// its own [`DialogKind`] — the same data the card carried, because the paste now waits on
+    /// this dialog instead of on the pane that started it.
+    fn open_paste_rename_prompt(
+        &mut self,
+        slot: PaneSlot,
+        dest: AbsPath,
+        mode: Option<PasteMode>,
+        sources: Vec<FsPath>,
+    ) {
+        let queued = self.paste_sources(&sources);
+        let Some(colliding) = self
+            .paste_conflicts(&dest, &queued)
+            .first()
+            .map(|hit| hit.name.clone())
+        else {
+            // The state turned over while the card was up — the name that was in the way is free,
+            // so there is nothing left for this dialog to ask and nothing that may run.
+            self.notices
+                .post(toast::Level::Info, "paste: nothing is in the way anymore");
+            return;
+        };
+        let initial =
+            first_suffixed_free(&dest, &colliding).unwrap_or_else(|| format!("{colliding}-1"));
+        let mut prompt = Prompt::new(
+            DialogKind::PasteRename {
+                slot,
+                dest,
+                mode,
+                sources,
+            },
+            "Rename and paste",
+            format!("\"{colliding}\" is already in this folder — paste it under a new name:"),
+            initial,
+            "Paste",
+            Validation::Name,
+        );
+        prompt.taken_error = Some("\"{name}\" is already in this folder".to_string());
+        // The base name, extension excluded — the new-file prompt's selection rule, same helper.
+        prompt.select = Some(base_name_len(prompt.buffer.as_str()));
+        self.open_dialog(dialogs::Dialog::Prompt(prompt));
+    }
+
+    /// The paste-rename card's "is this name taken?" list, asked of the engine every frame:
+    /// the UI may not stat the destination itself (the `source_guards` gate), and a list frozen
+    /// when the card opened could not answer what the user has just typed. `Session::name_taken`
+    /// is the seam core provides for exactly this question; core re-checks again on the paste
+    /// itself, so a race costs at most one refused frame.
+    fn refresh_paste_rename_taken(&mut self) {
+        if let Some(Dialog::Prompt(prompt)) = self.dialogs.active_mut()
+            && let DialogKind::PasteRename { dest, .. } = &prompt.kind
+        {
+            let typed = prompt.buffer.trim().to_string();
+            if prompt.taken_probe == typed {
+                return;
+            }
+            prompt.taken_probe = typed.clone();
+            prompt.taken = if self.session.name_taken(dest, &typed) {
+                vec![typed]
+            } else {
+                Vec::new()
+            };
+        }
     }
 
     /// Act on one activated row: a directory navigates its pane, a file takes the desktop open
@@ -5446,12 +5579,33 @@ impl ZenApp {
                         .post(toast::Level::Info, "paste: cancelled, nothing was written");
                     return;
                 }
+                if choice == Choice::Rename {
+                    // The typed-name answer is not a policy yet — it is a name, and the next
+                    // dialog is the one that asks for it; the paste waits on that answer.
+                    self.open_paste_rename_prompt(slot, dest, mode, sources);
+                    return;
+                }
                 let policy = match choice {
                     Choice::Overwrite => ConflictPolicy::Overwrite,
-                    Choice::Rename => ConflictPolicy::Rename,
+                    Choice::AutoRename => ConflictPolicy::Rename,
                     _ => ConflictPolicy::SkipExisting,
                 };
                 self.run_paste_with(slot, dest, mode, &sources, policy);
+            }
+            DialogKind::PasteRename {
+                slot,
+                dest,
+                mode,
+                sources,
+            } => {
+                if choice != Choice::Ok {
+                    // Dismissed: the paste does not run, which is the card's Cancel answer
+                    // said again from the dialog that took its place.
+                    self.notices
+                        .post(toast::Level::Info, "paste: cancelled, nothing was written");
+                    return;
+                }
+                self.run_paste_with(slot, dest, mode, &sources, ConflictPolicy::RenameTo(text));
             }
         }
     }

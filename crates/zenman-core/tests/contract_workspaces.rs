@@ -1241,9 +1241,9 @@ fn applying_a_batch_goes_through_the_rename_op_with_a_parent_rewrite_and_a_log_r
         dir.join("taken.txt").exists(),
         "the pre-existing file is untouched"
     );
-    assert!(dir.join("taken (2).txt").exists(), "row 1 got a suffix");
+    assert!(dir.join("taken-1.txt").exists(), "row 1 got a suffix");
     assert!(
-        dir.join("taken (3).txt").exists(),
+        dir.join("taken-2.txt").exists(),
         "row 2 got the next one, not the same name"
     );
     assert!(
@@ -1268,8 +1268,8 @@ fn applying_a_batch_goes_through_the_rename_op_with_a_parent_rewrite_and_a_log_r
     assert_eq!(
         pairs,
         [
-            ("a1.txt".to_string(), "taken (2).txt".to_string()),
-            ("a2.txt".to_string(), "taken (3).txt".to_string()),
+            ("a1.txt".to_string(), "taken-1.txt".to_string()),
+            ("a2.txt".to_string(), "taken-2.txt".to_string()),
         ],
         "one `Session::rename` call for the whole batch"
     );

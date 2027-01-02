@@ -321,7 +321,7 @@ impl BatchRename {
                             ))
                             .color(tokens.warning),
                         );
-                        let before = self.policy;
+                        let before = self.policy.clone();
                         let mut number = self.policy == ConflictPolicy::Rename;
                         ui.checkbox(
                             &mut number,
@@ -363,7 +363,7 @@ impl BatchRename {
                             outcome = Some(BatchOutcome::Apply {
                                 rows: self.rows.clone(),
                                 rules: self.rules.clone(),
-                                policy: self.policy,
+                                policy: self.policy.clone(),
                             });
                         }
                         if ui.button("Cancel").clicked() {

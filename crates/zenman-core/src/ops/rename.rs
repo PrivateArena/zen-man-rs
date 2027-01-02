@@ -300,7 +300,7 @@ pub fn rename(
         cancel.check()?;
         let source = current[i].clone();
         let name = &names[i];
-        match rename_one(fs, req.policy, &source, name, cancel) {
+        match rename_one(fs, req.policy.clone(), &source, name, cancel) {
             Ok(Some(to)) => {
                 let prefix_source = join_source(&source);
                 let prefix_target = join_source(&to);
@@ -355,7 +355,7 @@ fn rename_one(
         return Ok(None);
     }
     let is_dir = std::fs::symlink_metadata(source.as_path()).is_ok_and(|m| m.is_dir());
-    match crate::ops::ConflictPolicy::decide(policy, is_dir, &target)? {
+    match crate::ops::ConflictPolicy::decide(&policy, is_dir, &target)? {
         crate::ops::ConflictDecision::Skip => Err(CoreError::AlreadyExists {
             path: target.to_string_lossy(),
         }),

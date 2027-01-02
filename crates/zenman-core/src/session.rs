@@ -1813,7 +1813,12 @@ impl Session {
     /// about a refused selection on its own call rather than through a job event five frames later: the
     /// destination guards, the writability probe, and the containment guard ([`guard::guard_sources`] +
     /// [`guard::ensure_guarded`], which is what turns `cp dir dir/sub` into
-    /// [`CoreError::DestInsideSource`] instead of Go's silent no-op). What follows is a
+    /// [`CoreError::DestInsideSource`] instead of Go's silent no-op). A refusal that is the source
+    /// already sitting *in* the destination (`cp dir dir`, a cut pasted back where it came from) is a
+    /// different case: [`SourceGuard::take_same_place_rescues`](guard::SourceGuard::take_same_place_rescues)
+    /// hands those rows back whenever the policy can answer them (Skip leaves them alone, Rename places
+    /// them beside themselves), and only [`ConflictPolicy::Overwrite`] — for which there is nothing to
+    /// mean — still arrives as [`CoreError::SamePlace`]. What follows is a
     /// [`JobKind::Paste`] job — the copy itself can be terabytes, and plan F1 is exactly this call blocking
     /// a window.
     ///
@@ -1831,7 +1836,9 @@ impl Session {
     /// # Errors
     /// [`CoreError::Empty`] for an empty selection, [`CoreError::VfsReadOnly`] for an archive
     /// **destination** or for a cut/link of members, [`CoreError::Unsupported`] for a mixed queue,
-    /// [`CoreError::DestInsideSource`] when *every* source is refused, and the destination's own
+    /// [`CoreError::DestInsideSource`] when *every* source is refused for containment,
+    /// [`CoreError::SamePlace`] when every refusal is the same-place one under
+    /// [`ConflictPolicy::Overwrite`], and the destination's own
     /// [`CoreError::PermissionDenied`]/[`CoreError::NotFound`]. A partial paste is **not** an error: it
     /// is a report.
     pub fn paste(&self, req: &PasteReq, origin: Origin) -> Result<Receipt<PasteReport>, CoreError> {
@@ -1864,7 +1871,11 @@ impl Session {
             return self.paste_members(req, &members, origin);
         }
         // 4. containment, once, so the executor and the report cannot disagree about the target names.
-        let guarded = guard::guard_sources(&host, &req.dest)?;
+        let mut guarded = guard::guard_sources(&host, &req.dest)?;
+        // A row refused for *being* the target is answerable (Skip/Rename/RenameTo); only Overwrite
+        // keeps the refusal, which `ensure_guarded` then reports as `SamePlace`. Host route only:
+        // `paste_members` and every other guard caller keep the plain refuse-and-report semantics.
+        guarded.take_same_place_rescues(req.policy.clone());
         guard::ensure_guarded(&guarded, &req.dest)?;
         // §9.4: the claim is what makes a racing walk's proof expire, so it precedes the write.
         // The parents known up front are the destination and — a cut is the only mode that empties
@@ -2038,6 +2049,16 @@ impl Session {
     #[must_use]
     pub fn paste_collisions(&self, dest: &AbsPath, sources: &[FsPath]) -> Vec<paste::Collision> {
         paste::collisions(dest, sources)
+    }
+
+    /// `true` when `dest` already holds `name` — the engine's own answer for a UI that may not touch
+    /// `std::fs` (the `source_guards` gate forbids it), so the rename dialog's "is this name taken?"
+    /// validation has to come from here. An un-nameable `name` (a slash, a `..`) answers *not taken*:
+    /// the dialog's own validator rejects it, this seam only answers occupancy.
+    #[must_use]
+    pub fn name_taken(&self, dest: &AbsPath, name: &str) -> bool {
+        dest.join(name)
+            .is_ok_and(|target| std::fs::symlink_metadata(target.as_path()).is_ok())
     }
 
     // --------------------------------------------------------------------------------- paste out of an archive
@@ -3626,7 +3647,12 @@ fn extract_one_member(
         Err(e) => return Ok((failed(e), 0, 0)),
     };
     let extract = match crate::archive::extract::extract_all(
-        reader, &items, &req.dest, req.policy, cancel, progress,
+        reader,
+        &items,
+        &req.dest,
+        req.policy.clone(),
+        cancel,
+        progress,
     ) {
         Ok(extract) => extract,
         Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),

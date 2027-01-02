@@ -123,6 +123,20 @@ pub enum DialogKind {
         /// clipboard paste, which reads the live clipboard.
         sources: Vec<FsPath>,
     },
+    /// The paste conflict's `Rename…` follow-up (`Prompt`) → the same paste with the answer as
+    /// [`ConflictPolicy::RenameTo`](zenman_core::ops::ConflictPolicy::RenameTo). It carries the
+    /// pending paste — the same data [`Self::PasteConflict`](DialogKind::PasteConflict) carried —
+    /// because the paste waits on this dialog, not on the pane that started it.
+    PasteRename {
+        /// The pane to report to.
+        slot: PaneSlot,
+        /// Where the bytes land.
+        dest: AbsPath,
+        /// `None` = follow the clipboard's own op, `Some` = an explicit mode.
+        mode: Option<PasteMode>,
+        /// A drag's sources; empty for a clipboard paste, which reads the live clipboard.
+        sources: Vec<FsPath>,
+    },
     /// Batch rename (step 14b) — the subject is the pane whose selection the rows came from.
     BatchRename {
         /// The pane the rows came from, and the pane the reload lands in.
