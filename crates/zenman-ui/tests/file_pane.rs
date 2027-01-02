@@ -594,8 +594,8 @@ fn clicking_mixed_lists_the_recursive_rows() {
     let tracked = harness
         .state()
         .jobs
-        .foreground
-        .iter()
+        .by_origin
+        .values()
         .any(|job| job.kind == zenman_core::jobs::JobKind::List && job.tab == Some(id));
     assert!(tracked, "the flat walk's origin is bound to the asking tab");
     assert!(

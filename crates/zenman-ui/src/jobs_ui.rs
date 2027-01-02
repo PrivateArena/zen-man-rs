@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use zenman_core::events::EngineEvent;
-use zenman_core::jobs::{JobId, JobKind, JobStatus};
+use zenman_core::jobs::{JobId, JobKind, JobPhase, JobStatus};
 use zenman_core::session::Origin;
 
 use crate::app::ZenApp;
@@ -36,6 +36,19 @@ pub struct JobSlot {
     pub spinner: bool,
     /// Still running.
     pub live: bool,
+    /// The item the job is on right now — the one filename a progress event carries
+    /// (Transfer Center plan §5-M0: kept, no longer dropped).
+    pub current: Option<String>,
+    /// Bytes reported done so far.
+    pub bytes_done: u64,
+    /// Known byte total, `None` while the walk cannot know one.
+    pub bytes_total: Option<u64>,
+    /// Items reported done so far.
+    pub files_done: u64,
+    /// Known item total, `None` while the walk cannot know one.
+    pub files_total: Option<u64>,
+    /// The transfer stage the job is in (`JobPhase::default()` for jobs that do not track phases).
+    pub phase: JobPhase,
 }
 
 /// The shell's job view state.
@@ -65,6 +78,12 @@ impl JobsUi {
             frac: 0.0,
             spinner: true,
             live: true,
+            current: None,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+            files_total: None,
+            phase: JobPhase::default(),
         };
         self.by_origin.insert(slot.origin, slot.clone());
         self.foreground.push(slot);
@@ -119,6 +138,10 @@ impl JobsUi {
                 }
                 _ => {}
             }
+            // Transfer Center M0: the paste panels mirror the events before `route` consumes them
+            // — this loop is the fan-out every paste route already flows through, which is what
+            // lets the panel cover the menu, the chord, the drag and `run_paste_with` at once.
+            crate::panels::transfer::observe(app, &event);
             let notices = route(&mut app.jobs, &mut app.model, event);
             for (level, text) in notices {
                 app.notices.post(level, text);
@@ -159,24 +182,49 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                     frac: 0.0,
                     spinner: true,
                     live: true,
+                    current: None,
+                    bytes_done: 0,
+                    bytes_total: None,
+                    files_done: 0,
+                    files_total: None,
+                    phase: JobPhase::default(),
                 });
             }
         }
         EngineEvent::JobProgress {
-            id: _,
+            id,
             origin,
             progress,
         } => {
-            let frac = match progress.total_bytes {
-                Some(total) if total > 0 => (progress.bytes_done as f64 / total as f64) as f32,
-                _ => match progress.total_files {
-                    Some(total) if total > 0 => (progress.files_done as f64 / total as f64) as f32,
-                    _ => 0.0,
-                },
-            };
+            // The counters are *kept* now (plan §5-M0): the transfer panel reads them off the slot,
+            // and the fraction comes from core's own bytes-then-files fallback so the bar answers
+            // on whichever total the walk can prove (`fraction()` is `None` only when it can prove
+            // neither — that, not a zero fraction, is the spinner's test).
+            let fraction = progress.fraction();
+            let frac = fraction.unwrap_or(0.0);
+            let spinner = fraction.is_none();
             if let Some(slot) = jobs.by_origin.get_mut(&origin) {
                 slot.frac = frac;
-                slot.spinner = frac <= 0.0;
+                slot.spinner = spinner;
+                slot.current = progress.current.clone();
+                slot.bytes_done = progress.bytes_done;
+                slot.bytes_total = progress.total_bytes;
+                slot.files_done = progress.files_done;
+                slot.files_total = progress.total_files;
+                slot.phase = progress.phase;
+            }
+            // …and into every foreground copy of the same job — `track` and `JobStarted` push
+            // *copies*, so a counter written only to the correlation table is invisible to the
+            // status bar and the pane spinners that read `foreground`.
+            for slot in jobs.foreground.iter_mut().filter(|s| s.id == id) {
+                slot.frac = frac;
+                slot.spinner = spinner;
+                slot.current = progress.current.clone();
+                slot.bytes_done = progress.bytes_done;
+                slot.bytes_total = progress.total_bytes;
+                slot.files_done = progress.files_done;
+                slot.files_total = progress.total_files;
+                slot.phase = progress.phase;
             }
         }
         EngineEvent::DirPageReady { origin, path, page } => {
@@ -259,18 +307,21 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
             payload,
             error,
         } => {
-            // `by_origin` and `foreground` hold *copies* of the slot, so the terminal event must
-            // mark both: `live_count()` and the status strip read `foreground`, and a route that
-            // only flipped the correlation-table copy left every tracked job spinning forever.
+            // The correlation-table copy is marked terminal (a route that only flipped one copy
+            // left every tracked job spinning forever — the copies are why the mark has to be
+            // explicit here).
             let slot = jobs.by_origin.get_mut(&origin).map(|s| {
                 s.live = false;
                 s.frac = 1.0;
                 (s.pane, s.tab)
             });
-            for fg in jobs.foreground.iter_mut().filter(|s| s.origin == origin) {
-                fg.live = false;
-                fg.frac = 1.0;
-            }
+            // `by_origin` keeps the terminal slot — it is the correlation table, and the transfer
+            // panel, the Properties card and the "did this tab ask twice?" tests all read a
+            // *finished* job back out of it. `foreground` is the live strip, and every reader of it
+            // (the status-bar pill and its `live[0].label`, the pane spinners in `dock_content`,
+            // `live_count`, `CancelJob`) filters on `live` first, so the terminal copy there is
+            // the leak plan §2 names: drop it once the terminal handling above has run.
+            jobs.foreground.retain(|slot| slot.origin != origin);
             // A size walk that came back — whatever it came back with — stops being a reason to
             // drop the next ask for the same directory (§11.2). By **job id**, because that is what
             // this event names and the only thing that tells this walk's row apart from another
@@ -474,6 +525,12 @@ mod tests {
                 frac: 0.0,
                 spinner: true,
                 live: true,
+                current: None,
+                bytes_done: 0,
+                bytes_total: None,
+                files_done: 0,
+                files_total: None,
+                phase: JobPhase::default(),
             },
         );
         // A second tab on the same directory, not asking.
@@ -552,6 +609,12 @@ mod tests {
             frac: 0.0,
             spinner: true,
             live: true,
+            current: None,
+            bytes_done: 0,
+            bytes_total: None,
+            files_done: 0,
+            files_total: None,
+            phase: JobPhase::default(),
         }
     }
 
@@ -641,6 +704,12 @@ mod tests {
                 frac: 0.0,
                 spinner: true,
                 live: true,
+                current: None,
+                bytes_done: 0,
+                bytes_total: None,
+                files_done: 0,
+                files_total: None,
+                phase: JobPhase::default(),
             },
         );
         let notices = route(
@@ -726,6 +795,12 @@ mod tests {
                 frac: 0.0,
                 spinner: true,
                 live: true,
+                current: None,
+                bytes_done: 0,
+                bytes_total: None,
+                files_done: 0,
+                files_total: None,
+                phase: JobPhase::default(),
             },
         );
         for done in [100u64, 400, 700] {
@@ -741,6 +816,7 @@ mod tests {
                         total_bytes: Some(1000),
                         total_files: None,
                         current: None,
+                        phase: JobPhase::default(),
                     },
                 },
             );

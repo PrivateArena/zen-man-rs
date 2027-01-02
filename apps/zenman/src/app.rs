@@ -41,6 +41,15 @@ pub struct ShellApp {
     smoke_after: Option<Duration>,
     started: Instant,
     close_sent: bool,
+    /// Set once this window's own close is under way — the smoke timer's or the OS's.
+    ///
+    /// `eframe` calls `App::save` both from its autosave tick (every `auto_save_interval`, 30 s
+    /// by default: `eframe/src/epi.rs:237`, `native/epi_integration.rs:460-468`) and once on the
+    /// way out (`save_and_destroy`), so `save` alone cannot tell the final flush from a routine
+    /// one. `Session::close` cancels running jobs, which belongs to the exit **only** — a paste
+    /// killed by an autosave tick is the bug this flag guards (Transfer Center plan §3.4: the
+    /// shutdown fix ships in M0).
+    closing: bool,
     /// Set once the frame guard has turned a panic into a notice, so a panic that repeats every
     /// frame posts one toast, not one per frame (step 16b, plan §5.9 `crash_guard` row).
     frame_panicked: bool,
@@ -184,6 +193,7 @@ impl ShellApp {
             smoke_after,
             started: Instant::now(),
             close_sent: false,
+            closing: false,
             frame_panicked: false,
             first_logic_done: false,
             first_ui_done: false,
@@ -290,6 +300,13 @@ impl eframe::App for ShellApp {
         }
         self.guarded_logic(ctx);
         self.poll_instance(ctx);
+        // A close the OS asked for is sticky the frame it arrives (`ViewportInfo::close_requested`
+        // carries the event exactly once, so the flag has to be caught here, not re-read in
+        // `save`). The smoke path sets its own half of the condition one frame before the
+        // `ViewportCommand::Close` lands.
+        if self.close_sent || ctx.input(|i| i.viewport().close_requested()) {
+            self.closing = true;
+        }
         // The instance socket is not an input device: nothing written to it wakes this loop, so a second
         // `zenman <folder>` — what `xdg-open <dir>` becomes once this is the default file manager — would
         // otherwise be read whenever the user next touched the window. A slow timer is the honest way to
@@ -336,5 +353,11 @@ impl eframe::App for ShellApp {
     /// returns, and `on_exit` is behind the GL feature.
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         self.flush_state();
+        if self.closing || self.close_sent {
+            // The plan §3.4 shutdown fix: a paste running at exit is cancelled **and joined**
+            // (bounded 200 ms, idempotent — `session.rs:3395`) rather than abandoned; a worker
+            // that ignores its token is left detached exactly as `close` documents.
+            self.shell.session.close();
+        }
     }
 }

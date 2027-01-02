@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use zenman_core::error::CoreError;
 use zenman_core::events::ChangeCause;
-use zenman_core::jobs::JobId;
+use zenman_core::jobs::{JobId, JobKind};
 use zenman_core::mode::ModeBits;
 use zenman_core::ops::ConflictPolicy;
 use zenman_core::ops::chmod::ChmodReq;
@@ -220,6 +220,10 @@ pub struct ZenApp {
     /// The extractions this shell started (step 13b): one modeless progress panel each, polled from
     /// the shell's tick, kept after they finish so the summary can be read (and closed).
     pub extracts: Vec<crate::dialogs::extract::ExtractProgress>,
+    /// The pastes this shell started (Transfer Center plan §3.3 M0): one modeless progress panel
+    /// each, opened from the event fan-out, polled from the shell's tick, kept after they finish
+    /// so the summary can be read (and closed).
+    pub transfers: Vec<crate::panels::transfer::TransferPanel>,
     /// Has this session opened an archive store at all? The teardown pair (13a's handover) is worth
     /// running once a frame only while the answer is yes — an archive-free shell frame does not
     /// touch either cache.
@@ -412,6 +416,7 @@ impl ZenApp {
             name_prompt_slot: None,
             dialogs: dialogs::Dialogs::default(),
             extracts: Vec::new(),
+            transfers: Vec::new(),
             archives_touched: false,
             drag: None,
             tab_drag: None,
@@ -462,6 +467,7 @@ impl ZenApp {
             name_prompt_slot: None,
             dialogs: dialogs::Dialogs::default(),
             extracts: Vec::new(),
+            transfers: Vec::new(),
             archives_touched: false,
             drag: None,
             tab_drag: None,
@@ -1465,45 +1471,7 @@ impl ZenApp {
                     };
                 }
             }
-            PaneCommand::SetFlat(flat) => {
-                // The mode is *listing* state, not just paint state: it changes which rows the engine
-                // walks (`ListDir::flat`) and which cache entry answers (`DirCacheKey::flat`), so the
-                // click re-lists instead of re-painting. Go's toolbar did the same — the dropdown
-                // called `loadDirectory` again (`navigation.js:92-97`).
-                // §15 step 3's archive guard. An archive's members have **no size cache to read**:
-                // `size-cache` §17.2 — nothing ever writes an `ar:` row, so every directory row would
-                // read `--` forever — and `Session::page_dir`, the call a per-node fold-out makes, is
-                // a host-path call (`require_local`), so a fold-out inside an archive could only fail
-                // (§B.4). A mode that cannot show a number and cannot open a folder is not a mode, so
-                // the click is refused and the reason is said out loud.
-                if flat == FlatMode::SizeTree
-                    && self.tab_mut_of(slot).is_some_and(|tab| {
-                        matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
-                    })
-                {
-                    self.notices.post(
-                        toast::Level::Warning,
-                        "size tree: an archive's members have no size cache",
-                    );
-                    return;
-                }
-                if let Some(tab) = self.tab_mut_of(slot) {
-                    tab.flat = flat;
-                    // The rows the new mode still has keep their selection (keys are listing-relative
-                    // paths, and a root row's rel path *is* its name); [`Tab::set_page_keeping_selection`]
-                    // prunes the rest when the page lands.
-                    tab.collapsed_groups.clear();
-                    // §12: the tree's state belongs to the mode the way the group folds belong to the
-                    // flat modes — leaving it drops it, entering it starts from nothing (and from the
-                    // tree's own biggest-first default, §9). `Tab::sort` is left alone on purpose: it
-                    // is the order the *listing* is in, and the mode the tab comes back to must come
-                    // back the way the user left it. Entering `SizeTree` additionally stamps the
-                    // fresh-scan-on-entry flag (`size-tree` §8.5, product rule D2): the delta-
-                    // maintained cache is trusted only until the next entry.
-                    tab.tree.reset_for_flat(flat == FlatMode::SizeTree);
-                }
-                self.list(slot, false, false);
-            }
+            PaneCommand::SetFlat(flat) => self.run_set_flat(slot, flat),
             PaneCommand::LoadMore => self.list(slot, true, false),
             PaneCommand::FoldNode { key, expand } => {
                 // One click, one fold, one listing read: fetch first (a no-op when the node is
@@ -1687,6 +1655,52 @@ impl ZenApp {
         if let Some(pane) = self.model.panes.get(&slot) {
             pane.debug_assert_invariants();
         }
+    }
+
+    /// The `PaneCommand::SetFlat` arm, body and all (Transfer Center M0's drive-by: the arm
+    /// is where [`ZenApp::run_command`]'s cognitive complexity lived once the size-tree guards
+    /// stacked up, and the crate's `cognitive_complexity = "deny"` budget wants one verb per body).
+    /// The one textual change: the arm's early `return` on the archive refusal became this body's
+    /// own exit, so `run_command`'s trailing `debug_assert_invariants` now runs on that path too —
+    /// nothing was mutated there, so the assertion is vacuously true there.
+    fn run_set_flat(&mut self, slot: PaneSlot, flat: FlatMode) {
+        // The mode is *listing* state, not just paint state: it changes which rows the engine
+        // walks (`ListDir::flat`) and which cache entry answers (`DirCacheKey::flat`), so the
+        // click re-lists instead of re-painting. Go's toolbar did the same — the dropdown
+        // called `loadDirectory` again (`navigation.js:92-97`).
+        // §15 step 3's archive guard. An archive's members have **no size cache to read**:
+        // `size-cache` §17.2 — nothing ever writes an `ar:` row, so every directory row would
+        // read `--` forever — and `Session::page_dir`, the call a per-node fold-out makes, is
+        // a host-path call (`require_local`), so a fold-out inside an archive could only fail
+        // (§B.4). A mode that cannot show a number and cannot open a folder is not a mode, so
+        // the click is refused and the reason is said out loud.
+        if flat == FlatMode::SizeTree
+            && self.tab_mut_of(slot).is_some_and(|tab| {
+                matches!(tab.path.store, zenman_core::path::VfsKind::Archive { .. })
+            })
+        {
+            self.notices.post(
+                toast::Level::Warning,
+                "size tree: an archive's members have no size cache",
+            );
+            return;
+        }
+        if let Some(tab) = self.tab_mut_of(slot) {
+            tab.flat = flat;
+            // The rows the new mode still has keep their selection (keys are listing-relative
+            // paths, and a root row's rel path *is* its name); [`Tab::set_page_keeping_selection`]
+            // prunes the rest when the page lands.
+            tab.collapsed_groups.clear();
+            // §12: the tree's state belongs to the mode the way the group folds belong to the
+            // flat modes — leaving it drops it, entering it starts from nothing (and from the
+            // tree's own biggest-first default, §9). `Tab::sort` is left alone on purpose: it
+            // is the order the *listing* is in, and the mode the tab comes back to must come
+            // back the way the user left it. Entering `SizeTree` additionally stamps the
+            // fresh-scan-on-entry flag (`size-tree` §8.5, product rule D2): the delta-
+            // maintained cache is trusted only until the next entry.
+            tab.tree.reset_for_flat(flat == FlatMode::SizeTree);
+        }
+        self.list(slot, false, false);
     }
 
     /// The body both `PaneCommand::Open{ix}` and its keyed twin run (Step 4's extraction: one
@@ -2001,6 +2015,9 @@ impl ZenApp {
         // engine, so the size answer and the extract progress are collected here).
         crate::dialogs::properties::tick(self);
         crate::dialogs::extract::tick(self);
+        // Transfer Center M0: the paste panels poll the slots `JobsUi::tick` just refreshed, in
+        // the same beat the extract panels poll theirs.
+        crate::panels::transfer::tick(self, ctx);
         // 13a's teardown handover: collect finished extractions past the retention window and drop
         // stale manifests. Bounded work (both caches are capped by `Limits`), and only once the
         // session has actually opened a store.
@@ -2970,6 +2987,9 @@ impl ZenApp {
         // The extraction panels, on the foreground layer but **modeless** (see `dialogs/extract`'s
         // module doc): a modal would block the pane the extraction repopulates.
         crate::dialogs::extract::show(self, ui, &tokens);
+        // The transfer panels, same corner of the foreground layer as the extracts own of theirs:
+        // modeless, and drawn where a modal cannot take them out.
+        crate::panels::transfer::show(self, ui, &tokens);
         self.draw_menu(ui.ctx());
         // Above the menu: the flyout is what the pointer is reaching for, and a hover that opened a
         // menu would have had it stepped aside for anyway (`tick_group_hover`).
@@ -3178,18 +3198,38 @@ impl ZenApp {
         // The live job, if any. Its own words and its own fraction — never a placeholder `0 of 0`,
         // which is what this line used to print (plan §9.2 step-8 row, rough edge 5).
         let live = self.jobs.foreground.iter().find(|job| job.live);
+        // A live **paste** gets the byte/item readout the variant was born for and never built
+        // (Transfer Center M0): the bytes pair when the walk can prove a byte total, the file pair
+        // meanwhile — which is all of M0, whose totals land as counts.
+        let paste = self
+            .jobs
+            .foreground
+            .iter()
+            .find(|job| job.live && job.kind == JobKind::Paste);
         let info = match error {
             Some(text) => panels::status_bar::StatusInfo::Error(text),
-            None => match live {
-                Some(job) if !job.spinner => panels::status_bar::StatusInfo::Running {
-                    label: job.label.clone(),
-                    frac: Some(job.frac),
+            None => match paste {
+                Some(job) if job.bytes_total.is_some() => panels::status_bar::StatusInfo::Copying {
+                    done: job.bytes_done,
+                    total: job.bytes_total,
+                    files: false,
                 },
-                Some(job) => panels::status_bar::StatusInfo::Running {
-                    label: job.label.clone(),
-                    frac: None,
+                Some(job) => panels::status_bar::StatusInfo::Copying {
+                    done: job.files_done,
+                    total: job.files_total,
+                    files: true,
                 },
-                None => panels::status_bar::StatusInfo::Count(rows),
+                None => match live {
+                    Some(job) if !job.spinner => panels::status_bar::StatusInfo::Running {
+                        label: job.label.clone(),
+                        frac: Some(job.frac),
+                    },
+                    Some(job) => panels::status_bar::StatusInfo::Running {
+                        label: job.label.clone(),
+                        frac: None,
+                    },
+                    None => panels::status_bar::StatusInfo::Count(rows),
+                },
             },
         };
         let model = panels::status_bar::StatusModel {

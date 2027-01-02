@@ -13,7 +13,8 @@
 //! | `copyDir` treats every non-`IsDir()` entry as a file and reads it (`ops.go:700-704`) — a symlink to a directory is therefore opened and fails, and a FIFO blocks the request forever | symlinks are recreated as symlinks, and a FIFO/socket/device node is refused rather than opened (plan F1: nothing on a job thread may block on a pipe) |
 //!
 //! The tree walk reports progress through [`ProgressSink`] as it goes, and checks cancellation per item
-//! and every [`CANCEL_WINDOW`] bytes inside one large file.
+//! and every [`CANCEL_WINDOW`] bytes inside one large file — a window that reports its bytes too, so a
+//! 50 GB file moves the bar while it moves (Transfer Center plan §5-M0).
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -117,7 +118,14 @@ pub fn copy_file(
     let mut writer = std::fs::File::create(dst.as_path()).map_err(|e| io_err(dst, e))?;
     let mut buf = vec![0u8; CHUNK];
     let mut total = 0u64;
+    // Bytes already handed to the sink, and bytes since the last window: the report scheme is
+    // delta-based (Transfer Center plan §5-M0) so a 50 GB file is not one progress event at the
+    // end. Every report is ≤ the throttle window for free — `Progress` coalesces (F2).
+    let mut reported = 0u64;
     let mut since_check = 0u64;
+    let name = name_of(dst);
+    // The file being worked on is the panel's headline from the moment the handles open.
+    progress.advance(0, 0, &name);
     loop {
         let n = reader.read(&mut buf).map_err(|e| io_err(src, e))?;
         if n == 0 {
@@ -128,6 +136,9 @@ pub fn copy_file(
         since_check += n as u64;
         if since_check >= CANCEL_WINDOW {
             cancel.check()?;
+            // The cancel window doubles as the intra-file progress window: one delta per 8 MiB.
+            progress.advance(total - reported, 0, &name);
+            reported = total;
             since_check = 0;
         }
     }
@@ -139,7 +150,9 @@ pub fn copy_file(
     drop(writer);
     drop(reader);
     apply_mode(src.as_path(), dst, &meta)?;
-    progress.advance(total, 1, &name_of(dst));
+    // The completion report carries only what the window reports did not: the remaining bytes
+    // and the file count (a delta scheme that re-reported `total` would double-count `bytes_done`).
+    progress.advance(total - reported, 1, &name);
     Ok(total)
 }
 

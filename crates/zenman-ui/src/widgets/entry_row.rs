@@ -1056,7 +1056,10 @@ pub fn link_target_span(
         egui::LayerId::new(egui::Order::Middle, egui::Id::unique("link-target-span")),
         Rect::EVERYTHING,
     );
-    let name_width = text_galley(&painter, name_rect, name, font_size, Color32::WHITE)
+    // This galley only **measures** — it never paints — so it takes the type's default colour
+    // rather than a literal (plan §5.7: the theme owns every colour, and a measurement colour is
+    // nobody's theme decision).
+    let name_width = text_galley(&painter, name_rect, name, font_size, Default::default())
         .size()
         .x;
     let x = name_rect.min.x + name_width + LINK_TARGET_GAP;

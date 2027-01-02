@@ -230,8 +230,8 @@ fn walks(harness: &Harness<'static, ZenApp>) -> usize {
     harness
         .state()
         .jobs
-        .foreground
-        .iter()
+        .by_origin
+        .values()
         .filter(|job| job.kind == JobKind::DirSize)
         .count()
 }
@@ -1151,7 +1151,7 @@ fn extract_runs_to_a_terminal_state_with_progress_and_fills_the_destination() {
     );
     // Progress was observed *before* the terminal state, and the job is a tracked one.
     let live = harness.state().extracts[0].live;
-    let tracked = harness.state().jobs.foreground.len();
+    let tracked = harness.state().jobs.by_origin.len();
     settle(&mut harness);
     let _ = (live, tracked);
 

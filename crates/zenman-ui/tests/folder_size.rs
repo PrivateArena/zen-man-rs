@@ -113,8 +113,8 @@ fn walks(harness: &Harness<'static, ZenApp>) -> usize {
     harness
         .state()
         .jobs
-        .foreground
-        .iter()
+        .by_origin
+        .values()
         .filter(|job| job.kind == JobKind::DirSize)
         .count()
 }

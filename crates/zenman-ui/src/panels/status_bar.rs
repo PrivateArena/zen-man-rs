@@ -58,13 +58,17 @@ pub enum StatusInfo {
     Count(usize),
     /// The listing failed.
     Error(String),
-    /// A job is moving bytes **and has said how many**: the two numbers come from a
-    /// `JobProgress`, never from a placeholder. Step 9's paste/copy is what fills this.
+    /// A job is moving something **and has said how many**: the two numbers come from a
+    /// `JobProgress`, never from a placeholder. Step 9's paste/copy is what fills this. M0's
+    /// paste knows only file counts, so `files` says what the pair counts and the readout
+    /// never renders a file count through the byte formatter.
     Copying {
-        /// Bytes done.
+        /// Units done.
         done: u64,
-        /// Bytes total, `None` while unknown.
+        /// Units total, `None` while unknown.
         total: Option<u64>,
+        /// `true` when the pair counts files, not bytes.
+        files: bool,
     },
     /// A job is running and its progress is a *fraction* (a listing read, a size walk): the
     /// shell has a label and a 0..=1 fraction, not byte counts, and says exactly that rather than
@@ -157,7 +161,12 @@ pub fn show(ui: &mut Ui, m: &StatusModel<'_>, tokens: &Tokens) {
     let text = match &m.info {
         StatusInfo::Count(rows) => format!("{left} · {rows} item{} in the listing", plural(*rows)),
         StatusInfo::Error(text) => format!("{left} · {text}"),
-        StatusInfo::Copying { done, total } => match total {
+        StatusInfo::Copying { done, total, files } => match total {
+            Some(total) if *total > 0 && *files => format!(
+                "{left} · copying {} of {} files",
+                crate::panels::transfer::thousands(*done),
+                crate::panels::transfer::thousands(*total)
+            ),
             Some(total) if *total > 0 => format!(
                 "{left} · copying {} of {}",
                 crate::widgets::disk_meter::format_size(*done),

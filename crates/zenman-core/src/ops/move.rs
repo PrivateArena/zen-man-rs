@@ -453,6 +453,11 @@ fn cross_device_dir(
     }
     // The teardown's counts describe the same tree the copy just wrote, which `tree` already reports;
     // what the caller needs from them is only that the walk refused nothing.
+    //
+    // The honest phase name for the teardown (Transfer Center plan §5-M0): the destination is whole,
+    // everything from here on removes. `merge_dir_into` gets no phase change — its renames *are*
+    // transferring.
+    progress.set_phase(crate::jobs::JobPhase::Removing);
     remove_tree(fs, src, cancel, progress)?;
     Ok(MoveStats {
         dest: Some(target.clone()),

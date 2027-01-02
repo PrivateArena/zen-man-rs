@@ -894,6 +894,12 @@ const TABLE: &[(Command, &[Chord])] = &[
     (Command::MoveBottom, &[Chord::key(Key::End)]),
     (Command::PageUp, &[Chord::key(Key::PageUp)]),
     (Command::PageDown, &[Chord::key(Key::PageDown)]),
+    // Transfer Center M0: `CancelJob` was a menu-less, chord-less verb — the panel's own button
+    // is the primary affordance, and this is the keyboard's. `Ctrl+Shift+C` would have been the
+    // mnemonic, but `shift_delete_is_not_shadowed_by_delete` pins that combo as *owned by nobody*
+    // (it is the unowned witness among the five `C` chords), so the verb takes the free `X`: no
+    // table row, and no test, names `Ctrl+Shift+X`.
+    (Command::CancelJob, &[Chord::ctrl_shift(Key::X)]),
     // --- menu-only rows (10b draws these; no chord until one is agreed) --------------------------
     // §11.2: the hold is the discoverable path to this verb, and `Alt+Enter` is already Properties.
     (Command::FolderSize, &[]),
@@ -903,7 +909,6 @@ const TABLE: &[(Command, &[Chord])] = &[
     (Command::AddToFavorites, &[]),
     (Command::FocusSearch, &[]),
     (Command::OpenContextMenu, &[]),
-    (Command::CancelJob, &[]),
     (Command::Quit, &[]),
 ];
 

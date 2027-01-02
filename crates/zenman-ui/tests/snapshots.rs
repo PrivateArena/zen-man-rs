@@ -173,6 +173,15 @@ enum Scene {
         /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
         tag: &'static str,
     },
+    /// The **Transfer Center** panel (Transfer Center plan §3.3, M0), stacked bottom-right over the
+    /// listing: one finished paste — real figures row, full bar, summary, `Close` — in the corner
+    /// the extract family mirrors. The panel state is *stamped* (`drive_transfer`), not raced:
+    /// a live job's counters are a worker thread's business, and a baseline must mean the same
+    /// pixels on every run of one checkout (the `Index { running: true }` freeze, same rule).
+    Transfer {
+        /// The `common::session`/`listing_tree` tag — distinct per baseline so the trees never share.
+        tag: &'static str,
+    },
 }
 
 /// Which drawer [`Scene::Drawer`] opens.
@@ -231,6 +240,7 @@ const REFERENCE_MAP: &[(&str, &str, &str)] = &[
     ("25-quick-launch.png", "", "the left drawer with one Quick Launch row hovered, so the hover-revealed `edit` glyph and `×` both show — ours alone: Quick Launch is a port-only section with no Go counterpart, and no reference frame shows it (empty Go reference)"),
     ("26-row-drag.png", "", "the left drawer mid-drag: a Quick Launch row carried by its grip, the pointer held over the gap under its neighbour, the drop bar painted — ours alone: neither the grip nor the reorder exists in Go, so no reference frame can show one (empty Go reference)"),
     ("27-row-convert.png", "", "the left drawer mid-drag over the *other* list: a bookmark carried by its grip and parked inside the Quick Launch section, whose band is outlined as the drop target — ours alone: the two user lists and the conversion between them are both port-only, so no reference frame has either to point at (empty Go reference)"),
+    ("28-transfer-panel.png", "", "the Transfer Center panel of a finished paste, bottom-right over the listing — ours alone: Go had no paste/move progress UI at all (`plan §2`: the extract-status handler exists, its caller does not), so no reference frame shows one (empty Go reference)"),
 ];
 
 /// The `REFERENCE_MAP` row of one baseline: its Go reference (empty when it has none) and the note.
@@ -291,6 +301,7 @@ impl Scene {
             Self::QuickLaunch { .. } => "25-quick-launch.png",
             Self::RowDrag { .. } => "26-row-drag.png",
             Self::RowConvert { .. } => "27-row-convert.png",
+            Self::Transfer { .. } => "28-transfer-panel.png",
         }
     }
 
@@ -316,6 +327,7 @@ impl Scene {
             | Self::QuickLaunch { tag }
             | Self::RowDrag { tag }
             | Self::RowConvert { tag }
+            | Self::Transfer { tag }
             | Self::Index { tag, .. } => tag,
         }
     }
@@ -428,6 +440,7 @@ impl Scene {
             | Self::AppMenu { tag }
             | Self::Drawer { tag, .. }
             | Self::ActionLog { tag }
+            | Self::Transfer { tag }
             | Self::Index { tag, .. } => {
                 app.set_layout(panes_for(LayoutMode::Single));
                 app.open_tab(PaneSlot::Left, fixture_path(&common::listing_tree(tag)));
@@ -666,6 +679,7 @@ fn render(scene: &Scene) -> Option<RgbaImage> {
         Scene::QuickLaunch { .. } => drive_quick_launch(&mut harness),
         Scene::RowDrag { .. } => drive_row_drag(&mut harness),
         Scene::RowConvert { .. } => drive_row_convert(&mut harness),
+        Scene::Transfer { .. } => drive_transfer(&mut harness),
         Scene::Index { running, .. } => drive_index(&mut harness, *running),
     }
 
@@ -1036,6 +1050,47 @@ fn drive_row_drag(harness: &mut Harness<'static, ZenApp>) {
         "the frame that is about to be painted is not carrying a row"
     );
     assert_labels(harness, &["move Quick A", "Quick A", "Quick B"]);
+}
+
+/// The frame of [`Scene::Transfer`]: the listing settled, one **finished** transfer panel stamped
+/// into `ZenApp::transfers`, and a frame to lay it out. The counters are frozen, not raced against
+/// a worker — `drive_index`'s rule for the same reason (a live job's numbers change between two
+/// runs of one checkout, and the baseline must not) — but the panel is the real type the shell's
+/// `observe` pushes, and the drawing, the stacking and the `Close` affordance are the shipped ones.
+fn drive_transfer(harness: &mut Harness<'static, ZenApp>) {
+    settle(harness);
+    harness
+        .state_mut()
+        .transfers
+        .push(zenman_ui::panels::transfer::TransferPanel {
+            id: zenman_core::jobs::JobId(u64::MAX),
+            origin: zenman_core::session::Origin(7),
+            label: "Paste 2 item(s)".to_string(),
+            kind: zenman_core::jobs::JobKind::Paste,
+            frac: 1.0,
+            spinner: false,
+            phase: zenman_core::jobs::JobPhase::Transferring,
+            current: Some("quarterly-report.txt".to_string()),
+            files_done: 2,
+            files_total: Some(2),
+            bytes_done: 0,
+            bytes_total: None,
+            live: false,
+            summary: Some("2 placed, 0 skipped, 0 failed".to_string()),
+            error: None,
+        });
+    harness.run();
+    // The frame that was *just painted* still carries the panel: `tick` must not have folded the
+    // stamped state away (no slot answers the sentinel id, and a panel that stopped claiming to be
+    // live is the rule; a panel that *vanished* would make the artefact a picture of a listing).
+    assert!(
+        harness
+            .state()
+            .transfers
+            .iter()
+            .any(|p| p.id == zenman_core::jobs::JobId(u64::MAX)),
+        "the rendered frame still shows the transfer panel"
+    );
 }
 
 /// `27-row-convert`: the left drawer with a bookmark *held* over the other user list, the section
@@ -2217,6 +2272,19 @@ fn row_convert_snapshot_renders_or_skips_with_a_reason() {
         &image,
         0.2,
         "the left drawer with a bookmark held over the Quick Launch section and its band outlined",
+    );
+}
+
+#[test]
+fn transfer_panel_snapshot_renders_or_skips_with_a_reason() {
+    let scene = Scene::Transfer {
+        tag: "snap-transfer",
+    };
+    let Some(image) = render(&scene) else { return };
+    assert_covers(
+        &image,
+        0.2,
+        "the listing with a finished transfer panel in its bottom-right corner",
     );
 }
 

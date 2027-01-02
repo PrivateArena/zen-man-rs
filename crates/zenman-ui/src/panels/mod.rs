@@ -17,3 +17,6 @@ pub mod size_tree;
 pub mod status_bar;
 pub mod switcher;
 pub mod tab_bar;
+/// The Transfer Center panels (plan §3.3 M0): one modeless progress panel per running/finished
+/// paste, the `dialogs/extract.rs` family grown into the bottom-right corner.
+pub mod transfer;

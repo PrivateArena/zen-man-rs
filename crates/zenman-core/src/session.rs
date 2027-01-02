@@ -39,7 +39,9 @@ use crate::history::codec::{ActionEntry, ActionLog, ActionType};
 use crate::history::revert::{self as revert_ops, RevertReport, ensure_reversible};
 use crate::history::store::{ActionLogStore, LogId};
 use crate::index::intent::{IndexIntent, IndexOp, SharedIntent};
-use crate::jobs::{CancelToken, JobId, JobInfo, JobKind, JobRegistry, JobResult, JobSpec};
+use crate::jobs::{
+    CancelToken, JobId, JobInfo, JobKind, JobPhase, JobRegistry, JobResult, JobSpec,
+};
 use crate::limits::Limits;
 use crate::ops::chmod::{self, ChmodReport, ChmodReq};
 use crate::ops::clipboard::{self, Clipboard, ClipboardStore};
@@ -51,7 +53,7 @@ use crate::ops::r#move::{MoveFs, OsMoveFs};
 use crate::ops::open::{self, OpenReport};
 use crate::ops::paste::{self, PasteMode, PasteOutcome, PasteReport, PasteReq};
 use crate::ops::rename::{self, RenameReport, RenameReq};
-use crate::ops::{ConflictPolicy, guard};
+use crate::ops::{ConflictPolicy, guard, transfer};
 use crate::path::{AbsPath, FsPath, VfsKind};
 use crate::platform::Env;
 use crate::platform::env_probe::ProbeReport;
@@ -1893,6 +1895,38 @@ impl Session {
         let sess = self.clone();
         let req = req.clone();
         self.inner.jobs.attach(spec, move |cancel, progress| {
+            // Transfer Center plan §3.1/§5-M0: the cheap scan comes first, so the bar has honest
+            // totals before the walk. The unit is one entry (plan §3.1): every entry below the top
+            // plus each top-level source itself — one rename is one unit, which is why a pure
+            // same-device rename cut never walks at all (`needs_counting`).
+            progress.set_phase(JobPhase::Counting);
+            let host: Vec<AbsPath> = guarded.allowed.iter().map(|a| a.source.clone()).collect();
+            let top = u64::try_from(host.len()).unwrap_or(u64::MAX);
+            let counted = if transfer::needs_counting(&host, &req.dest, req.mode) {
+                // A `Cancelled` here propagates before any totals are set: the job ends
+                // Cancelled with no half-set-total surprise (plan §5-M0).
+                transfer::count_sources(&host, cancel)?
+            } else {
+                transfer::Counts::default()
+            };
+            // M0: bytes total from the size cache is a follow-up (`SizeService::lookup_many` can
+            // prove a subtree with `F_SUBTREE_KNOWN`, but wiring that batched lookup through this
+            // worker is the next milestone's job); `fraction()` prefers bytes and falls back to
+            // the file ratio, so the bar works from counts alone meanwhile.
+            let total_bytes: Option<u64> = None;
+            progress.set_totals(total_bytes, Some(counted.units_for(top)));
+            if let Some(need) = total_bytes {
+                // The stub's `0/0` is a platform with no meter and Windows' refusal a platform
+                // that will not answer; neither may refuse the paste (plan §3.5: the refusal is
+                // for volumes *known* too small).
+                let free = env
+                    .disk_space(&req.dest)
+                    .ok()
+                    .filter(|space| space.total > 0)
+                    .map(|space| space.free);
+                transfer::room_ok(&req.dest, need, free)?;
+            }
+            progress.set_phase(JobPhase::Transferring);
             let mut report =
                 paste::paste(env.as_ref(), fs.as_ref(), &req, &guarded, cancel, progress)?;
             if let Some(entry) = report.log_entry() {

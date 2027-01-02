@@ -22,6 +22,9 @@
 //! Step 9c added the rest of the write path, all of it on top of the same two pieces rather than
 //! re-deriving any of it:
 //!
+//! The Transfer Center M0 (`.scratch/TRANSFER_CENTER_PLAN.md` §5-M0) added [`transfer`]: the cheap
+//! scan that gives a paste honest totals before its first byte, the pure-rename cut that must not
+//! pay for that scan, and the free-space pre-flight comparison.
 //! * [`delete`] — trash-first deletion with the plan §6.2 **D6** fallback ladder and a per-source outcome;
 //! * [`rename`] — single and batch rename, Go's parent-rename source rewrite included, through
 //!   [`ConflictPolicy`] and [`crate::ops::r#move::move_item`];
@@ -62,6 +65,7 @@ pub mod r#move;
 pub mod open;
 pub mod paste;
 pub mod rename;
+pub mod transfer;
 
 use std::sync::Arc;
 
@@ -181,6 +185,13 @@ pub trait ProgressSink: Send + Sync {
     /// `bytes` newly written, `files` newly completed items, `current` the name being worked on (`""`
     /// when the walk is between items).
     fn advance(&self, bytes: u64, files: u64, current: &str);
+
+    /// Announce the stage of a transfer walk ([`crate::jobs::JobPhase`]; Transfer Center plan §5-M0).
+    ///
+    /// Default no-op: the sink's contract is the counters, and a sink that does not care which
+    /// stage moved them (every test double, [`NoProgress`], the archive paths) loses nothing by
+    /// ignoring it.
+    fn set_phase(&self, _phase: crate::jobs::JobPhase) {}
 }
 
 impl ProgressSink for crate::jobs::Progress {
@@ -191,6 +202,10 @@ impl ProgressSink for crate::jobs::Progress {
             files,
             (!current.is_empty()).then(|| current.to_string()),
         );
+    }
+
+    fn set_phase(&self, phase: crate::jobs::JobPhase) {
+        crate::jobs::Progress::set_phase(self, phase);
     }
 }
 

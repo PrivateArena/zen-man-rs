@@ -171,6 +171,24 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
+/// Which stage a transfer job is in — the phase field of the Transfer Center (plan §5-M0; the phase
+/// enum shape is modelled on the Kevat study §5-M0, whose rule is *never let a phase read as hung*).
+///
+/// Only [`JobKind::Paste`] drives this today: the counting walk, the transfer walk, and the teardown
+/// half of a cross-device move. Other jobs leave the [`Default`] value and the Transfer Center must
+/// not read meaning into it for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPhase {
+    /// Walking the sources to establish totals.
+    #[default]
+    Counting,
+    /// Placing entries at the destination (renames, copies, links, merges).
+    Transferring,
+    /// Removing a cross-device move's sources after its destination is whole.
+    Removing,
+}
+
 /// Byte/item counters of a running job — the payload of [`JobEvent::Progress`].
 ///
 /// The `Option`s are the point: `(undefined files)` (plan §2.4, [`crate::metrics::FileSizes`]) came
@@ -188,6 +206,8 @@ pub struct JobProgress {
     pub total_files: Option<u64>,
     /// The item currently being worked on — the only place a filename appears in a progress event.
     pub current: Option<String>,
+    /// The stage the job is in; [`JobPhase::default()`] for jobs that do not track phases.
+    pub phase: JobPhase,
 }
 
 impl JobProgress {
@@ -200,6 +220,7 @@ impl JobProgress {
             total_bytes,
             total_files,
             current: None,
+            phase: JobPhase::Counting,
         }
     }
 
@@ -435,6 +456,18 @@ impl Progress {
             let mut guard = lock(&self.state);
             guard.latest.total_bytes = total_bytes;
             guard.latest.total_files = total_files;
+            guard.latest.clone()
+        };
+        self.emit(next, true);
+    }
+
+    /// Set the transfer phase, bypassing the throttle like [`Self::set_totals`]: a phase change is a
+    /// structural event the panel must see at once, and the new value rides on every later report
+    /// until the next change. Dropped after [`Self::flush`] like every other report.
+    pub fn set_phase(&self, phase: JobPhase) {
+        let next = {
+            let mut guard = lock(&self.state);
+            guard.latest.phase = phase;
             guard.latest.clone()
         };
         self.emit(next, true);
@@ -1338,6 +1371,81 @@ mod tests {
                 < 2_000,
             "the throttle/coalescing kept the event count down"
         );
+    }
+
+    fn phases_of(events: &[EngineEvent]) -> Vec<JobPhase> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::JobProgress { progress, .. } => Some(progress.phase),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Transfer Center M0 (plan §5-M0): a phase change is forced out like a total, and one the
+    /// table has *published* before the next change arrives is published too — the panel must see
+    /// `Counting` as its own event, not only the phase the job happened to be in when the
+    /// 50 ms window next opened. The worker parks on a handshake instead of a timed sleep, so
+    /// the ordering is deterministic even with the whole suite contending for cores.
+    #[test]
+    fn a_phase_change_reaches_the_table_as_its_own_progress_event() {
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_flag = Arc::clone(&published);
+        let reg = JobRegistry::new();
+        reg.attach(spec(&reg, JobKind::Paste), move |_c, p| {
+            p.set_phase(JobPhase::Counting);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker_flag.load(std::sync::atomic::Ordering::Acquire)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            p.set_totals(None, Some(10));
+            p.set_phase(JobPhase::Transferring);
+            Ok(JobResult::done((), "phased"))
+        });
+        // Poll until the *table* has published a Counting progress event (not merely received
+        // one): that is the coalescing boundary the panel lives behind.
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            events.extend(reg.poll());
+            if phases_of(&events).contains(&JobPhase::Counting) {
+                published.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let mut events_done = wait_for(&reg, saw_finish);
+        events.append(&mut events_done);
+        // One more drain: a progress that became due beside the terminal event is published in
+        // the rounds after it (`wait_paste` in the contract tests keeps the same allowance).
+        for _ in 0..200 {
+            events.extend(reg.poll());
+            if phases_of(&events).contains(&JobPhase::Transferring) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let phases = phases_of(&events);
+        let last_counting = phases
+            .iter()
+            .rposition(|p| *p == JobPhase::Counting)
+            .expect("the counting phase reaches the table");
+        let first_transfer = phases
+            .iter()
+            .position(|p| *p == JobPhase::Transferring)
+            .expect("the transferring phase reaches the table");
+        assert!(
+            last_counting < first_transfer,
+            "Counting is published before Transferring: {phases:?}"
+        );
+        let totals = events.iter().find_map(|e| match e {
+            EngineEvent::JobProgress { progress, .. } => progress.total_files,
+            _ => None,
+        });
+        assert_eq!(totals, Some(10), "totals ride the same channel");
     }
 
     #[test]

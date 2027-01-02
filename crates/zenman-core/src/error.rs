@@ -248,6 +248,21 @@ pub enum CoreError {
     #[error("too many {what}: the limit is {limit}")]
     CapacityExceeded { what: &'static str, limit: usize },
 
+    /// The destination volume cannot hold the job's known byte total (the Transfer Center plan
+    /// §3.5 free-space pre-flight: refuse *before* writing, do not surprise the user with an
+    /// `ENOSPC` mid-walk). Go had no equivalent — it surfaced the mid-walk `ENOSPC` as an
+    /// `Io` 500 — so this is an addition, in the [`CoreError::CapacityExceeded`] family of
+    /// "the container is too small" answers.
+    #[error("not enough space on {dest}: need {need} bytes, {have} free")]
+    NoSpace {
+        /// The destination that is too small.
+        dest: String,
+        /// Bytes the job's proven total needs.
+        need: u64,
+        /// Bytes the platform reported as available to this caller.
+        have: u64,
+    },
+
     /// A settings-file failure: a schema this build cannot read, or a `limits.*` override outside
     /// what the engine will walk. Plan §5.4's `store/config.rs` row requires both `validate()` and
     /// `migrate()` to *refuse* rather than clamp — silently accepting a newer schema is how the Go app
@@ -296,6 +311,7 @@ impl CoreError {
             Self::Shell { .. } => "shell_error",
             Self::Watcher { .. } => "watcher_error",
             Self::CapacityExceeded { .. } => "capacity_exceeded",
+            Self::NoSpace { .. } => "no_space",
             Self::Config { .. } => "config_error",
             Self::Unsupported { .. } => "unsupported",
         }
@@ -376,6 +392,9 @@ impl CoreError {
             Self::Shell { .. } => 500,
             Self::Watcher { .. } => 500,
             Self::CapacityExceeded { .. } => 507,
+            // `CapacityExceeded`'s 507 (Insufficient Storage) is the same answer this variant
+            // means; Go never got here, so the code is borrowed from the neighbour, not measured.
+            Self::NoSpace { .. } => 507,
             // Go answered a bad request body with 400 (`err-chmod-octaltext.json`); a rejected config
             // is the same class of input error, and there is no Go status for it because Go never had
             // a config error at all.
