@@ -1386,9 +1386,11 @@ impl Session {
     /// `prune: false` — the two halves of §2's manual repair, which is what the design's escape
     /// hatch has to be made of).
     ///
-    /// Two steps, in this order, and the order is the point:
+    /// Two steps, in this order, and the order is the point — the steps are public on their own
+    /// too ([`Self::size_reset`], [`Self::dir_size_remeasure`]) so one gesture can reset a whole
+    /// selection and then walk it; this is the pair in sequence on one path.
     ///
-    /// 1. **Forget.** [`SizeService::note_ops`] with one [`IndexOp::Refreshed`] for `path` *is*
+    /// 1. **Forget.** [`Self::size_reset`] — [`SizeService::note_ops`] with one [`IndexOp::Refreshed`] for `path` *is*
     ///    §9.2's delete triple — the key, its whole subtree range, and every strict ancestor — so a
     ///    reset travels the same road a mutation's invalidation does rather than inventing a second
     ///    delete path. The mirror drops now (so the row reads `--` on the next frame), the durable
@@ -1397,7 +1399,7 @@ impl Session {
     ///    crash resurrects. The op goes to the size cache only, never through [`Self::note_index`]:
     ///    nothing changed on disk, and the user's search index has no business learning about a
     ///    measurement (§9.5's `note_self_write` is the same sizes-only note for the same reason).
-    /// 2. **Re-walk.** A [`JobKind::DirSize`] job whose [`DirSizeOpts`] carry `prune: false`: the
+    /// 2. **Re-walk.** [`Self::dir_size_remeasure`] — a [`JobKind::DirSize`] job whose [`DirSizeOpts`] carry `prune: false`: the
     ///    pruning walk *credits* a child's
     ///    clean row instead of reading it, which is precisely the behaviour a repair must not have —
     ///    the one row the caller distrusts would be the one row not re-measured. It is a job for the
@@ -1410,15 +1412,39 @@ impl Session {
     /// the type only so this method stays a drop-in beside [`Self::dir_size`].
     #[must_use]
     pub fn dir_size_fresh(&self, path: &AbsPath, origin: Origin) -> Receipt<DirSizeStat> {
-        // Step 1 (§9.2's shape, §9.5's sizes-only note), durable before the walk (§9.3: losing a
-        // delete is the wrong number, so this one is not left in a queue).
-        self.inner
-            .sizes
-            .note_ops(std::slice::from_ref(&IndexOp::Refreshed {
-                path: path.clone(),
-            }));
+        self.size_reset(std::slice::from_ref(path));
+        self.dir_size_remeasure(path, origin)
+    }
+
+    /// §11.3 step 1 as its own verb: forget the cached rows for **many** directories at once.
+    /// One `note_ops` carrying one [`IndexOp::Refreshed`] per path — §9.2's triple, §9.5's
+    /// sizes-only note, see [`Self::dir_size_fresh`] for what the op is and why it never feeds
+    /// the index — and then **one** `flush()`, which is the whole reason this is a batch: a
+    /// 40-directory selection pays one fsync, not forty. The caller owes the walks that follow
+    /// to [`Self::dir_size_remeasure`]; forgetting without re-walking leaves the rows `--`,
+    /// which is honest but not helpful.
+    pub fn size_reset(&self, paths: &[AbsPath]) {
+        if paths.is_empty() {
+            return;
+        }
+        let ops: Vec<IndexOp> = paths
+            .iter()
+            .map(|path| IndexOp::Refreshed { path: path.clone() })
+            .collect();
+        self.inner.sizes.note_ops(&ops);
+        // Durable before the walks (§9.3: losing a delete is the wrong number, so this one is
+        // not left in a queue). `flush()` blocks on the worker's ack — one fsync, on the
+        // command path a deliberate gesture reaches, never in a loop.
         self.inner.sizes.flush();
-        // Step 2 (§8.7's trust walk).
+    }
+
+    /// §11.3 step 2 as its own verb: a [`JobKind::DirSize`] job with `prune: false` —
+    /// [`Self::dir_size_fresh`]'s trust walk, which never looks at the cache, so the caller
+    /// owes the reset ([`Self::size_reset`]) or the rows the gesture replaces are the ones
+    /// §9.2 has already dropped. Answers [`Receipt::Running`] like [`Self::dir_size`]; the
+    /// number arrives as [`EngineEvent::DirSizeReady`].
+    #[must_use]
+    pub fn dir_size_remeasure(&self, path: &AbsPath, origin: Origin) -> Receipt<DirSizeStat> {
         let dirs = Arc::clone(&self.inner.dirs);
         let path = path.clone();
         let label = format!("Size of {path}");

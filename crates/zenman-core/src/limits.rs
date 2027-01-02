@@ -126,10 +126,13 @@ pub const SIZE_CACHE_REPAIR_BUDGET_MS: u64 = 250;
 /// session can have outstanding.
 pub const SIZE_CACHE_PROOF_RING: usize = 4_096;
 
-/// Age after which a cached row answers \"unknown\" (`docs/size-cache-design.md` §2). `None` is
-/// the default and the legacy behaviour: a row is believed until an op invalidates it; setting it
-/// turns time itself into the invalidation backstop.
-pub const SIZE_CACHE_MAX_AGE: Option<Duration> = None;
+/// Age after which a cached row answers \"unknown\" (`docs/size-cache-design.md` §2), and the age
+/// at which the startup vacuum deletes it from the file (§13's prune, §14's compaction).
+/// 30 days is the backstop half of the invalidation story: `note_missing` is the event-driven
+/// half, and this is what bounds the cache's disk footprint for rows nothing ever re-walks.
+/// `None` remains available for a session that wants the legacy behaviour — believe every row
+/// until an op invalidates it.
+pub const SIZE_CACHE_MAX_AGE: Option<Duration> = Some(Duration::from_secs(30 * 24 * 60 * 60));
 
 /// Per-directory TTLs, indexed by [`DirCacheTier`].
 ///

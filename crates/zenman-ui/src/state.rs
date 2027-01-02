@@ -3072,6 +3072,18 @@ impl AppModel {
         })
     }
 
+    /// `true` when the tab is the **shown** tab of its pane — its id is the pane's active slot.
+    /// Every docked pane draws its active tab, so this is the question "is the user looking at
+    /// this tab?", and a tab that exists but sits in the strip answers no.
+    #[must_use]
+    pub fn tab_is_shown(&self, tab: TabId) -> bool {
+        self.tab_index(tab).is_some_and(|(slot, ix)| {
+            self.panes
+                .get(&slot)
+                .is_some_and(|pane| pane.active == ix && ix < pane.tabs.len())
+        })
+    }
+
     /// Mark every tab that lists `path` **or something inside it** for a reload (plan §4.3's "explicit
     /// invalidation on every `DirChanged` touching the path or an ancestor"), answering with how many
     /// tabs it caught.

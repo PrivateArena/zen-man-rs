@@ -334,7 +334,8 @@ Item 5's re-arm costs a prune walk per delete — fine for a stray delete, unacc
   (`a_delete_under_a_measured_tree_gets_the_new_number_back`, `a_delta_delete_never_rearms_the_gate`).
 * **The cache is trusted until the next *fresh* Size Tree entry.** Switching a tab into the mode
   (`SetFlat`) or duplicating a Size Tree tab marks `SizeTree::needs_rescan`; `tick_size_trees`
-  consumes it with `measure_size_fresh` → `dir_size_fresh` (forget root+subtree+ancestors, walk
+  consumes it with `measure_size_fresh` → `Session::size_reset` + `Session::dir_size_remeasure`
+  (the two steps `dir_size_fresh` runs in sequence: forget root+subtree+ancestors, walk
   `prune: false`) — one full rescan per entry reseeds whatever external changes the credited
   cache never saw. No TTL, watcher stays off; staleness between entries is the accepted trade.
 * **Everything else keeps the old shape**: plain-list/archive/other-mode deletes, quick-find
@@ -443,7 +444,7 @@ not `<name>` — the label would lie about the indent to buy back the count. Lef
 | click the triangle | fold/unfold that node; nothing else |
 | `ArrowLeft` / `ArrowRight` | fold / unfold (or step to parent / first child). `ArrowLeft` on a **never-listed** directory steps to its parent and fetches nothing — such a node already paints `▶` (§5.4's "unknown" buys a triangle, not a subtree), so there is nothing to fold, and a fetch is `ArrowRight`'s job alone (`ZenApp::fold_cursor`) |
 | `Ctrl+Del`, `C`, `X`, `V`, `F2`, right-click | work on deep rows: keys resolve through `row_by_key`, paths through `all_rows` (§6) |
-| hold right-click 1.5 s on a directory row | the existing `Folder size` gesture, on a deep row too (`measure_size` is keyed by `row_key`, which a deep row has) |
+| hold right-click 1.5 s on a directory row | the existing `Folder size` gesture, on a deep row too (the fresh route, `measure_size_fresh`, is keyed by `row_key`, which a deep row has) |
 | a right-press released between egui's click window and the 1.5 s timer | the hold debt is paid as a menu — and in a Size Tree it answers the **key-carrying** `ContextKey`, resolved against the painted order, so a deep row gets its menu too (`file_pane.rs:1253`) |
 | `Recursive listing ▸ *` | leave the mode: the tree's state is dropped with the mode (`SetFlat` clears it, as it clears `collapsed_groups` today) |
 | `Refresh` | re-list the root, drop `kids`, keep `collapsed`, clear `walk_failed`, re-ask |

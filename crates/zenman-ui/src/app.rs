@@ -4249,7 +4249,10 @@ impl ZenApp {
             .shown_tab(slot)
             .and_then(|tab| tab.row_by_key(key).and_then(|entry| tab.row_abs(entry)));
         if let Some(path) = found {
-            self.measure_size(slot, &path);
+            // The hold means "tell me the size of this *now*": the fresh route, so a clean
+            // cached row — however old — never answers in place of a measurement (§11.2's
+            // gesture, §11.3's repair).
+            self.measure_size_fresh(slot, &path);
         }
     }
 
@@ -4362,20 +4365,26 @@ impl ZenApp {
             );
             return;
         }
-        for path in &paths {
-            self.measure_size(slot, path);
-        }
+        // The whole selection is one gesture, so the whole selection is one reset: the fresh
+        // multi route forgets every path in one `flush()` and starts one walk per path (§11.2).
+        self.measure_sizes_fresh(slot, &paths);
     }
 
-    /// The one call into [`Session::dir_size`] (§11.2).
+    /// The one latch/dedup/track/ask sequence behind both size verbs (§11.2): the cached shortcut
+    /// ([`Session::dir_size`], `fresh == false`, what the Size Tree's auto-measure gate uses) or
+    /// the deliberate gesture's forget-then-walk pair ([`Session::size_reset`] +
+    /// [`Session::dir_size_remeasure`], `fresh == true`, §11.3's repair as a user verb).
     ///
     /// A clean cache row answers synchronously and reaches the rows through
     /// [`Self::resolve_tab_sizes`] — the same seam a page landing uses, not a second copy of the
-    /// read. A walk answers with a job, filed on the tab **by id**: that is what lets a second hold
-    /// on the same directory be dropped while a hold on its child still overlaps (§11.2's last
-    /// bullet), and it is what `JobFinished` clears the wait by — the terminal event names the job,
-    /// and only the job distinguishes "this walk is over" from "another one on this tab is over".
-    fn measure_size(&mut self, slot: PaneSlot, path: &AbsPath) {
+    /// read — and that shortcut is exactly what a fresh ask must not take, which is why the
+    /// gesture ([`Self::measure_size_fresh`], [`Self::measure_sizes_fresh`]) pays the reset
+    /// instead. A walk answers with a job, filed on the tab **by id**: that is what lets a second
+    /// hold on the same directory be dropped while a hold on its child still overlaps (§11.2's
+    /// last bullet), and it is what `JobFinished` clears the wait by — the terminal event names
+    /// the job, and only the job distinguishes "this walk is over" from "another one on this tab
+    /// is over".
+    fn measure_size_ask(&mut self, slot: PaneSlot, path: &AbsPath, fresh: bool) {
         let Some(ix) = self.shown_tab_index(slot) else {
             return;
         };
@@ -4399,7 +4408,13 @@ impl ZenApp {
             tab.tree.note_root_walk();
         }
         let origin = self.session.next_origin();
-        match self.session.dir_size(path, origin) {
+        let receipt = if fresh {
+            self.session.size_reset(std::slice::from_ref(path));
+            self.session.dir_size_remeasure(path, origin)
+        } else {
+            self.session.dir_size(path, origin)
+        };
+        match receipt {
             Receipt::Done(_) => self.resolve_tab_sizes(slot, ix),
             Receipt::Running { job, .. } => {
                 let tab_id = self.model.tab_at((slot, ix)).map(|tab| tab.id);
@@ -4422,12 +4437,22 @@ impl ZenApp {
         }
     }
 
-    /// The **fresh** twin of [`Self::measure_size`], asked once per entry into the mode
-    /// (`SizeTree::take_rescan`): [`Session::dir_size_fresh`] forgets the root's chain durably
-    /// (one `flush()` fsync — the same price Properties' Recalculate already pays, and memory-
-    /// only caches answer immediately) and re-walks with `prune: false`, reseeding the delta-
-    /// maintained cache (`size-tree` §8.5's trust-until-next-entry rule, `size-cache` §11.3's
-    /// two-step repair).
+    /// The cache-preferring ask: [`Self::measure_size_ask`] with `fresh == false`, so a clean
+    /// cached row answers synchronously. The Size Tree's auto-measure gate (`tick_size_trees`)
+    /// and the tab-restore route (`resolve_tab_sizes`) are the callers — the automatic paths
+    /// must stay cheap (§10's read-path rule), and only a deliberate gesture forces a re-read.
+    fn measure_size(&mut self, slot: PaneSlot, path: &AbsPath) {
+        self.measure_size_ask(slot, path, false);
+    }
+
+    /// The **fresh** twin of [`Self::measure_size`]: [`Self::measure_size_ask`] with
+    /// `fresh == true` — [`Session::size_reset`] forgets the root's chain durably (one `flush()`
+    /// fsync — the same price Properties' Recalculate pays, and memory-only caches answer
+    /// immediately) and [`Session::dir_size_remeasure`] re-walks with `prune: false`, reseeding
+    /// the delta-maintained cache (`size-tree` §8.5's trust-until-next-entry rule, `size-cache`
+    /// §11.3's two-step repair). Callers: the hold gesture and the `Folder size` menu rows —
+    /// "tell me the size of this *now*" — and the Size Tree's entry rescan
+    /// (`SizeTree::take_rescan`), which is no longer the only user of this door.
     ///
     /// Every latch and dedup step is `measure_size`'s, deliberately: the same `allow_remeasure` +
     /// `note_root_walk` bookkeeping (a fresh walk that fails latches exactly like an ordinary one
@@ -4436,32 +4461,55 @@ impl ZenApp {
     /// second job while the fresh walk runs, and a `Folder size` hold on the same root cannot
     /// double-ask).
     fn measure_size_fresh(&mut self, slot: PaneSlot, path: &AbsPath) {
+        self.measure_size_ask(slot, path, true);
+    }
+
+    /// `Folder size` for a **selection** of directories (§11.2's multi route): the same dedup
+    /// and latch bookkeeping as [`Self::measure_size_ask`] per path, but one
+    /// [`Session::size_reset`] for all of them — a 40-directory selection pays one fsync, not
+    /// forty — then one [`Session::dir_size_remeasure`] walk per path, each filed on the tab by
+    /// job id exactly like the single-path form.
+    fn measure_sizes_fresh(&mut self, slot: PaneSlot, paths: &[AbsPath]) {
         let Some(ix) = self.shown_tab_index(slot) else {
             return;
         };
-        if self
-            .model
-            .tab_at((slot, ix))
-            .is_some_and(|tab| tab.pending_size.values().any(|waiting| waiting == path))
-        {
+        // The dedup is `measure_size_ask`'s, per path: a directory the tab is already waiting on
+        // gets no second reset, no second walk, and — because it never reaches `waiting` — it is
+        // not even re-forgotten while its own walk runs.
+        let Some(tab) = self.model.tab_at((slot, ix)) else {
+            return;
+        };
+        let waiting: Vec<AbsPath> = paths
+            .iter()
+            .filter(|path| !tab.pending_size.values().any(|seen| seen == *path))
+            .cloned()
+            .collect();
+        if waiting.is_empty() {
             return;
         }
-        if let Some(tab) = self.model.tab_at_mut((slot, ix))
-            && tab.flat == FlatMode::SizeTree
-            && tab.path.host_abs().as_ref() == Some(path)
-        {
-            tab.tree.allow_remeasure();
-            tab.tree.note_root_walk();
+        for path in &waiting {
+            if let Some(tab) = self.model.tab_at_mut((slot, ix))
+                && tab.flat == FlatMode::SizeTree
+                && tab.path.host_abs().as_ref() == Some(path)
+            {
+                tab.tree.allow_remeasure();
+                tab.tree.note_root_walk();
+            }
         }
-        let origin = self.session.next_origin();
-        match self.session.dir_size_fresh(path, origin) {
-            Receipt::Done(_) => self.resolve_tab_sizes(slot, ix),
-            Receipt::Running { job, .. } => {
-                let tab_id = self.model.tab_at((slot, ix)).map(|tab| tab.id);
-                if let Some(info) = self.session.job_info(job) {
-                    self.jobs.track(info, Some(slot), tab_id);
-                    if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
-                        tab.pending_size.insert(job, path.clone());
+        self.session.size_reset(&waiting);
+        for path in &waiting {
+            let origin = self.session.next_origin();
+            match self.session.dir_size_remeasure(path, origin) {
+                Receipt::Done(_) => self.resolve_tab_sizes(slot, ix),
+                Receipt::Running { job, .. } => {
+                    let tab_id = self.model.tab_at((slot, ix)).map(|tab| tab.id);
+                    if let Some(info) = self.session.job_info(job) {
+                        self.jobs.track(info, Some(slot), tab_id);
+                        // Same rule as `measure_size_ask`: the wait is filed only for a tracked
+                        // job, because only a tracked job can end and clear it.
+                        if let Some(tab) = self.model.tab_at_mut((slot, ix)) {
+                            tab.pending_size.insert(job, path.clone());
+                        }
                     }
                 }
             }
@@ -4659,7 +4707,9 @@ impl ZenApp {
                 if !folder.store.is_archive()
                     && let Some(abs) = folder.host_abs()
                 {
-                    self.measure_size(slot, &abs);
+                    // The chip's click is a deliberate gesture, so it is the fresh route like
+                    // the hold and the selection row (§11.2).
+                    self.measure_size_fresh(slot, &abs);
                 }
             }
             other => self.notices.post(
@@ -5404,10 +5454,11 @@ impl ZenApp {
             // The quick-find answer ran above; this arm only keeps the match total.
             DialogKind::QuickFind { .. } => {}
             // Properties is informational except for one verb: `Recalculate` (§11.3) is the same
-            // measurement the hold asks for, minus the cache's belief — `Session::dir_size_fresh`
+            // two-step repair the hold and the `Folder size` rows now ask for — `Session::dir_size_fresh`
             // forgets the key, its subtree and its ancestor chain, then re-walks with `prune: false`
-            // (§8.7), which is the only walk that can re-measure a directory whose *children* have
-            // rows. Everything else about the card is a dismissal, which changes nothing.
+            // (§8.7), which is the walk that can re-measure a directory whose *children* have
+            // rows; the card is the route that never had a cached answer to hide behind.
+            // Everything else about the card is a dismissal, which changes nothing.
             DialogKind::Properties {
                 slot,
                 subject: Some(abs),

@@ -370,17 +370,25 @@ pub fn route(jobs: &mut JobsUi, model: &mut AppModel, event: EngineEvent) -> Rou
                         .map(|e| e.user_message())
                         .or(outcome.error.clone())
                         .unwrap_or_else(|| format!("job {:?} failed", id));
-                    if let Some((_, tab)) = slot
-                        .and_then(|(_, tab)| tab)
-                        .and_then(|tab| find_tab_mut(model, tab))
+                    let asking = slot.and_then(|(_, tab)| tab);
+                    // The toast is for a failure the user can see: a job no tab owns still
+                    // speaks up, and a job a tab owns speaks up only while that tab is the
+                    // shown tab of its pane. A background tab rooted at a deleted directory
+                    // re-runs its List job on every F5, and a toast about a folder the user
+                    // cannot see is the noise this gate removes — the error itself stays on the
+                    // tab, which is where a hidden tab's failure belongs (the synchronous page
+                    // failure at `app.rs`'s open path sets `tab.error` and posts nothing).
+                    let shown = asking.is_some_and(|tab| model.tab_is_shown(tab));
+                    if let Some(tab) = asking
+                        && let Some((_, asking_tab)) = find_tab_mut(model, tab)
                     {
                         // The error belongs to the asking tab only (plan §5.6: Go showed the last
                         // error globally and it followed the user between panes). `Arc` because
                         // `CoreError` is not `Clone` (plan §9.2, step 3).
-                        tab.error = error.clone();
-                        tab.pending.remove(&origin);
-                        notices.push((toast::Level::Error, text));
-                    } else {
+                        asking_tab.error = error.clone();
+                        asking_tab.pending.remove(&origin);
+                    }
+                    if asking.is_none() || shown {
                         notices.push((toast::Level::Error, text));
                     }
                     if let Some(pane) = slot

@@ -196,18 +196,6 @@ fn a_held_directory_row_starts_one_walk_and_then_paints_its_size() {
         "a fired hold is over, not still armed"
     );
     assert!(!ring_painted(&harness), "and the ring went with it");
-    // A second hold on the *same* row while the first is still on the books must not ask twice
-    // (§11.2). The tab's `pending_size` is the dedup, and it is only cleared by the terminal event.
-    harness.state_mut().run_command(
-        PaneSlot::Left,
-        PaneCommand::FolderSize {
-            key: "docs".to_string(),
-        },
-    );
-    // A second ask for the same directory while the first is still on the books must not start a
-    // second walk (§11.2's dedup); by now the first may have been answered, in which case the
-    // cache is what refuses. Either way: one job, and `walks` is the count that cannot race.
-    assert_eq!(walks(&harness), 1, "the same directory, twice: one walk");
     release(&mut harness, at);
     // The walk is a worker thread and a real filesystem read, so it is waited for on the wall clock
     // (`common::settle_until`, the same helper the flat listings use).
@@ -224,7 +212,23 @@ fn a_held_directory_row_starts_one_walk_and_then_paints_its_size() {
         (9 + 6 + 4_096, Some(3)),
         "readme.md + notes.txt + big.bin, off the walk the gesture started"
     );
-    assert_eq!(walks(&harness), 1, "and still exactly one walk");
+    // Part D changed this test's expectation, deliberately: a second hold is **not** answered
+    // from the cache. The row is clean by now — `measure_size` used to answer `Receipt::Done`
+    // in-frame on exactly such a row — and the gesture says "measure this now", so the fresh
+    // route forgets the chain and walks again. (The dedup that refuses a second ask while a job
+    // is *live* is `two_asks_for_one_directory_are_one_walk_and_a_gone_row_is_none`, which asks
+    // twice in one frame where the first cannot have finished.)
+    harness.state_mut().run_command(
+        PaneSlot::Left,
+        PaneCommand::FolderSize {
+            key: "docs".to_string(),
+        },
+    );
+    assert_eq!(
+        walks(&harness),
+        2,
+        "a clean cached row does not answer a hold: the gesture walks again"
+    );
     let cell = {
         let tab = shown(&harness);
         let entry = tab
@@ -627,6 +631,235 @@ fn an_archive_row_gets_nothing() {
     );
     assert_eq!(walks(&harness), before, "no walk from an archive listing");
     assert_eq!(waiting(&harness), 0, "and nothing filed as a wait");
+}
+
+/// Part D's selection route: `Folder size` over several selected directories asks the engine to
+/// forget the whole selection **once** — one `size_reset`, one flush, one fsync — and then walks
+/// **each** directory. The session is durable here because the thing counted is commits: a
+/// memory-only cache has none to count.
+#[test]
+fn a_folder_size_over_a_selection_resets_once_and_walks_every_directory() {
+    let root = clean("size-multi-fresh");
+    let run = root.join(".run"); // the data dir: a sibling, never an ancestor (§9.5)
+    let listing = root.join("listing");
+    for (dir, file, bytes) in [("a", "a.txt", 7usize), ("b", "b.txt", 11)] {
+        std::fs::create_dir_all(listing.join(dir)).expect("fixture directory");
+        std::fs::write(listing.join(dir).join(file), vec![b'x'; bytes]).expect("fixture file");
+    }
+    std::fs::create_dir_all(run.join("probe")).expect("probe dir");
+    let (session, _notes) = zenman_core::session::Session::open(
+        zenman_core::session::SessionPaths::new(
+            run.join("config.json"),
+            run.join("action.log"),
+            Some(run.join("zen-man.db")),
+            run.join("probe"),
+        )
+        .with_db_open(1, std::time::Duration::from_millis(1)),
+        zenman_core::store::config::ZenConfig::default(),
+        std::sync::Arc::new(common::NoDesktopEnv::new())
+            as std::sync::Arc<dyn zenman_core::platform::Env>,
+        zenman_core::limits::Limits::default(),
+    )
+    .expect("a session opens over a fresh directory");
+    for _ in 0..2_500 {
+        if session.size_cache().is_ready() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let mut app = ZenApp::new(session, Vec::new());
+    app.set_layout(panes_for(LayoutMode::Single));
+    app.open_tab(PaneSlot::Left, fs_path(&listing));
+    let mut harness = build(app);
+    settle(&mut harness);
+    // Warm both directories, durably: the gesture below is aimed at a cache that **can** answer,
+    // which is exactly the case the old shortcut used to answer synchronously.
+    for name in ["a", "b"] {
+        harness
+            .state()
+            .session
+            .dir_size_walk(
+                &row_abs(&harness, name),
+                &DirSizeOpts::default(),
+                &zenman_core::jobs::CancelToken::new(),
+                &SilentSink,
+            )
+            .expect("the warm walk");
+    }
+    harness.state().session.flush_sizes();
+    let before = harness.state().session.size_cache().durable_commits();
+    // Select both directories and ask once: the click seam's own algebra, one plain click and
+    // one ctrl-add.
+    {
+        let app = harness.state_mut();
+        let tab = app.model.tab_at_mut((PaneSlot::Left, 0)).expect("the tab");
+        let key_at = |ix: usize| match ix {
+            0 => Some("a"),
+            1 => Some("b"),
+            _ => None,
+        };
+        tab.sel.apply(
+            zenman_ui::widgets::virtual_list::SelKind::Single,
+            0,
+            2,
+            key_at,
+        );
+        tab.sel
+            .apply(zenman_ui::widgets::virtual_list::SelKind::Add, 1, 2, key_at);
+        assert_eq!(tab.sel.len(), 2, "both directories are selected");
+    }
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .dispatch(PaneSlot::Left, zenman_ui::keymap::Command::FolderSize, &ctx);
+    assert_eq!(walks(&harness), 2, "one walk per selected directory");
+    assert_eq!(
+        harness.state().session.size_cache().durable_commits(),
+        before + 1,
+        "the reset of a whole selection is one fsync, not one per directory"
+    );
+}
+
+// ------------------------------------------------------------- a toast belongs to the shown tab
+//
+// Part A's contract, at the seam that owns it: `route` gives a failed job's error to the asking
+// tab, but only raises the toast when the asking tab is the shown tab of its pane — or when no
+// tab owns the job at all. The F5 scenario this removes: every background tab rooted at a
+// deleted directory re-runs its List job on every reload, and each one used to post an Error
+// toast about a folder the user cannot see.
+
+/// A tracked job slot paneled to the left, owned by `tab` (or by nobody).
+fn job_slot(
+    id: zenman_core::jobs::JobId,
+    origin: zenman_core::session::Origin,
+    tab: Option<zenman_ui::state::TabId>,
+) -> zenman_ui::jobs_ui::JobSlot {
+    zenman_ui::jobs_ui::JobSlot {
+        id,
+        origin,
+        kind: JobKind::List,
+        label: "listing".into(),
+        pane: Some(PaneSlot::Left),
+        tab,
+        frac: 0.0,
+        spinner: true,
+        live: true,
+        current: None,
+        bytes_done: 0,
+        bytes_total: None,
+        files_done: 0,
+        files_total: None,
+        phase: zenman_core::jobs::JobPhase::default(),
+    }
+}
+
+/// One failed List job with the typed error `route` writes onto the asking tab.
+fn failed_list(
+    id: zenman_core::jobs::JobId,
+    origin: zenman_core::session::Origin,
+) -> zenman_core::events::EngineEvent {
+    zenman_core::events::EngineEvent::JobFinished {
+        id,
+        kind: JobKind::List,
+        origin,
+        outcome: zenman_core::jobs::JobOutcome {
+            status: zenman_core::jobs::JobStatus::Failed,
+            summary: "listing failed".into(),
+            moved: Vec::new(),
+            warnings: Vec::new(),
+            error: Some("no such directory".into()),
+            bytes_copied: 0,
+        },
+        payload: zenman_core::events::JobPayload::None,
+        error: Some(std::sync::Arc::new(
+            zenman_core::error::CoreError::NotFound {
+                path: "/gone".into(),
+                source_path: None,
+            },
+        )),
+    }
+}
+
+#[test]
+fn a_failed_job_on_a_hidden_tab_sets_the_error_and_posts_no_toast() {
+    // (was: every failed job toasted, shown tab or not — part A asked for the gate, and this
+    // suite had no case either way; the active-tab half keeps the old promise alive.)
+    let mut harness = pane_harness("size-hidden-fail");
+    // A second tab in the pane, **not** active: the shown tab stays index 0.
+    let hidden = {
+        let app = harness.state_mut();
+        let id = app.model.next_tab_id();
+        let pane = app.model.pane_mut(PaneSlot::Left);
+        pane.tabs.push(Tab::new(id, FsPath::ROOT, "/gone"));
+        assert_eq!(pane.active, 0, "the new tab is not the shown tab");
+        id
+    };
+    let notices = {
+        let app = harness.state_mut();
+        let origin = zenman_core::session::Origin(101);
+        app.jobs.by_origin.insert(
+            origin,
+            job_slot(zenman_core::jobs::JobId(101), origin, Some(hidden)),
+        );
+        zenman_ui::jobs_ui::route(
+            &mut app.jobs,
+            &mut app.model,
+            failed_list(zenman_core::jobs::JobId(101), origin),
+        )
+    };
+    assert!(
+        !notices
+            .iter()
+            .any(|(level, _)| *level == zenman_ui::widgets::toast::Level::Error),
+        "a hidden tab's failure is not a toast: {notices:?}"
+    );
+    assert!(
+        harness
+            .state()
+            .model
+            .tab_at((PaneSlot::Left, 1))
+            .expect("the hidden tab")
+            .error
+            .is_some(),
+        "the error still belongs to the asking tab"
+    );
+    // The same failure on the **shown** tab still toasts.
+    let shown_id = harness.state().model.panes[&PaneSlot::Left].tabs[0].id;
+    let notices = {
+        let app = harness.state_mut();
+        let origin = zenman_core::session::Origin(102);
+        app.jobs.by_origin.insert(
+            origin,
+            job_slot(zenman_core::jobs::JobId(102), origin, Some(shown_id)),
+        );
+        zenman_ui::jobs_ui::route(
+            &mut app.jobs,
+            &mut app.model,
+            failed_list(zenman_core::jobs::JobId(102), origin),
+        )
+    };
+    assert!(
+        notices
+            .iter()
+            .any(|(level, _)| *level == zenman_ui::widgets::toast::Level::Error),
+        "a failure the user can see is still an Error toast: {notices:?}"
+    );
+    // …and a job no tab owns speaks up too (there is no tab to keep the error).
+    let notices = {
+        let app = harness.state_mut();
+        let origin = zenman_core::session::Origin(103);
+        zenman_ui::jobs_ui::route(
+            &mut app.jobs,
+            &mut app.model,
+            failed_list(zenman_core::jobs::JobId(103), origin),
+        )
+    };
+    assert!(
+        notices
+            .iter()
+            .any(|(level, _)| *level == zenman_ui::widgets::toast::Level::Error),
+        "an unowned job still raises its failure: {notices:?}"
+    );
 }
 
 // --------------------------------------------------------------------- the refresh pass (§10.4)

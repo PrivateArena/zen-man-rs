@@ -1847,10 +1847,27 @@ fn a_hold_on_a_deep_folder_measures_that_folder() {
         labels.iter().any(|l| l.ends_with("x/noread")),
         "the hold on the deep row measured THAT folder: {labels:?}"
     );
+    // Part D changed this count deliberately. The hold is the fresh route now, and the fresh
+    // route's reset is §9.2's delete triple — subject, subtree, **and every strict ancestor**,
+    // the same triple `dir_size_fresh` (Properties ▸ Recalculate) has always run on a deep row.
+    // The root's row counted `noread`'s bytes, so it goes too, and §8.4's gate then self-heals:
+    // exactly one re-ask of the root, which lands and satisfies — three walks, stable, and the
+    // loop-proof says not a fourth.
+    common::settle_until(&mut harness, "the gate's one root re-ask to land", |h| {
+        walks(h) == 3 && shown(h).pending_size.is_empty()
+    });
+    let labels: Vec<String> = harness
+        .state()
+        .jobs
+        .by_origin
+        .values()
+        .map(|job| job.label.clone())
+        .collect();
     assert_eq!(
         walks(&harness),
-        2,
-        "one new walk — the deep one — and not a re-ask of the root: {labels:?}"
+        3,
+        "the entry walk, the hold's deep walk, and ONE re-ask of the root the reset forgot: \
+         {labels:?}"
     );
     // …and the deep folder's mode comes back with `noread`'s guard, however the test ended.
 }

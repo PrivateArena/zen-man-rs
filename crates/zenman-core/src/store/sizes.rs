@@ -1011,42 +1011,61 @@ impl SizeStore {
     }
 
     /// Delete every row whose `walked_at` is strictly older than `epoch_secs` (§13). Returns the
-    /// number of rows deleted; the delete is one batched, durable commit.
+    /// number of rows deleted, in **one** write transaction whose `retain` deletes as it walks.
+    ///
+    /// The in-place delete is the point. The shape that reads the doomed keys into a `Vec` first is
+    /// one more transaction and a peak allocation of every dead key in the cache, and the caller
+    /// that matters — §13's age backstop, run at open before the compaction that shrinks the file
+    /// (§14) — is exactly the call that can find hundreds of thousands of dead rows, in a store
+    /// whose whole design brief is that it must not outgrow its welcome. `retain`'s predicate is
+    /// both the decision and the counter, which is the same trick [`write_batch`](Self::write_batch)'s
+    /// `retain_in` already uses for a range delete.
     ///
     /// Crate-internal because it opens a **write transaction on the caller's thread**, which §7
     /// forbids: `begin_write` blocks, so this must reach the UI only through the service's worker
-    /// (`SizeService::prune_before`, §12/§13). The read snapshot still closes before that write
-    /// opens (§7).
+    /// (`SizeService::prune_before`, §12/§13). A published reader is not in the way — redb's MVCC
+    /// snapshots keep serving page reads from the pre-prune commit while this one runs.
     ///
     /// # Errors
     ///
-    /// Any [`SizeStoreError`].
+    /// Any [`SizeStoreError`]. A cache with nothing old enough to delete commits nothing: an
+    /// unproductive vacuum is not allowed to count as a durable write.
     pub(crate) fn prune_before(&self, epoch_secs: i64) -> Result<usize, SizeStoreError> {
         let shown = self.path.display().to_string();
-        let doomed: Vec<Vec<u8>> = {
-            let tx = self.db.begin_read().map_err(|e| map_txn_error(&shown, e))?;
-            let table = match tx.open_table(SIZES) {
-                Ok(t) => t,
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(|e| map_txn_error(&shown, e))?;
+        let removed = {
+            let mut table = match tx.open_table(SIZES) {
+                Ok(table) => table,
+                // A fresh file has no table and therefore nothing old; the transaction has
+                // changed nothing, so dropping it uncommitted is the honest end of the call.
                 Err(TableError::TableDoesNotExist(_)) => return Ok(0),
                 Err(e) => return Err(map_table_error(&shown, e)),
             };
-            let mut keys = Vec::new();
-            for item in table.range(..).map_err(|e| map_storage_error(&shown, e))? {
-                let (key, value) = item.map_err(|e| map_storage_error(&shown, e))?;
-                if value.value().walked_at < epoch_secs {
-                    keys.push(key.value().to_vec());
-                }
-            }
-            keys
-        }; // the read snapshot closes before the write transaction opens (§7).
-        if doomed.is_empty() {
+            let mut removed = 0usize;
+            table
+                .retain(|_key, value| {
+                    if value.walked_at < epoch_secs {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .map_err(|e| map_storage_error(&shown, e))?;
+            removed
+        };
+        if removed == 0 {
             return Ok(0);
         }
-        let report = self.write_batch(&SizeBatch {
-            removes: doomed,
-            ..SizeBatch::default()
-        })?;
-        Ok(report.removed_points)
+        // A delete is durable (§9.3: losing one re-materialises a wrong number), and `Immediate`
+        // is the policy a redb write transaction carries unless a batch asks for the lazy one —
+        // which is why this commits directly instead of routing through `write_batch`.
+        tx.commit().map_err(|e| map_commit_error(&shown, e))?;
+        self.durable_commits.fetch_add(1, AtomicOrdering::AcqRel);
+        Ok(removed)
     }
 
     /// Row count, live-byte estimate, and file size (§14: compaction runs when the live bytes

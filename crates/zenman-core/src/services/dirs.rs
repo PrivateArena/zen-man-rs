@@ -755,13 +755,18 @@ impl DirService {
         cancel: &CancelToken,
     ) -> Result<DirPage, CoreError> {
         let host = require_local(path)?;
-        let meta = self
-            .source
-            .lstat(host.as_path())
-            .map_err(|_| CoreError::NotFound {
+        let meta = self.source.lstat(host.as_path()).map_err(|_| {
+            // An entry the OS refuses gets its cached rows dropped (a directory deleted
+            // outside the session must not leave a `F_SUBTREE_KNOWN` row for a subtree
+            // nothing can reach), and the guard in `note_missing` makes the repeat visits
+            // free: after the first drop the cache no longer knows the path, so every
+            // later `NotFound` costs reads only.
+            self.sizes.note_missing(&host);
+            CoreError::NotFound {
                 path: path.to_string(),
                 source_path: Some(host.to_string_lossy()),
-            })?;
+            }
+        })?;
         if !(meta.kind.is_navigable_dir() || meta.kind.is_symlink()) {
             // Go: `if !info.IsDir() { 400 "Path is not a directory" }` (`api/dir.go:98-101`), where
             // `info` is `os.Stat` — so a *symlinked* directory passes, as it must. `FsSource::lstat`
@@ -1016,13 +1021,16 @@ impl DirService {
         cancel: &CancelToken,
         progress: &dyn DirSizeSink,
     ) -> Result<DirSizeStat, CoreError> {
-        let meta = self
-            .source
-            .lstat(path.as_path())
-            .map_err(|_| CoreError::NotFound {
+        let meta = self.source.lstat(path.as_path()).map_err(|_| {
+            // Same rule as `read_page_flat`'s root gate: an entry the OS refuses gets its
+            // cached rows dropped, and the guard in `note_missing` makes that free after
+            // the first time.
+            self.sizes.note_missing(path);
+            CoreError::NotFound {
                 path: path.to_string_lossy(),
                 source_path: None,
-            })?;
+            }
+        })?;
         if !meta.kind.is_navigable_dir() {
             return Err(CoreError::NotADir {
                 path: path.to_string_lossy(),
@@ -2137,6 +2145,67 @@ mod tests {
             .expect("the fan-out wrote the descendant row");
         assert_eq!((sub.bytes, sub.files, sub.dirs), (5, 1, 0));
         assert_eq!(sub.flags, F_SUBTREE_KNOWN, "a leaf read whole");
+    }
+
+    /// Part B's door at the engine: a `dir_size` whose root the OS refuses is the truth the size
+    /// cache must follow — the dead directory's row and the ancestor total that counted its
+    /// bytes leave through `note_missing`'s §9.2 triple, and the guard in `note_missing` makes a
+    /// repeat refusal free (reads only).
+    #[test]
+    fn a_size_walk_of_a_directory_the_os_denies_forgets_its_stale_rows() {
+        let (svc, _fake) = svc();
+        let sizes = Arc::clone(svc.sizes());
+        let proof = sizes.proof(&SizeKey::host(&abs("/r")));
+        let now = now_epoch_secs();
+        sizes.record_walk(
+            &proof,
+            vec![
+                (
+                    SizeKey::host(&abs("/r")),
+                    SizeRecord {
+                        bytes: 100,
+                        files: 2,
+                        dirs: 1,
+                        walked_at: now,
+                        flags: F_SUBTREE_KNOWN,
+                    },
+                ),
+                (
+                    SizeKey::host(&abs("/r/gone")),
+                    SizeRecord {
+                        bytes: 50,
+                        files: 1,
+                        dirs: 0,
+                        walked_at: now,
+                        flags: F_SUBTREE_KNOWN,
+                    },
+                ),
+            ],
+        );
+        assert!(
+            sizes.lookup(&SizeKey::host(&abs("/r/gone"))).is_some(),
+            "premise: the cache believes the directory the disk has since lost"
+        );
+        // The fake answers no `lstat` for `/r/gone`: the walk's root gate refuses, and the
+        // refusal is the note.
+        let err = svc.dir_size(
+            &abs("/r/gone"),
+            &DirSizeOpts::default(),
+            &CancelToken::new(),
+            &SilentSink,
+        );
+        assert!(
+            matches!(err, Err(CoreError::NotFound { .. })),
+            "the walk reports the refusal: {err:?}"
+        );
+        assert!(
+            sizes.lookup(&SizeKey::host(&abs("/r/gone"))).is_none(),
+            "the dead row is gone"
+        );
+        assert!(
+            sizes.lookup(&SizeKey::host(&abs("/r"))).is_none(),
+            "…and so is the ancestor total that counted its bytes (§9.2's triple)"
+        );
     }
 
     /// §10.1's read path, which is also Go's `/api/dir` behaviour (`api/dir.go:249-257`): a

@@ -121,6 +121,27 @@ fn open_session_at(paths: SessionPaths) -> Session {
     session
 }
 
+/// As [`open_durable_session`], with `size_cache_max_age` off: the tests below date rows by hand
+/// at epoch scale (1970-2001), which the shipped 30-day default would make expired **and**
+/// delete at the next open (§13's startup vacuum). A test about that vacuum sets the age itself;
+/// tests that are not, turn it off so their hand-dated rows mean what they say.
+fn open_durable_session_undated(base: &Path) -> Session {
+    let limits = Limits {
+        size_cache_max_age: None,
+        ..Limits::default()
+    };
+    let (session, notes) = Session::open(
+        session_paths(base, true),
+        ZenConfig::default(),
+        real_env(),
+        limits,
+    )
+    .expect("a session over a clean scratch directory opens");
+    assert!(notes.is_empty(), "nothing here is damaged: {notes:?}");
+    wait_for_size_cache(&session);
+    session
+}
+
 fn session_paths(base: &Path, durable: bool) -> SessionPaths {
     let run = base.join(".run");
     std::fs::create_dir_all(run.join("probe")).expect("probe dir");
@@ -604,7 +625,7 @@ fn size_prune_before_deletes_exactly_the_old_rows_and_survives_a_reopen() {
     let backup = node(&root, "root/docs-backup");
 
     {
-        let session = open_durable_session(&base);
+        let session = open_durable_session_undated(&base);
         cold_walk(&session, &root);
         // Three rows dated by hand. The ages are the 1970s, so no clock skew, and no `walked_at`
         // the cold walk wrote just now, can cross the cut.
@@ -638,7 +659,7 @@ fn size_prune_before_deletes_exactly_the_old_rows_and_survives_a_reopen() {
     }
 
     // A cold process: no mirror, so every answer below came out of `sizes.redb`.
-    let session = open_durable_session(&base);
+    let session = open_durable_session_undated(&base);
     assert!(
         session
             .cached_dir_sizes(std::slice::from_ref(&docs))

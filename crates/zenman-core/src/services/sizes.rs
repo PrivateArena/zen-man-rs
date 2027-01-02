@@ -220,6 +220,16 @@ impl Memory {
         }
     }
 
+    /// `true` when the mirror holds this key **or any strict descendant of it** — one range
+    /// descent over the key-ordered map (§8.4's probe shape), never a scan.
+    fn mirror_has_at_or_under(&self, key: &SizeKey) -> bool {
+        let (lo, hi) = key.self_or_subtree_bounds();
+        self.mirror
+            .range(SizeKey::from_raw(lo)..SizeKey::from_raw(hi))
+            .next()
+            .is_some()
+    }
+
     /// Drop every mirror row older than `epoch` and return how many went (§13's prune, mirror half:
     /// the layer the UI reads must stop promising a row the prune has decided is gone, which is the
     /// same "synchronous in memory, queued on disk" split §9.3 draws for an invalidation). No ring
@@ -1096,6 +1106,47 @@ impl SizeService {
         }
     }
 
+    /// The cache's "the OS says this directory is gone" note: a directory the engine just tried
+    /// to read and the filesystem refused with `NotFound` gets the §9.2 triple — its row, its
+    /// subtree range and every strict ancestor — dropped through [`note_ops`](Self::note_ops)
+    /// with one [`IndexOp::Deleted`], so the parent's cached total (which still counted the
+    /// dead child's bytes) goes too and the deletes ride the next coalesced `Immediate` batch
+    /// (§9.3). Like `dir_size_fresh`'s reset this is a **sizes-only** note — nothing the user
+    /// indexed is known to have changed, so it never goes through `Session::note_index` (§9.5's
+    /// shape) — and like every `note_ops` caller this one never waits on `flush()`: a job
+    /// thread must not block on an fsync.
+    ///
+    /// The **guard first** is the contract: a repeated "gone" signal costs reads only. Once the
+    /// cache has forgotten the path, [`knows_at_or_under`](Self::knows_at_or_under) says no and
+    /// the call is a no-op — no mirror claim against the mutation ring, no queued removes, no
+    /// durable commit.
+    pub fn note_missing(&self, dir: &AbsPath) {
+        if !self.knows_at_or_under(&SizeKey::host(dir)) {
+            return;
+        }
+        self.note_ops(std::slice::from_ref(&IndexOp::Deleted {
+            path: dir.clone(),
+        }));
+    }
+
+    /// Does the cache hold `key` or anything under it? Mirror first — one `BTreeMap` range
+    /// descent under the existing lock. On a mirror miss the file gets the cheapest existing
+    /// question (`read_subtree` capped at one row: a read transaction, never a dirty writer),
+    /// and any error maps to `false`: a probe that failed must not cause a write, and a lost
+    /// note only ever costs a re-walk, never a wrong number (§2). No reader (memory-only
+    /// session) means the mirror's `false` is final.
+    fn knows_at_or_under(&self, key: &SizeKey) -> bool {
+        if lock(&self.mem).mirror_has_at_or_under(key) {
+            return true;
+        }
+        match self.reader() {
+            Some(reader) => reader
+                .read_subtree(key, 1)
+                .is_ok_and(|rows| !rows.is_empty()),
+            None => false,
+        }
+    }
+
     /// The delta half of a Size-Tree delete (`size-tree` design §8.5's "get the numbers back"
     /// without a re-walk; `size-cache` §9.2's triple, minus the ancestor deletions).
     ///
@@ -1430,10 +1481,37 @@ impl Worker {
     }
 
     /// §14's open (and its "retrying the open later is a plain second open"): bounded in time,
-    /// never deleting, and the first quiescent point for compaction.
+    /// never deleting, and the first quiescent point — the age prune (§13) runs here, then the
+    /// compaction that may shrink the file it just emptied (§14): the cache's vacuum, on the one
+    /// handle nothing else holds, before `shared.ready` is set.
     fn open(&mut self) {
         match SizeStore::open(&self.path, &self.opts) {
             Ok(mut store) => {
+                // §13's backstop, before any reader handle exists (§7's quiescent point): rows
+                // nobody has re-walked inside `size_cache_max_age` leave the file now, so the
+                // compaction below has live bytes under half the file to act on. A prune failure
+                // is *not* an open failure: the rows it missed still answer unknown through
+                // `fresh()` (§2) and the next open retries.
+                if let Some(age) = self.limits.size_cache_max_age {
+                    let epoch = now_epoch_secs()
+                        .saturating_sub(i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
+                    match store.prune_before(epoch) {
+                        Ok(removed) => {
+                            self.shared
+                                .removed_keys
+                                .fetch_add(removed as u64, AtomicOrdering::AcqRel);
+                            self.mirror_counters();
+                        }
+                        // The same shape as `Worker::prune`'s error half: the handle stays (a
+                        // failed scan is not a damaged file), the reason is noted once.
+                        Err(e) => {
+                            self.failed = true;
+                            self.retryable = e.is_retryable();
+                            note_once(&self.shared, &e.to_string());
+                            self.mirror_counters();
+                        }
+                    }
+                }
                 // Before any reader handle exists (§7's quiescent point).
                 maybe_compact(&mut store);
                 let reader = Arc::new(store.reader());
@@ -1766,7 +1844,13 @@ mod tests {
     }
 
     fn limits(build: impl FnOnce(&mut Limits)) -> Limits {
-        let mut l = Limits::default();
+        // These tests are about the cache's *machinery*, and their fixtures date rows to 1970
+        // (`rec(bytes, 5_000, flags)`); the shipped default age would call every one of them
+        // expired. Tests that are about the age set it explicitly (`Some(60)` etc.) on top.
+        let mut l = Limits {
+            size_cache_max_age: None,
+            ..Limits::default()
+        };
         build(&mut l);
         l
     }
@@ -3121,5 +3205,127 @@ mod tests {
         assert!(svc.failure_note().is_none());
         svc.flush();
         assert!(svc.is_mirror_empty());
+    }
+
+    // --------------------------------------------------------------------------- the gone note
+
+    // The OS says a directory is gone: `note_missing` drops its row, its subtree range and the
+    // whole ancestor chain (§9.2's triple, the parent's total counted the dead bytes), and the
+    // guard in front of it is what makes a *repeat* refusal cost reads only.
+    #[test]
+    fn note_missing_drops_the_row_the_subtree_and_the_ancestor_chain() {
+        let dir = Scratch::new("sizes-note-missing");
+        let svc = SizeService::persistent(dir.path(), &limits(|_| {}));
+        wait_ready(&svc);
+        let proof = proof_for(&svc, "/r");
+        svc.record_walk(
+            &proof,
+            vec![
+                row("/r", rec(300, 5_000, F_SUBTREE_KNOWN)),
+                row("/r/gone", rec(200, 5_000, F_SUBTREE_KNOWN)),
+                row("/r/gone/child", rec(100, 5_000, F_SUBTREE_KNOWN)),
+            ],
+        );
+        svc.flush();
+        svc.note_missing(&abs("/r/gone"));
+        svc.flush();
+        assert!(!has(&svc, "/r/gone"), "the subject is gone from the mirror");
+        assert!(!has(&svc, "/r/gone/child"), "…its subtree…");
+        assert!(
+            !has(&svc, "/r"),
+            "…and the ancestor whose total counted them"
+        );
+        drop(svc);
+        let store = reopen(dir.path());
+        assert!(
+            store
+                .reader()
+                .read_subtree(&key("/r/gone"), 8)
+                .expect("read")
+                .is_empty(),
+            "the file lost the whole subtree, not just the mirror"
+        );
+        assert_eq!(
+            store.reader().read_many(&[&key("/r")]).expect("read")[0],
+            None,
+            "…and the ancestor row rode the same batch"
+        );
+    }
+
+    #[test]
+    fn a_repeated_missing_note_costs_reads_only() {
+        let dir = Scratch::new("sizes-note-missing-twice");
+        let svc = SizeService::persistent(dir.path(), &limits(|_| {}));
+        wait_ready(&svc);
+        let proof = proof_for(&svc, "/r");
+        svc.record_walk(&proof, vec![row("/r/gone", rec(100, 5_000, 0))]);
+        svc.flush();
+        svc.note_missing(&abs("/r/gone"));
+        svc.flush();
+        let after = svc.durable_commits();
+        assert!(
+            after >= 1,
+            "the first note wrote (the queued delete was owed)"
+        );
+        // The cache no longer knows the path: the repeat must not claim, queue, or commit.
+        let seq = svc.proof(&key("/r/gone")).seq;
+        svc.note_missing(&abs("/r/gone"));
+        svc.flush();
+        assert_eq!(svc.durable_commits(), after, "the repeat cost no commit");
+        assert_eq!(
+            svc.proof(&key("/r/gone")).seq,
+            seq,
+            "…and no claim against the mutation ring either"
+        );
+        drop(svc);
+    }
+
+    // ------------------------------------------------------------------- the startup vacuum (§13)
+
+    // Opening the store runs the age prune before the compaction that may shrink the file it
+    // just emptied: rows nobody re-walked inside `size_cache_max_age` leave the *file* at the
+    // next open, and fresh rows are the control that says the scan aimed, not fired wide.
+    #[test]
+    fn opening_the_store_prunes_rows_past_the_age_limit() {
+        let dir = Scratch::new("sizes-startup-prune");
+        {
+            // A first session with the age off: both rows land in the file, the 1970 clock
+            // included — the pre-change state a real cache has been collecting.
+            let svc = SizeService::persistent(dir.path(), &limits(|l| l.size_cache_max_age = None));
+            wait_ready(&svc);
+            let proof = proof_for(&svc, "/");
+            svc.record_walk(
+                &proof,
+                vec![
+                    row("/old", rec(11, 5_000, 0)),
+                    row("/fresh", rec(22, now_epoch_secs(), 0)),
+                ],
+            );
+            svc.flush();
+        }
+        // Reopen with a 60 s age: `/old` (1970) is doomed by the open itself, `/fresh` stays.
+        let svc = SizeService::persistent(
+            dir.path(),
+            &limits(|l| l.size_cache_max_age = Some(Duration::from_secs(60))),
+        );
+        wait_ready(&svc);
+        assert_eq!(
+            svc.failure_note(),
+            None,
+            "the vacuum is not an open failure whatever it removes"
+        );
+        drop(svc); // joins the worker; the prune's commit was `Immediate` where it ran
+        let store = reopen(dir.path());
+        let got = store
+            .reader()
+            .read_many(&[&key("/old"), &key("/fresh")])
+            .expect("read");
+        assert_eq!(got[0], None, "the startup prune deleted the doomed row");
+        assert_eq!(got[1].map(|r| r.bytes), Some(22), "and left the fresh row");
+        assert_eq!(
+            store.stats().expect("stats").rows,
+            1,
+            "the file itself lost the row (its count, not just its answers)"
+        );
     }
 }
